@@ -1,7 +1,7 @@
 import type { DefaultSchedulerCard, DefaultSchedulerRevlog } from 'ts-fsrs'
 import type { QueueCounts } from '../lib/queueCounts'
 
-export type AppTab = 'decks' | 'add' | 'note-types'
+export type AppTab = 'decks' | 'browse' | 'add' | 'note-types'
 
 export type KiokuFsrsCard = DefaultSchedulerCard<'FSRS-7'>
 export type KiokuFsrsRevlog = DefaultSchedulerRevlog<'FSRS-7'>
@@ -58,6 +58,7 @@ export interface CardRecord {
 
 export interface CardWithNote extends CardRecord {
   note: Note
+  deckName: string
   noteTypeName: string
   noteTypeFields: string[]
 }

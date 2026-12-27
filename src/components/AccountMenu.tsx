@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react'
+import { deleteCurrentAccount } from '../lib/deleteService'
 import { formatFriendlyError } from '../lib/errors'
 import { supabase } from '../lib/supabase'
 
@@ -88,25 +89,24 @@ export function AccountMenu({ email, signingOut, onSignOut }: AccountMenuProps) 
     setDeleteError(null)
     setDeleting(true)
     try {
-      const { error } = await supabase.functions.invoke('delete-account', {
-        method: 'POST',
-      })
+      await deleteCurrentAccount()
 
-      if (error) {
-        setDeleteError(
-          formatFriendlyError(
-            error,
-            'Unable to delete your account right now. Please try again.',
-          ),
-        )
-        return
-      }
-
-      // Clear local auth session immediately so App returns cleanly to AuthScreen.
+      // Only AFTER a 200 OK response: clear local session + browser storage and route to AuthScreen.
       try {
         await supabase.auth.signOut({ scope: 'local' })
       } catch {
-        // Ignore signOut errors once the account is already deleted server-side.
+        // Ignore signOut errors once the server already confirmed account deletion.
+      }
+
+      try {
+        const savedTheme = localStorage.getItem('kioku-theme')
+        localStorage.clear()
+        sessionStorage.clear()
+        if (savedTheme === 'light' || savedTheme === 'dark') {
+          localStorage.setItem('kioku-theme', savedTheme)
+        }
+      } catch {
+        // Ignore storage errors in restricted environments.
       }
     } catch (err: unknown) {
       setDeleteError(
