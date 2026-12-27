@@ -32,6 +32,7 @@ export interface CodeEditorProps {
   minHeight?: number
   placeholder?: string
   headerActions?: ReactNode
+  onEditorViewChange?: (view: EditorView | null) => void
 }
 
 const DEFAULT_FONT_SIZE = 13
@@ -88,6 +89,7 @@ export function CodeEditor({
   minHeight = 100,
   placeholder,
   headerActions,
+  onEditorViewChange,
 }: CodeEditorProps) {
   const isDark = useDocumentDarkMode()
 
@@ -373,6 +375,7 @@ export function CodeEditor({
               extensions={extensions}
               onCreateEditor={(view) => {
                 viewRef.current = view
+                onEditorViewChange?.(view)
                 if (pendingSearchOpenRef.current) {
                   pendingSearchOpenRef.current = false
                   window.requestAnimationFrame(() => {

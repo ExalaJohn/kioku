@@ -1,13 +1,16 @@
 import type { UserFont } from '../types/kioku'
+import { getDriveStatus } from './driveBackup'
 import {
   ACCEPTED_FONT_EXTENSIONS,
   buildFontFaceCss,
   deriveDefaultFamilyName,
   getFontFormat,
   getFontMeta,
+  resolveFontUrlMap,
   rewriteRelativeFontUrls,
   sanitizeFontFileName,
 } from './fontCss'
+import { deleteMediaFile, uploadMediaFile } from './mediaStore'
 import { supabase } from './supabase'
 
 export {
@@ -16,11 +19,14 @@ export {
   deriveDefaultFamilyName,
   getFontFormat,
   getFontMeta,
+  resolveFontUrlMap,
   rewriteRelativeFontUrls,
   sanitizeFontFileName,
 }
 
 const FONT_BUCKET = 'fonts'
+const USER_FONT_COLUMNS =
+  'id, user_id, family_name, file_name, storage_path, drive_file_id, created_at'
 
 export function getFontPublicUrl(storagePath: string): string {
   const { data } = supabase.storage.from(FONT_BUCKET).getPublicUrl(storagePath)
@@ -28,16 +34,25 @@ export function getFontPublicUrl(storagePath: string): string {
 }
 
 function normalizeUserFont(row: Record<string, unknown>): UserFont {
-  const storagePath = String(row.storage_path)
+  const storagePath =
+    typeof row.storage_path === 'string' && row.storage_path.trim().length > 0
+      ? row.storage_path
+      : null
+  const driveFileId =
+    typeof row.drive_file_id === 'string' && row.drive_file_id.trim().length > 0
+      ? row.drive_file_id
+      : null
   const fileName = String(row.file_name)
+
   return {
     id: String(row.id),
     user_id: String(row.user_id),
     family_name: String(row.family_name),
     file_name: fileName,
     storage_path: storagePath,
-    public_url: getFontPublicUrl(storagePath),
-    format: getFontFormat(fileName || storagePath),
+    drive_file_id: driveFileId,
+    public_url: storagePath ? getFontPublicUrl(storagePath) : null,
+    format: getFontFormat(fileName || storagePath || ''),
     created_at: typeof row.created_at === 'string' ? row.created_at : '',
   }
 }
@@ -45,7 +60,7 @@ function normalizeUserFont(row: Record<string, unknown>): UserFont {
 export async function listUserFonts(userId: string): Promise<UserFont[]> {
   const { data, error } = await supabase
     .from('user_fonts')
-    .select('id, user_id, family_name, file_name, storage_path, created_at')
+    .select(USER_FONT_COLUMNS)
     .eq('user_id', userId)
     .order('created_at', { ascending: true })
 
@@ -69,10 +84,72 @@ export async function uploadUserFont(
   }
 
   const safeFileName = sanitizeFontFileName(file.name)
-  const storagePath = `${userId}/${safeFileName}`
   const familyName = (
     customFamilyName?.trim() || deriveDefaultFamilyName(safeFileName)
   ).trim()
+
+  // Check if Google Drive is connected; if so, store new fonts in Kioku/Media/
+  const driveStatus = await getDriveStatus().catch(() => null)
+  if (driveStatus?.connected) {
+    const normalizedFile =
+      file.name === safeFileName && file.type === meta.contentType
+        ? file
+        : new File([file], safeFileName, { type: meta.contentType })
+
+    const uploadedMedia = await uploadMediaFile(userId, normalizedFile, 'font')
+
+    const { data: existingRow, error: existingError } = await supabase
+      .from('user_fonts')
+      .select('id')
+      .eq('user_id', userId)
+      .eq('drive_file_id', uploadedMedia.drive_file_id)
+      .maybeSingle()
+
+    if (existingError) {
+      throw new Error(existingError.message)
+    }
+
+    if (existingRow) {
+      const { data: updatedRow, error: updateError } = await supabase
+        .from('user_fonts')
+        .update({
+          family_name: familyName,
+          file_name: uploadedMedia.filename,
+          storage_path: null,
+        })
+        .eq('user_id', userId)
+        .eq('id', String(existingRow.id))
+        .select(USER_FONT_COLUMNS)
+        .single()
+
+      if (updateError || !updatedRow) {
+        throw new Error(updateError?.message ?? 'Failed to update font metadata.')
+      }
+
+      return normalizeUserFont(updatedRow as Record<string, unknown>)
+    }
+
+    const { data: insertedRow, error: insertError } = await supabase
+      .from('user_fonts')
+      .insert({
+        user_id: userId,
+        family_name: familyName,
+        file_name: uploadedMedia.filename,
+        storage_path: null,
+        drive_file_id: uploadedMedia.drive_file_id,
+      })
+      .select(USER_FONT_COLUMNS)
+      .single()
+
+    if (insertError || !insertedRow) {
+      throw new Error(insertError?.message ?? 'Failed to save font metadata.')
+    }
+
+    return normalizeUserFont(insertedRow as Record<string, unknown>)
+  }
+
+  // Fallback: Supabase Storage upload when Google Drive is not connected
+  const storagePath = `${userId}/${safeFileName}`
 
   const { error: uploadError } = await supabase.storage
     .from(FONT_BUCKET)
@@ -106,7 +183,7 @@ export async function uploadUserFont(
       })
       .eq('user_id', userId)
       .eq('id', String(existingRow.id))
-      .select('id, user_id, family_name, file_name, storage_path, created_at')
+      .select(USER_FONT_COLUMNS)
       .single()
 
     if (updateError || !updatedRow) {
@@ -123,8 +200,9 @@ export async function uploadUserFont(
       family_name: familyName,
       file_name: safeFileName,
       storage_path: storagePath,
+      drive_file_id: null,
     })
-    .select('id, user_id, family_name, file_name, storage_path, created_at')
+    .select(USER_FONT_COLUMNS)
     .single()
 
   if (insertError || !insertedRow) {
@@ -149,7 +227,7 @@ export async function updateUserFontFamily(
     .update({ family_name: trimmed })
     .eq('user_id', userId)
     .eq('id', fontId)
-    .select('id, user_id, family_name, file_name, storage_path, created_at')
+    .select(USER_FONT_COLUMNS)
     .single()
 
   if (error || !data) {
@@ -161,14 +239,22 @@ export async function updateUserFontFamily(
 
 export async function deleteUserFont(
   userId: string,
-  font: Pick<UserFont, 'id' | 'storage_path'>,
+  font: Pick<UserFont, 'id' | 'storage_path' | 'drive_file_id'>,
 ): Promise<void> {
-  const { error: storageError } = await supabase.storage
-    .from(FONT_BUCKET)
-    .remove([font.storage_path])
+  if (font.drive_file_id) {
+    try {
+      await deleteMediaFile(userId, { driveFileId: font.drive_file_id })
+    } catch {
+      // Best-effort Drive media cleanup; still delete the user_fonts row.
+    }
+  } else if (font.storage_path) {
+    const { error: storageError } = await supabase.storage
+      .from(FONT_BUCKET)
+      .remove([font.storage_path])
 
-  if (storageError) {
-    throw new Error(storageError.message)
+    if (storageError) {
+      throw new Error(storageError.message)
+    }
   }
 
   const { error: dbError } = await supabase

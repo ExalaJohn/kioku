@@ -5,14 +5,18 @@ const THEME_PALETTES = {
   light: {
     colorScheme: 'light',
     surface: '#FCFBF8',
+    surfaceSubtle: '#EDE9DF',
     text: '#1C1B18',
     border: '#DFD9CD',
+    accent: '#C83E2B',
   },
   dark: {
     colorScheme: 'dark',
     surface: '#1E1D1B',
+    surfaceSubtle: '#262522',
     text: '#EDE9E0',
     border: '#2F2D2A',
+    accent: '#D94E3B',
   },
 } as const
 
@@ -49,10 +53,11 @@ export function renderCardTemplate(
 }
 
 /**
- * Builds an Anki-faithful `srcDoc` for the sealed `<iframe sandbox="" srcDoc={...} />`.
+ * Builds an Anki-faithful `srcDoc` for the sandboxed card iframe.
  * Matches Anki's DOM (`<html class="nightMode night_mode">` / `<body class="card ..."><div id="qa">`),
  * injects minimal-specificity Kioku fallback styles first, then uploaded `@font-face` rules,
- * and places the Note Type's custom CSS (with relative `url(...)` rewritten) LAST inside `<head>`.
+ * places the Note Type's custom CSS (with relative `url(...)` rewritten) LAST inside `<head>`,
+ * and wires `.kioku-sound-btn` clicks to `window.parent.postMessage`.
  */
 export function buildCardSrcDoc(params: {
   noteType: Pick<NoteType, 'front_template' | 'back_template' | 'css'>
@@ -60,17 +65,25 @@ export function buildCardSrcDoc(params: {
   side: 'front' | 'back'
   isDark: boolean
   userFonts?: readonly UserFont[]
+  resolvedFontUrls?: ReadonlyMap<string, string>
+  renderedHtml?: string
 }): string {
   const palette = params.isDark ? THEME_PALETTES.dark : THEME_PALETTES.light
   const nightClasses = params.isDark ? 'nightMode night_mode' : ''
   const bodyClass = nightClasses ? `card ${nightClasses}` : 'card'
-  const renderedHtml = renderCardTemplate(params.noteType, params.fields, params.side)
+  const renderedHtml =
+    params.renderedHtml ??
+    renderCardTemplate(params.noteType, params.fields, params.side)
   const fonts = params.userFonts ?? []
-  const fontFaceCss = buildFontFaceCss(fonts).replace(/<\/style/gi, '<\\/style')
-  const rewrittenCustomCss = rewriteRelativeFontUrls(params.noteType.css, fonts).replace(
+  const fontFaceCss = buildFontFaceCss(fonts, params.resolvedFontUrls).replace(
     /<\/style/gi,
     '<\\/style',
   )
+  const rewrittenCustomCss = rewriteRelativeFontUrls(
+    params.noteType.css,
+    fonts,
+    params.resolvedFontUrls,
+  ).replace(/<\/style/gi, '<\\/style')
 
   const fontFaceStyleTag = fontFaceCss
     ? `\n<style>\n${fontFaceCss}\n</style>`
@@ -88,8 +101,10 @@ export function buildCardSrcDoc(params: {
   :root {
     color-scheme: ${palette.colorScheme};
     --surface: ${palette.surface};
+    --surface-subtle: ${palette.surfaceSubtle};
     --text: ${palette.text};
     --border: ${palette.border};
+    --accent: ${palette.accent};
   }
   *, *::before, *::after {
     box-sizing: border-box;
@@ -105,12 +120,57 @@ export function buildCardSrcDoc(params: {
     color: ${palette.text};
     font-family: "Noto Sans JP", sans-serif;
   }
+  img {
+    max-width: 100%;
+    height: auto;
+  }
+  .kioku-sound-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 34px;
+    min-height: 34px;
+    margin: 0 3px;
+    padding: 0 9px;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    background: var(--surface);
+    color: var(--text);
+    font-size: 13px;
+    line-height: 1;
+    cursor: pointer;
+    vertical-align: middle;
+    transition: border-color 120ms ease, background-color 120ms ease, color 120ms ease;
+  }
+  .kioku-sound-btn:hover {
+    border-color: var(--accent);
+    background: var(--surface-subtle);
+    color: var(--accent);
+  }
+  .kioku-sound-btn:active {
+    opacity: 0.8;
+  }
 </style>${fontFaceStyleTag}
 <style>
 ${rewrittenCustomCss}
 </style>
 </head>
-<body class="${bodyClass}"><div id="qa">${renderedHtml}</div></body>
+<body class="${bodyClass}"><div id="qa">${renderedHtml}</div>
+<script>
+document.addEventListener('click', function (event) {
+  var target = event.target;
+  if (!target || typeof target.closest !== 'function') return;
+  var btn = target.closest('.kioku-sound-btn');
+  if (!btn) return;
+  event.preventDefault();
+  event.stopPropagation();
+  var filename = btn.getAttribute('data-kioku-sound');
+  if (filename && window.parent) {
+    window.parent.postMessage({ type: 'kioku-play-sound', filename: filename }, '*');
+  }
+});
+</script>
+</body>
 </html>`
 }
 

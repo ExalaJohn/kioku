@@ -28,6 +28,7 @@ import {
 import { formatFriendlyError } from './lib/errors'
 import { listUserFonts } from './lib/fonts'
 import { getFsrsScheduler } from './lib/fsrs'
+import { clearUserMediaCache, refreshUserMediaMap } from './lib/mediaStore'
 import { supabase } from './lib/supabase'
 import { useTheme } from './lib/theme'
 import type {
@@ -206,6 +207,7 @@ function AuthenticatedApp({
       ensureDefaultBasicNoteType(userId),
       fetchDecksWithCounts(userId),
       listUserFonts(userId).catch(() => [] as UserFont[]),
+      refreshUserMediaMap(userId).catch(() => undefined),
     ])
     setNoteTypes(loadedNoteTypes)
     setDecks(loadedDecks)
@@ -305,6 +307,7 @@ function AuthenticatedApp({
   async function handleSignOut() {
     setSigningOut(true)
     try {
+      clearUserMediaCache()
       await supabase.auth.signOut()
     } finally {
       setSigningOut(false)

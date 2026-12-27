@@ -1,4 +1,5 @@
 import type { UserFont } from '../types/kioku'
+import { getMediaDataUrl } from './mediaStore'
 
 export type FontFormat = UserFont['format']
 
@@ -63,23 +64,60 @@ function escapeCssSingleQuoted(value: string): string {
 }
 
 /**
- * Generates `@font-face` rules for all uploaded user fonts using their public
- * Storage URLs and proper CSS `format(...)` strings.
+ * Resolves font URLs for all user fonts:
+ * - Drive-backed fonts (`drive_file_id`) are loaded from IndexedDB / Drive as `data:` URLs.
+ * - Legacy Supabase Storage fonts (`storage_path`) use their public Storage URL.
  */
-export function buildFontFaceCss(fonts: readonly UserFont[]): string {
+export async function resolveFontUrlMap(
+  fonts: readonly UserFont[],
+): Promise<Map<string, string>> {
+  const resolved = new Map<string, string>()
+  if (fonts.length === 0) return resolved
+
+  await Promise.all(
+    fonts.map(async (font) => {
+      if (font.drive_file_id) {
+        try {
+          const dataUrl = await getMediaDataUrl(font.drive_file_id)
+          resolved.set(font.id, dataUrl)
+        } catch {
+          if (font.public_url) {
+            resolved.set(font.id, font.public_url)
+          }
+        }
+      } else if (font.public_url) {
+        resolved.set(font.id, font.public_url)
+      }
+    }),
+  )
+
+  return resolved
+}
+
+/**
+ * Generates `@font-face` rules for all uploaded user fonts using resolved
+ * `data:` URLs (Drive) or public Storage URLs (legacy) with proper `format(...)`.
+ */
+export function buildFontFaceCss(
+  fonts: readonly UserFont[],
+  resolvedUrls?: ReadonlyMap<string, string>,
+): string {
   if (fonts.length === 0) return ''
 
-  return fonts
-    .map((font) => {
-      const family = escapeCssSingleQuoted(font.family_name)
-      const url = escapeCssSingleQuoted(font.public_url)
-      return `@font-face {
+  const rules: string[] = []
+  for (const font of fonts) {
+    const rawUrl = resolvedUrls?.get(font.id) ?? font.public_url
+    if (!rawUrl) continue
+    const family = escapeCssSingleQuoted(font.family_name)
+    const url = escapeCssSingleQuoted(rawUrl)
+    rules.push(`@font-face {
   font-family: '${family}';
   src: url('${url}') format('${font.format}');
   font-display: swap;
-}`
-    })
-    .join('\n')
+}`)
+  }
+
+  return rules.join('\n')
 }
 
 function safeDecodeUriComponent(value: string): string {
@@ -93,20 +131,22 @@ function safeDecodeUriComponent(value: string): string {
 /**
  * Rewrites Anki-style relative font references inside Note Type CSS
  * (e.g. `url("_font.ttf")` or `url("font.ttf")`) to the matching uploaded font's
- * Supabase Storage public URL. External URLs (`https://`, `data:`, etc.) are untouched.
+ * resolved URL (Drive `data:` URL or Supabase Storage URL).
+ * External URLs (`https://`, `data:`, etc.) are untouched.
  */
 export function rewriteRelativeFontUrls(
   css: string,
   fonts: readonly UserFont[],
+  resolvedUrls?: ReadonlyMap<string, string>,
 ): string {
   if (!css || fonts.length === 0) return css
 
   const byFileName = new Map<string, UserFont>()
   for (const font of fonts) {
-    const names = [
-      font.file_name,
-      font.storage_path.split('/').pop() ?? '',
-    ].filter(Boolean)
+    const storageBase = font.storage_path
+      ? (font.storage_path.split('/').pop() ?? '')
+      : ''
+    const names = [font.file_name, storageBase].filter(Boolean)
 
     for (const name of names) {
       const lower = name.toLowerCase()
@@ -140,7 +180,12 @@ export function rewriteRelativeFontUrls(
         return fullMatch
       }
 
-      const safeUrl = matched.public_url.replace(/"/g, '\\"')
+      const targetUrl = resolvedUrls?.get(matched.id) ?? matched.public_url
+      if (!targetUrl) {
+        return fullMatch
+      }
+
+      const safeUrl = targetUrl.replace(/"/g, '\\"')
       return `url("${safeUrl}")`
     },
   )

@@ -253,10 +253,12 @@ export function NoteEditorPage({
             {selectedNoteType.fields.map((fieldName) => (
               <FieldEditor
                 key={`${selectedNoteType.id}:${fieldName}`}
+                userId={userId}
                 fieldName={fieldName}
                 value={fieldValues[fieldName] ?? ''}
                 resetKey={resetKey}
                 onChange={(nextHtml) => handleFieldChange(fieldName, nextHtml)}
+                onNotify={onNotify}
               />
             ))}
           </div>

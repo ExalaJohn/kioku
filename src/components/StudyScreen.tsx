@@ -11,6 +11,7 @@ import {
   buildCardSrcDoc,
   formatInterval,
   getNextFourAmLocal,
+  renderCardTemplate,
 } from '../lib/cardRenderer'
 import {
   buryCard,
@@ -20,7 +21,14 @@ import {
   undoCardReview,
 } from '../lib/db'
 import { formatFriendlyError } from '../lib/errors'
+import { resolveFontUrlMap } from '../lib/fontCss'
 import { getFsrsScheduler, type KiokuScheduler } from '../lib/fsrs'
+import {
+  findMediaRecordInMap,
+  getMediaBlob,
+  loadUserMediaMap,
+  resolveCardMedia,
+} from '../lib/mediaStore'
 import { classifyCardQueue, computeQueueCounts } from '../lib/queueCounts'
 import type {
   DeckWithCounts,
@@ -153,6 +161,33 @@ function computeSwipeCommand(
   return null
 }
 
+interface ResolvedCardMediaState {
+  cardId: string
+  frontHtml: string
+  backHtml: string
+  frontSounds: string[]
+  backSounds: string[]
+}
+
+function getNewBackSounds(
+  frontSounds: readonly string[],
+  backSounds: readonly string[],
+): string[] {
+  if (backSounds.length === 0) return []
+  if (
+    frontSounds.length > 0 &&
+    backSounds.length >= frontSounds.length &&
+    frontSounds.every((sound, idx) => backSounds[idx] === sound)
+  ) {
+    return backSounds.slice(frontSounds.length)
+  }
+  return [...backSounds]
+}
+
+function hasPotentialMedia(html: string): boolean {
+  return /\[sound:/i.test(html) || /<img\b/i.test(html)
+}
+
 function isEditableElement(target: EventTarget | null): boolean {
   if (!(target instanceof HTMLElement)) return false
   const tag = target.tagName
@@ -185,9 +220,20 @@ export function StudyScreen({
   const [reviewedCount, setReviewedCount] = useState(0)
   const [busy, setBusy] = useState(false)
   const [swipeHint, setSwipeHint] = useState<SwipeHint | null>(null)
+  const [resolvedFontUrls, setResolvedFontUrls] = useState<Map<string, string>>(
+    () => new Map(),
+  )
+  const [resolvedMedia, setResolvedMedia] =
+    useState<ResolvedCardMediaState | null>(null)
 
   const touchStartRef = useRef<{ x: number; y: number; time: number } | null>(null)
   const lastTouchEndMsRef = useRef<number>(0)
+  const frontIframeRef = useRef<HTMLIFrameElement>(null)
+  const backIframeRef = useRef<HTMLIFrameElement>(null)
+  const audioRef = useRef<HTMLAudioElement | null>(null)
+  const audioObjectUrlRef = useRef<string | null>(null)
+  const playRequestIdRef = useRef(0)
+  const lastAutoPlayedSideRef = useRef<string | null>(null)
 
   const currentCard = queue[0] ?? null
   const canUndoAction = isFlipped || lastUndo !== null
@@ -225,32 +271,259 @@ export function StudyScreen({
     }
   }, [userId, deck.id])
 
+  const stopCurrentAudio = useCallback(() => {
+    playRequestIdRef.current += 1
+    const activeAudio = audioRef.current
+    if (activeAudio) {
+      activeAudio.pause()
+      activeAudio.removeAttribute('src')
+      activeAudio.load()
+      audioRef.current = null
+    }
+    if (audioObjectUrlRef.current) {
+      URL.revokeObjectURL(audioObjectUrlRef.current)
+      audioObjectUrlRef.current = null
+    }
+  }, [])
+
+  const playSoundByFilename = useCallback(
+    async (filename: string) => {
+      const trimmed = filename.trim()
+      if (!trimmed) return
+
+      stopCurrentAudio()
+      const requestId = playRequestIdRef.current
+
+      try {
+        const mediaMap = await loadUserMediaMap(userId)
+        const record = findMediaRecordInMap(mediaMap, trimmed)
+        if (!record) return
+
+        const blob = await getMediaBlob(record.drive_file_id)
+        if (requestId !== playRequestIdRef.current) return
+
+        const objectUrl = URL.createObjectURL(blob)
+        const audio = new Audio(objectUrl)
+        audioRef.current = audio
+        audioObjectUrlRef.current = objectUrl
+
+        const cleanupUrl = () => {
+          if (audioObjectUrlRef.current === objectUrl) {
+            URL.revokeObjectURL(objectUrl)
+            audioObjectUrlRef.current = null
+          }
+          if (audioRef.current === audio) {
+            audioRef.current = null
+          }
+        }
+
+        audio.addEventListener('ended', cleanupUrl, { once: true })
+        audio.addEventListener('error', cleanupUrl, { once: true })
+
+        await audio.play()
+      } catch {
+        // Gracefully ignore browser autoplay rejections and transient playback errors
+      }
+    },
+    [userId, stopCurrentAudio],
+  )
+
+  useEffect(() => {
+    return () => {
+      stopCurrentAudio()
+    }
+  }, [stopCurrentAudio])
+
+  // Resolve Drive-backed custom fonts to data: URLs
+  useEffect(() => {
+    let cancelled = false
+
+    resolveFontUrlMap(userFonts)
+      .then((nextMap) => {
+        if (!cancelled) {
+          setResolvedFontUrls(nextMap)
+        }
+      })
+      .catch(() => undefined)
+
+    return () => {
+      cancelled = true
+    }
+  }, [userFonts])
+
+  // Resolve images & [sound:...] buttons for the active card's front and back sides
+  useEffect(() => {
+    if (!currentCard) return
+
+    let cancelled = false
+    const rawFront = renderCardTemplate(
+      currentCard.noteType,
+      currentCard.note.fields,
+      'front',
+    )
+    const rawBack = renderCardTemplate(
+      currentCard.noteType,
+      currentCard.note.fields,
+      'back',
+    )
+
+    Promise.all([
+      resolveCardMedia(userId, rawFront),
+      resolveCardMedia(userId, rawBack),
+    ])
+      .then(([frontResolved, backResolved]) => {
+        if (!cancelled) {
+          setResolvedMedia({
+            cardId: currentCard.id,
+            frontHtml: frontResolved.html,
+            backHtml: backResolved.html,
+            frontSounds: frontResolved.sounds,
+            backSounds: backResolved.sounds,
+          })
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setResolvedMedia({
+            cardId: currentCard.id,
+            frontHtml: rawFront,
+            backHtml: rawBack,
+            frontSounds: [],
+            backSounds: [],
+          })
+        }
+      })
+
+    return () => {
+      cancelled = true
+    }
+  }, [userId, currentCard])
+
+  // Listen for .kioku-sound-btn clicks posted from the sandboxed card iframes
+  useEffect(() => {
+    function handleMessage(event: MessageEvent) {
+      const fromFront =
+        frontIframeRef.current?.contentWindow !== null &&
+        event.source === frontIframeRef.current?.contentWindow
+      const fromBack =
+        backIframeRef.current?.contentWindow !== null &&
+        event.source === backIframeRef.current?.contentWindow
+      if (!fromFront && !fromBack) return
+
+      const payload = event.data as { type?: unknown; filename?: unknown } | null
+      if (
+        payload &&
+        payload.type === 'kioku-play-sound' &&
+        typeof payload.filename === 'string' &&
+        payload.filename.trim()
+      ) {
+        void playSoundByFilename(payload.filename)
+      }
+    }
+
+    window.addEventListener('message', handleMessage)
+    return () => {
+      window.removeEventListener('message', handleMessage)
+    }
+  }, [playSoundByFilename])
+
+  const currentCardResolvedMedia =
+    currentCard && resolvedMedia?.cardId === currentCard.id
+      ? resolvedMedia
+      : null
+
+  const currentSideReplaySound = useMemo(() => {
+    if (!currentCardResolvedMedia) return null
+    if (!isFlipped) {
+      return currentCardResolvedMedia.frontSounds[0] ?? null
+    }
+    const newBackSounds = getNewBackSounds(
+      currentCardResolvedMedia.frontSounds,
+      currentCardResolvedMedia.backSounds,
+    )
+    return newBackSounds[0] ?? currentCardResolvedMedia.backSounds[0] ?? null
+  }, [currentCardResolvedMedia, isFlipped])
+
+  // Auto-play the first sound on each newly revealed card side
+  useEffect(() => {
+    if (!currentCard || !currentCardResolvedMedia) return
+
+    const sideKey = `${currentCard.id}:${isFlipped ? 'back' : 'front'}`
+    if (lastAutoPlayedSideRef.current === sideKey) return
+    lastAutoPlayedSideRef.current = sideKey
+
+    const soundToAutoPlay = isFlipped
+      ? (getNewBackSounds(
+          currentCardResolvedMedia.frontSounds,
+          currentCardResolvedMedia.backSounds,
+        )[0] ?? null)
+      : (currentCardResolvedMedia.frontSounds[0] ?? null)
+
+    if (soundToAutoPlay) {
+      void playSoundByFilename(soundToAutoPlay)
+    } else {
+      stopCurrentAudio()
+    }
+  }, [
+    currentCard,
+    currentCardResolvedMedia,
+    isFlipped,
+    playSoundByFilename,
+    stopCurrentAudio,
+  ])
+
   const fontsKey = useMemo(
-    () => userFonts.map((f) => `${f.id}:${f.family_name}:${f.public_url}`).join('|'),
-    [userFonts],
+    () =>
+      userFonts
+        .map(
+          (f) =>
+            `${f.id}:${f.family_name}:${resolvedFontUrls.get(f.id) ?? f.public_url ?? ''}`,
+        )
+        .join('|'),
+    [userFonts, resolvedFontUrls],
   )
 
   const frontSrcDoc = useMemo(() => {
     if (!currentCard) return ''
+    const rawFront = renderCardTemplate(
+      currentCard.noteType,
+      currentCard.note.fields,
+      'front',
+    )
+    const renderedHtml =
+      currentCardResolvedMedia?.frontHtml ??
+      (hasPotentialMedia(rawFront) ? '' : rawFront)
     return buildCardSrcDoc({
       noteType: currentCard.noteType,
       fields: currentCard.note.fields,
       side: 'front',
       isDark,
       userFonts,
+      resolvedFontUrls,
+      renderedHtml,
     })
-  }, [currentCard, isDark, userFonts])
+  }, [currentCard, currentCardResolvedMedia, isDark, userFonts, resolvedFontUrls])
 
   const backSrcDoc = useMemo(() => {
     if (!currentCard) return ''
+    const rawBack = renderCardTemplate(
+      currentCard.noteType,
+      currentCard.note.fields,
+      'back',
+    )
+    const renderedHtml =
+      currentCardResolvedMedia?.backHtml ??
+      (hasPotentialMedia(rawBack) ? '' : rawBack)
     return buildCardSrcDoc({
       noteType: currentCard.noteType,
       fields: currentCard.note.fields,
       side: 'back',
       isDark,
       userFonts,
+      resolvedFontUrls,
+      renderedHtml,
     })
-  }, [currentCard, isDark, userFonts])
+  }, [currentCard, currentCardResolvedMedia, isDark, userFonts, resolvedFontUrls])
 
   /**
    * Central study command dispatcher shared by UI buttons, desktop keyboard
@@ -478,6 +751,11 @@ export function StudyScreen({
         case 's':
           void dispatchCommand('suspend')
           break
+        case 'r':
+          if (currentSideReplaySound) {
+            void playSoundByFilename(currentSideReplaySound)
+          }
+          break
       }
     }
 
@@ -485,7 +763,7 @@ export function StudyScreen({
     return () => {
       window.removeEventListener('keydown', handleKeyDown)
     }
-  }, [dispatchCommand])
+  }, [dispatchCommand, currentSideReplaySound, playSoundByFilename])
 
   // Mobile touch gesture handlers wired to the central command handler
   function handleTouchStart(event: TouchEvent<HTMLDivElement>) {
@@ -677,10 +955,11 @@ export function StudyScreen({
                 !isFlipped ? 'cursor-pointer' : ''
               }`}
             >
-              {/* Stacked sealed sandboxed iframes — Back is pre-mounted behind Front so flip/unflip never reloads */}
+              {/* Stacked sandboxed iframes — Back is pre-mounted behind Front so flip/unflip never reloads */}
               <iframe
+                ref={frontIframeRef}
                 key={`front-${currentCard.id}-${isDark ? 'dark' : 'light'}-${fontsKey}`}
-                sandbox=""
+                sandbox="allow-scripts"
                 srcDoc={frontSrcDoc}
                 title="Flashcard question"
                 aria-hidden={isFlipped}
@@ -691,8 +970,9 @@ export function StudyScreen({
                 }`}
               />
               <iframe
+                ref={backIframeRef}
                 key={`back-${currentCard.id}-${isDark ? 'dark' : 'light'}-${fontsKey}`}
-                sandbox=""
+                sandbox="allow-scripts"
                 srcDoc={backSrcDoc}
                 title="Flashcard answer"
                 aria-hidden={!isFlipped}
@@ -721,8 +1001,8 @@ export function StudyScreen({
         {currentCard && (
           <p className="mt-2.5 hidden text-center text-[11px] text-text-muted sm:block">
             {isFlipped
-              ? '1 Again · 2 Hard · 3 Good · 4 Easy · Z Undo · B Bury · S Suspend'
-              : 'Space Show Answer · Z Undo · B Bury · S Suspend'}
+              ? `1 Again · 2 Hard · 3 Good · 4 Easy · Z Undo · B Bury · S Suspend${currentSideReplaySound ? ' · R Replay Audio' : ''}`
+              : `Space Show Answer · Z Undo · B Bury · S Suspend${currentSideReplaySound ? ' · R Replay Audio' : ''}`}
           </p>
         )}
       </main>

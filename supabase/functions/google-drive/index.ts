@@ -16,10 +16,12 @@ const FOLDER_MIME_TYPE = 'application/vnd.google-apps.folder'
 const ACCESS_TOKEN_BUFFER_MS = 2 * 60 * 1000
 const AUTO_BACKUP_INTERVAL_MS = 24 * 60 * 60 * 1000
 const MAX_AUTO_BACKUPS = 30
+const MAX_MEDIA_SIZE_BYTES = 25 * 1024 * 1024
 const AUTO_BACKUP_PREFIX = 'kioku-auto-'
 const MANUAL_BACKUP_PREFIX = 'kioku-backup-'
 const FETCH_PAGE_SIZE = 1000
 const INSERT_BATCH_SIZE = 200
+const VALID_MEDIA_KINDS = new Set(['image', 'audio', 'font'])
 
 class DriveApiError extends Error {
   status: number
@@ -38,8 +40,20 @@ interface DriveTokenRow {
   access_token: string | null
   access_token_expires_at: string | null
   backup_folder_id: string | null
+  media_folder_id: string | null
   last_backup_at: string | null
   auto_backup_enabled: boolean | null
+}
+
+interface UserMediaRow {
+  id: string
+  user_id: string
+  filename: string
+  drive_file_id: string
+  mime_type: string
+  size_bytes: number
+  kind: 'image' | 'audio' | 'font'
+  sha256: string | null
 }
 
 interface ValidatedBackupPayload {
@@ -50,6 +64,8 @@ interface ValidatedBackupPayload {
     notes: Record<string, unknown>[]
     cards: Record<string, unknown>[]
     revlog: Record<string, unknown>[]
+    user_media: Record<string, unknown>[]
+    user_fonts: Record<string, unknown>[]
   }
 }
 
@@ -313,6 +329,105 @@ async function findOrCreateChildFolder(
   return created.id
 }
 
+function sanitizeMediaFilename(rawName: string, mimeType: string): string {
+  const baseName = (rawName.split(/[/\\]/).pop() ?? rawName).trim()
+  const dotIdx = baseName.lastIndexOf('.')
+  let ext = ''
+  let stem = baseName
+
+  if (dotIdx > 0 && dotIdx < baseName.length - 1) {
+    const rawExt = baseName.slice(dotIdx + 1).toLowerCase().replace(/[^a-z0-9]/g, '')
+    if (rawExt.length > 0 && rawExt.length <= 10) {
+      ext = `.${rawExt}`
+      stem = baseName.slice(0, dotIdx)
+    }
+  }
+
+  if (!ext) {
+    const extByMime: Record<string, string> = {
+      'image/png': '.png',
+      'image/jpeg': '.jpg',
+      'image/webp': '.webp',
+      'image/gif': '.gif',
+      'image/svg+xml': '.svg',
+      'audio/mpeg': '.mp3',
+      'audio/mp3': '.mp3',
+      'audio/wav': '.wav',
+      'audio/ogg': '.ogg',
+      'audio/mp4': '.m4a',
+      'audio/webm': '.webm',
+      'font/ttf': '.ttf',
+      'font/otf': '.otf',
+      'font/woff': '.woff',
+      'font/woff2': '.woff2',
+    }
+    ext = extByMime[mimeType.toLowerCase()] ?? ''
+  }
+
+  const cleanedStem = Array.from(stem.trim())
+    .filter((ch) => ch.charCodeAt(0) >= 32)
+    .join('')
+    .replace(/\s+/g, '_')
+    .replace(/[<>:"/\\|?*[\]#%&]/g, '')
+    .replace(/^\.+/, '')
+    .slice(0, 120)
+
+  const finalStem = cleanedStem || 'media'
+  return `${finalStem}${ext}`
+}
+
+function appendFilenameSuffix(filename: string, suffix: string): string {
+  const dotIdx = filename.lastIndexOf('.')
+  if (dotIdx > 0 && dotIdx < filename.length - 1) {
+    return `${filename.slice(0, dotIdx)}-${suffix}${filename.slice(dotIdx)}`
+  }
+  return `${filename}-${suffix}`
+}
+
+async function computeSha256Hex(bytes: Uint8Array): Promise<string> {
+  const copy = new Uint8Array(bytes.byteLength)
+  copy.set(bytes)
+  const digest = await crypto.subtle.digest('SHA-256', copy.buffer)
+  return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, '0')).join('')
+}
+
+async function ensureMediaFolder(
+  admin: SupabaseClient,
+  userId: string,
+  accessToken: string,
+): Promise<string> {
+  const { data: row, error } = await admin
+    .from('user_drive_tokens')
+    .select('media_folder_id')
+    .eq('user_id', userId)
+    .maybeSingle<Pick<DriveTokenRow, 'media_folder_id'>>()
+
+  if (error) {
+    throw new DriveApiError(`Failed checking cached media folder: ${error.message}`, 500)
+  }
+
+  if (row?.media_folder_id) {
+    const usable = await isDriveFolderUsable(row.media_folder_id, accessToken)
+    if (usable) {
+      return row.media_folder_id
+    }
+  }
+
+  const kiokuFolderId = await findOrCreateChildFolder('Kioku', 'root', accessToken)
+  const mediaFolderId = await findOrCreateChildFolder('Media', kiokuFolderId, accessToken)
+
+  const { error: updateError } = await admin
+    .from('user_drive_tokens')
+    .update({ media_folder_id: mediaFolderId })
+    .eq('user_id', userId)
+
+  if (updateError) {
+    throw new DriveApiError(`Failed caching media folder ID: ${updateError.message}`, 500)
+  }
+
+  return mediaFolderId
+}
+
 async function ensureBackupFolder(
   admin: SupabaseClient,
   userId: string,
@@ -441,6 +556,31 @@ function validateBackupPayload(input: unknown): ValidatedBackupPayload {
     }
   }
 
+  const optionalTables = ['user_media', 'user_fonts'] as const
+  const optionalData: Record<'user_media' | 'user_fonts', Record<string, unknown>[]> = {
+    user_media: [],
+    user_fonts: [],
+  }
+  for (const table of optionalTables) {
+    const rawArr = input.data[table]
+    if (rawArr === undefined || rawArr === null) {
+      optionalData[table] = []
+      continue
+    }
+    if (!Array.isArray(rawArr)) {
+      throw new DriveApiError(`Invalid backup format: "data.${table}" must be an array.`, 400)
+    }
+    for (let i = 0; i < rawArr.length; i += 1) {
+      if (!isPlainObject(rawArr[i])) {
+        throw new DriveApiError(
+          `Invalid backup format: "data.${table}[${i}]" must be an object.`,
+          400,
+        )
+      }
+    }
+    optionalData[table] = rawArr as Record<string, unknown>[]
+  }
+
   return {
     version: 1,
     data: {
@@ -449,6 +589,8 @@ function validateBackupPayload(input: unknown): ValidatedBackupPayload {
       notes: input.data.notes as Record<string, unknown>[],
       cards: input.data.cards as Record<string, unknown>[],
       revlog: input.data.revlog as Record<string, unknown>[],
+      user_media: optionalData.user_media,
+      user_fonts: optionalData.user_fonts,
     },
   }
 }
@@ -463,6 +605,8 @@ function remapBackupRowsForUser(
     ...data.notes,
     ...data.cards,
     ...data.revlog,
+    ...data.user_media,
+    ...data.user_fonts,
   ]
 
   // If the backup originated from a different user account, generate fresh UUIDs
@@ -479,6 +623,8 @@ function remapBackupRowsForUser(
       notes: data.notes.map((row) => ({ ...row, user_id: userId })),
       cards: data.cards.map((row) => ({ ...row, user_id: userId })),
       revlog: data.revlog.map((row) => ({ ...row, user_id: userId })),
+      user_media: data.user_media.map((row) => ({ ...row, user_id: userId })),
+      user_fonts: data.user_fonts.map((row) => ({ ...row, user_id: userId })),
     }
   }
 
@@ -543,12 +689,26 @@ function remapBackupRowsForUser(
     }
   })
 
+  const userMedia = data.user_media.map((row) => ({
+    ...row,
+    id: crypto.randomUUID(),
+    user_id: userId,
+  }))
+
+  const userFonts = data.user_fonts.map((row) => ({
+    ...row,
+    id: crypto.randomUUID(),
+    user_id: userId,
+  }))
+
   return {
     note_types: noteTypes,
     decks,
     notes,
     cards,
     revlog,
+    user_media: userMedia,
+    user_fonts: userFonts,
   }
 }
 
@@ -854,14 +1014,16 @@ async function handleBackup(
     }
   }
 
-  const [noteTypes, decks, notes, cards, revlog, userFonts] = await Promise.all([
-    fetchAllUserRows(admin, 'note_types', userId),
-    fetchAllUserRows(admin, 'decks', userId),
-    fetchAllUserRows(admin, 'notes', userId),
-    fetchAllUserRows(admin, 'cards', userId),
-    fetchAllUserRows(admin, 'revlog', userId),
-    fetchAllUserRows(admin, 'user_fonts', userId),
-  ])
+  const [noteTypes, decks, notes, cards, revlog, userFonts, userMedia] =
+    await Promise.all([
+      fetchAllUserRows(admin, 'note_types', userId),
+      fetchAllUserRows(admin, 'decks', userId),
+      fetchAllUserRows(admin, 'notes', userId),
+      fetchAllUserRows(admin, 'cards', userId),
+      fetchAllUserRows(admin, 'revlog', userId),
+      fetchAllUserRows(admin, 'user_fonts', userId),
+      fetchAllUserRows(admin, 'user_media', userId),
+    ])
 
   if (isAuto && decks.length === 0 && notes.length === 0 && revlog.length === 0) {
     return jsonResponse({ skipped: true, reason: 'empty' }, 200)
@@ -885,6 +1047,7 @@ async function handleBackup(
       cards: cards.length,
       revlog: revlog.length,
       user_fonts: userFonts.length,
+      user_media: userMedia.length,
     },
     data: {
       note_types: noteTypes,
@@ -893,6 +1056,7 @@ async function handleBackup(
       cards,
       revlog,
       user_fonts: userFonts,
+      user_media: userMedia,
     },
   }
 
@@ -1024,7 +1188,15 @@ async function handleRestoreBackup(
   const remapped = remapBackupRowsForUser(validated.data, userId)
 
   // 2. Delete existing user rows in strict FK-safe order
-  const deleteOrder = ['revlog', 'cards', 'notes', 'decks', 'note_types'] as const
+  const deleteOrder = [
+    'revlog',
+    'cards',
+    'notes',
+    'decks',
+    'note_types',
+    'user_media',
+    'user_fonts',
+  ] as const
   for (const table of deleteOrder) {
     const { error } = await admin.from(table).delete().eq('user_id', userId)
     if (error) {
@@ -1033,7 +1205,15 @@ async function handleRestoreBackup(
   }
 
   // 3. Insert restored rows in strict parent-first order in batches of 200
-  const insertOrder = ['note_types', 'decks', 'notes', 'cards', 'revlog'] as const
+  const insertOrder = [
+    'note_types',
+    'decks',
+    'notes',
+    'cards',
+    'revlog',
+    'user_media',
+    'user_fonts',
+  ] as const
   for (const table of insertOrder) {
     const rows = remapped[table]
     if (rows.length > 0) {
@@ -1049,10 +1229,285 @@ async function handleRestoreBackup(
         notes: remapped.notes.length,
         cards: remapped.cards.length,
         revlog: remapped.revlog.length,
+        user_media: remapped.user_media.length,
+        user_fonts: remapped.user_fonts.length,
       },
     },
     200,
   )
+}
+
+async function handleUploadMedia(
+  admin: SupabaseClient,
+  userId: string,
+  req: Request,
+): Promise<Response> {
+  let formData: FormData
+  try {
+    formData = await req.formData()
+  } catch {
+    throw new DriveApiError('Invalid multipart form data.', 400)
+  }
+
+  const action = formData.get('action')
+  if (action !== 'upload-media') {
+    throw new DriveApiError('Invalid multipart action. Expected "upload-media".', 400)
+  }
+
+  const fileEntry = formData.get('file')
+  if (!(fileEntry instanceof File)) {
+    throw new DriveApiError('Missing media file.', 400)
+  }
+
+  const kindEntry = formData.get('kind')
+  const kind = typeof kindEntry === 'string' ? kindEntry.trim().toLowerCase() : ''
+  if (!VALID_MEDIA_KINDS.has(kind)) {
+    throw new DriveApiError('Invalid media kind. Expected image, audio, or font.', 400)
+  }
+
+  if (fileEntry.size === 0) {
+    throw new DriveApiError('Media file is empty.', 400)
+  }
+
+  if (fileEntry.size > MAX_MEDIA_SIZE_BYTES) {
+    throw new DriveApiError('Media file exceeds the 25 MB limit.', 413)
+  }
+
+  const fileBytes = new Uint8Array(await fileEntry.arrayBuffer())
+  if (fileBytes.byteLength > MAX_MEDIA_SIZE_BYTES) {
+    throw new DriveApiError('Media file exceeds the 25 MB limit.', 413)
+  }
+
+  const clientSha = formData.get('sha256')
+  const normalizedClientSha =
+    typeof clientSha === 'string' && /^[a-f0-9]{64}$/i.test(clientSha.trim())
+      ? clientSha.trim().toLowerCase()
+      : null
+  const resolvedSha256 = normalizedClientSha ?? (await computeSha256Hex(fileBytes))
+
+  // Deduplication: return existing media record immediately when sha256 matches
+  const { data: existingByHash, error: hashLookupErr } = await admin
+    .from('user_media')
+    .select('id, filename, drive_file_id, mime_type, size_bytes, kind')
+    .eq('user_id', userId)
+    .eq('sha256', resolvedSha256)
+    .maybeSingle<Omit<UserMediaRow, 'user_id' | 'sha256'>>()
+
+  if (hashLookupErr) {
+    throw new DriveApiError(`Failed checking existing media: ${hashLookupErr.message}`, 500)
+  }
+
+  if (existingByHash) {
+    return jsonResponse({ media: existingByHash }, 200)
+  }
+
+  const accessToken = await getValidAccessToken(admin, userId)
+  const folderId = await ensureMediaFolder(admin, userId, accessToken)
+
+  const mimeType = fileEntry.type?.trim() || 'application/octet-stream'
+  let finalFilename = sanitizeMediaFilename(fileEntry.name || 'media', mimeType)
+
+  // Collision safety: if filename already exists with a different hash, add suffix
+  const { data: existingByName, error: nameLookupErr } = await admin
+    .from('user_media')
+    .select('id')
+    .eq('user_id', userId)
+    .eq('filename', finalFilename)
+    .maybeSingle()
+
+  if (nameLookupErr) {
+    throw new DriveApiError(`Failed checking media filename: ${nameLookupErr.message}`, 500)
+  }
+
+  if (existingByName) {
+    const hashSuffix = resolvedSha256.slice(0, 6)
+    finalFilename = appendFilenameSuffix(finalFilename, hashSuffix)
+
+    const { data: secondCheck } = await admin
+      .from('user_media')
+      .select('id')
+      .eq('user_id', userId)
+      .eq('filename', finalFilename)
+      .maybeSingle()
+
+    if (secondCheck) {
+      finalFilename = appendFilenameSuffix(
+        sanitizeMediaFilename(fileEntry.name || 'media', mimeType),
+        crypto.randomUUID().slice(0, 6),
+      )
+    }
+  }
+
+  // Upload raw binary bytes via Drive v3 multipart/related upload
+  const boundary = `kioku_media_${crypto.randomUUID().replace(/-/g, '')}`
+  const encoder = new TextEncoder()
+  const metadataPart = JSON.stringify({
+    name: finalFilename,
+    parents: [folderId],
+    mimeType,
+  })
+  const preamble = encoder.encode(
+    `--${boundary}\r\n` +
+      `Content-Type: application/json; charset=UTF-8\r\n\r\n` +
+      `${metadataPart}\r\n` +
+      `--${boundary}\r\n` +
+      `Content-Type: ${mimeType}\r\n\r\n`,
+  )
+  const epilogue = encoder.encode(`\r\n--${boundary}--`)
+
+  const multipartBytes = new Uint8Array(
+    preamble.byteLength + fileBytes.byteLength + epilogue.byteLength,
+  )
+  multipartBytes.set(preamble, 0)
+  multipartBytes.set(fileBytes, preamble.byteLength)
+  multipartBytes.set(epilogue, preamble.byteLength + fileBytes.byteLength)
+
+  const uploaded = await driveFetchJson<{ id?: string }>(
+    `${DRIVE_UPLOAD_ENDPOINT}?uploadType=multipart&fields=id,name,size,mimeType`,
+    accessToken,
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': `multipart/related; boundary=${boundary}`,
+      },
+      body: multipartBytes,
+    },
+  )
+
+  if (!uploaded.id) {
+    throw new DriveApiError('Google Drive did not return a file ID for uploaded media.', 502)
+  }
+
+  const { data: inserted, error: insertErr } = await admin
+    .from('user_media')
+    .insert({
+      user_id: userId,
+      filename: finalFilename,
+      drive_file_id: uploaded.id,
+      mime_type: mimeType,
+      size_bytes: fileBytes.byteLength,
+      kind,
+      sha256: resolvedSha256,
+    })
+    .select('id, filename, drive_file_id, mime_type, size_bytes, kind')
+    .single<Omit<UserMediaRow, 'user_id' | 'sha256'>>()
+
+  if (insertErr || !inserted) {
+    throw new DriveApiError(
+      `Media uploaded to Drive, but failed saving metadata: ${insertErr?.message ?? 'unknown error'}`,
+      500,
+    )
+  }
+
+  return jsonResponse({ media: inserted }, 200)
+}
+
+async function lookupOwnedMedia(
+  admin: SupabaseClient,
+  userId: string,
+  payload: Record<string, unknown>,
+): Promise<Omit<UserMediaRow, 'user_id' | 'sha256'> | null> {
+  const driveFileId =
+    typeof payload.driveFileId === 'string' ? payload.driveFileId.trim() : ''
+  const filename =
+    typeof payload.filename === 'string' ? payload.filename.trim() : ''
+
+  if (!driveFileId && !filename) {
+    throw new DriveApiError('Provide either driveFileId or filename.', 400)
+  }
+
+  let query = admin
+    .from('user_media')
+    .select('id, filename, drive_file_id, mime_type, size_bytes, kind')
+    .eq('user_id', userId)
+
+  query = driveFileId
+    ? query.eq('drive_file_id', driveFileId)
+    : query.eq('filename', filename)
+
+  const { data, error } = await query.maybeSingle<Omit<UserMediaRow, 'user_id' | 'sha256'>>()
+  if (error) {
+    throw new DriveApiError(`Failed looking up media record: ${error.message}`, 500)
+  }
+
+  return data ?? null
+}
+
+async function handleGetMedia(
+  admin: SupabaseClient,
+  userId: string,
+  payload: Record<string, unknown>,
+): Promise<Response> {
+  const mediaRow = await lookupOwnedMedia(admin, userId, payload)
+  if (!mediaRow) {
+    throw new DriveApiError('Media file not found.', 404)
+  }
+
+  const accessToken = await getValidAccessToken(admin, userId)
+  const url = `${DRIVE_FILES_ENDPOINT}/${encodeURIComponent(mediaRow.drive_file_id)}?alt=media`
+
+  const driveRes = await fetch(url, {
+    headers: { Authorization: `Bearer ${accessToken}` },
+  })
+
+  if (driveRes.status === 401) {
+    throw new DriveApiError('DRIVE_REAUTH_REQUIRED', 401, 'DRIVE_REAUTH_REQUIRED')
+  }
+
+  if (!driveRes.ok) {
+    throw new DriveApiError(
+      driveRes.status === 404
+        ? 'Media file was not found in Google Drive.'
+        : `Failed fetching media from Google Drive (${driveRes.status}).`,
+      driveRes.status >= 400 && driveRes.status < 500 ? driveRes.status : 502,
+    )
+  }
+
+  return new Response(driveRes.body, {
+    status: 200,
+    headers: {
+      ...CORS_HEADERS,
+      'Content-Type': mediaRow.mime_type || 'application/octet-stream',
+      'Cache-Control': 'private, max-age=31536000, immutable',
+    },
+  })
+}
+
+async function handleDeleteMedia(
+  admin: SupabaseClient,
+  userId: string,
+  payload: Record<string, unknown>,
+): Promise<Response> {
+  const mediaRow = await lookupOwnedMedia(admin, userId, payload)
+  if (!mediaRow) {
+    return jsonResponse({ deleted: false }, 200)
+  }
+
+  // Best-effort deletion from Google Drive
+  try {
+    const accessToken = await getValidAccessToken(admin, userId)
+    await fetch(
+      `${DRIVE_FILES_ENDPOINT}/${encodeURIComponent(mediaRow.drive_file_id)}`,
+      {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${accessToken}` },
+      },
+    )
+  } catch {
+    // Best-effort; still clean up metadata row.
+  }
+
+  const { error: deleteErr } = await admin
+    .from('user_media')
+    .delete()
+    .eq('user_id', userId)
+    .eq('id', mediaRow.id)
+
+  if (deleteErr) {
+    throw new DriveApiError(`Failed deleting media metadata: ${deleteErr.message}`, 500)
+  }
+
+  return jsonResponse({ deleted: true }, 200)
 }
 
 Deno.serve(async (req: Request) => {
@@ -1096,6 +1551,20 @@ Deno.serve(async (req: Request) => {
     )
   }
 
+  const contentType = (req.headers.get('content-type') ?? '').toLowerCase()
+  if (contentType.includes('multipart/form-data')) {
+    try {
+      return await handleUploadMedia(admin, user.id, req)
+    } catch (err: unknown) {
+      if (err instanceof DriveApiError) {
+        return jsonResponse({ error: err.code ?? err.message }, err.status)
+      }
+      const message =
+        err instanceof Error ? err.message : 'Unexpected server error.'
+      return jsonResponse({ error: message }, 500)
+    }
+  }
+
   let body: unknown
   try {
     body = await req.json()
@@ -1125,6 +1594,10 @@ Deno.serve(async (req: Request) => {
         return await handleDownloadBackup(admin, user.id, body)
       case 'restore-backup':
         return await handleRestoreBackup(admin, user.id, body)
+      case 'get-media':
+        return await handleGetMedia(admin, user.id, body)
+      case 'delete-media':
+        return await handleDeleteMedia(admin, user.id, body)
       default:
         return jsonResponse({ error: `Unknown action: ${body.action}` }, 400)
     }

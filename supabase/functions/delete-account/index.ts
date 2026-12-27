@@ -121,8 +121,8 @@ Deno.serve(async (req: Request) => {
   }
 
   // 3. Delete ALL user rows strictly in order:
-  //    revlog -> cards -> notes -> decks -> note_types -> user_fonts -> user_drive_tokens
-  //    (Drive backup files in Google Drive are intentionally left untouched.)
+  //    revlog -> cards -> notes -> decks -> note_types -> user_fonts -> user_media -> user_drive_tokens
+  //    (Drive backup and media files in Google Drive are intentionally left untouched.)
   const orderedTables = [
     'revlog',
     'cards',
@@ -130,6 +130,7 @@ Deno.serve(async (req: Request) => {
     'decks',
     'note_types',
     'user_fonts',
+    'user_media',
     'user_drive_tokens',
   ] as const
 

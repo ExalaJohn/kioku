@@ -722,6 +722,7 @@ export function NoteTypesPage({
                                   </div>
                                   <p className="truncate font-mono text-[11px] text-text-muted">
                                     {font.file_name} · {font.format}
+                                    {font.drive_file_id ? ' · Google Drive' : ''}
                                   </p>
                                 </div>
 

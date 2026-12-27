@@ -73,8 +73,9 @@ export interface UserFont {
   user_id: string
   family_name: string
   file_name: string
-  storage_path: string
-  public_url: string
+  storage_path: string | null
+  drive_file_id: string | null
+  public_url: string | null
   format: 'truetype' | 'opentype' | 'woff' | 'woff2'
   created_at: string
 }
