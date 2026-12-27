@@ -230,13 +230,13 @@ export function DecksPage({
             const isConfirming = confirmDeleteDeckId === deck.id
             return (
               <li key={deck.id} className="px-4 py-3.5">
-                <div className="flex items-center justify-between gap-2.5 sm:gap-3">
+                <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between sm:gap-4">
                   <button
                     type="button"
                     onClick={() => handleStudyClick(deck)}
-                    className="group min-w-0 flex-1 py-1 text-left focus:outline-none"
+                    className="group min-w-0 flex-1 text-left focus:outline-none sm:py-0.5"
                   >
-                    <div className="truncate text-base font-medium text-text group-hover:text-accent">
+                    <div className="line-clamp-2 break-words text-base font-medium leading-snug text-text group-hover:text-accent sm:line-clamp-1">
                       {deck.name}
                     </div>
                     <div className="mt-0.5 text-xs text-text-muted">
@@ -244,44 +244,46 @@ export function DecksPage({
                     </div>
                   </button>
 
-                  <div className="flex shrink-0 items-center gap-1.5 sm:gap-2">
+                  <div className="flex items-center justify-between gap-2 sm:shrink-0 sm:justify-end">
                     <QueueCounters counts={deck.queueCounts} />
 
-                    <button
-                      type="button"
-                      onClick={() => handleStudyClick(deck)}
-                      className={`min-h-[44px] rounded-md px-3 text-sm font-medium transition-opacity sm:min-h-[36px] sm:px-3.5 ${
-                        deck.queueCounts.totalActionable > 0
-                          ? 'bg-accent text-[#FCFBF8] hover:opacity-90'
-                          : 'border border-border bg-surface-subtle text-text-muted hover:text-text'
-                      }`}
-                    >
-                      Study
-                    </button>
+                    <div className="flex shrink-0 items-center gap-1.5 sm:gap-2">
+                      <button
+                        type="button"
+                        onClick={() => handleStudyClick(deck)}
+                        className={`min-h-[44px] rounded-md px-3.5 text-sm font-medium transition-opacity sm:min-h-[36px] ${
+                          deck.queueCounts.totalActionable > 0
+                            ? 'bg-accent text-[#FCFBF8] hover:opacity-90'
+                            : 'border border-border bg-surface-subtle text-text-muted hover:text-text'
+                        }`}
+                      >
+                        Study
+                      </button>
 
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setConfirmDeleteDeckId(null)
-                        onBrowseDeck(deck.id)
-                      }}
-                      title={`Browse cards in ${deck.name}`}
-                      className="min-h-[44px] rounded-md border border-border bg-surface px-2.5 text-xs font-medium text-text-muted transition-colors hover:bg-surface-subtle hover:text-text sm:min-h-[36px]"
-                    >
-                      Cards
-                    </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setConfirmDeleteDeckId(null)
+                          onBrowseDeck(deck.id)
+                        }}
+                        title={`Browse cards in ${deck.name}`}
+                        className="min-h-[44px] rounded-md border border-border bg-surface px-2.5 text-xs font-medium text-text-muted transition-colors hover:bg-surface-subtle hover:text-text sm:min-h-[36px]"
+                      >
+                        Cards
+                      </button>
 
-                    <button
-                      type="button"
-                      aria-label={`Delete deck ${deck.name}`}
-                      title={`Delete ${deck.name}`}
-                      onClick={() =>
-                        setConfirmDeleteDeckId(isConfirming ? null : deck.id)
-                      }
-                      className="inline-flex min-h-[44px] min-w-[44px] items-center justify-center rounded-md text-text-muted transition-colors hover:bg-surface-subtle hover:text-stamp sm:min-h-[36px] sm:min-w-[36px]"
-                    >
-                      <TrashIcon />
-                    </button>
+                      <button
+                        type="button"
+                        aria-label={`Delete deck ${deck.name}`}
+                        title={`Delete ${deck.name}`}
+                        onClick={() =>
+                          setConfirmDeleteDeckId(isConfirming ? null : deck.id)
+                        }
+                        className="inline-flex min-h-[44px] min-w-[40px] items-center justify-center rounded-md text-text-muted transition-colors hover:bg-surface-subtle hover:text-stamp sm:min-h-[36px] sm:min-w-[36px]"
+                      >
+                        <TrashIcon />
+                      </button>
+                    </div>
                   </div>
                 </div>
 
