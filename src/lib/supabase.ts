@@ -9,4 +9,12 @@ if (!supabaseUrl || !supabasePublishableKey) {
   )
 }
 
-export const supabase = createClient(supabaseUrl, supabasePublishableKey)
+const isDriveCallbackRoute =
+  typeof window !== 'undefined' &&
+  window.location.pathname.replace(/\/+$/, '') === '/drive-callback'
+
+export const supabase = createClient(supabaseUrl, supabasePublishableKey, {
+  auth: {
+    detectSessionInUrl: !isDriveCallbackRoute,
+  },
+})

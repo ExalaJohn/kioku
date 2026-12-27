@@ -7,9 +7,15 @@ interface AccountMenuProps {
   email: string | undefined
   signingOut: boolean
   onSignOut: () => Promise<void>
+  onOpenBackups: () => void
 }
 
-export function AccountMenu({ email, signingOut, onSignOut }: AccountMenuProps) {
+export function AccountMenu({
+  email,
+  signingOut,
+  onSignOut,
+  onOpenBackups,
+}: AccountMenuProps) {
   const [menuOpen, setMenuOpen] = useState(false)
   const [deleteModalOpen, setDeleteModalOpen] = useState(false)
   const [confirmText, setConfirmText] = useState('')
@@ -163,6 +169,18 @@ export function AccountMenu({ email, signingOut, onSignOut }: AccountMenuProps) 
                 <p className="truncate text-xs font-medium text-text">{email}</p>
               </div>
             )}
+
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                setMenuOpen(false)
+                onOpenBackups()
+              }}
+              className="flex min-h-[44px] w-full items-center px-3 text-left text-sm text-text transition-colors hover:bg-surface-subtle sm:min-h-[38px]"
+            >
+              Backups
+            </button>
 
             <button
               type="button"

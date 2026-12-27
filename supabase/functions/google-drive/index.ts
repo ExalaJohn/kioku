@@ -1,0 +1,972 @@
+import { createClient, type SupabaseClient } from 'https://esm.sh/@supabase/supabase-js@2'
+
+const CORS_HEADERS = {
+  'Access-Control-Allow-Origin': '*',
+  'Access-Control-Allow-Headers':
+    'authorization, x-client-info, apikey, content-type',
+  'Access-Control-Allow-Methods': 'POST, OPTIONS',
+}
+
+const GOOGLE_TOKEN_ENDPOINT = 'https://oauth2.googleapis.com/token'
+const GOOGLE_REVOKE_ENDPOINT = 'https://oauth2.googleapis.com/revoke'
+const DRIVE_FILES_ENDPOINT = 'https://www.googleapis.com/drive/v3/files'
+const DRIVE_UPLOAD_ENDPOINT = 'https://www.googleapis.com/upload/drive/v3/files'
+const FOLDER_MIME_TYPE = 'application/vnd.google-apps.folder'
+
+const ACCESS_TOKEN_BUFFER_MS = 2 * 60 * 1000
+const FETCH_PAGE_SIZE = 1000
+const INSERT_BATCH_SIZE = 200
+
+class DriveApiError extends Error {
+  status: number
+  code?: string
+
+  constructor(message: string, status: number, code?: string) {
+    super(message)
+    this.status = status
+    this.code = code
+  }
+}
+
+interface DriveTokenRow {
+  user_id: string
+  refresh_token: string
+  access_token: string | null
+  access_token_expires_at: string | null
+  backup_folder_id: string | null
+  last_backup_at: string | null
+}
+
+interface ValidatedBackupPayload {
+  version: 1
+  data: {
+    note_types: Record<string, unknown>[]
+    decks: Record<string, unknown>[]
+    notes: Record<string, unknown>[]
+    cards: Record<string, unknown>[]
+    revlog: Record<string, unknown>[]
+  }
+}
+
+function jsonResponse(body: unknown, status: number): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: {
+      ...CORS_HEADERS,
+      'Content-Type': 'application/json',
+    },
+  })
+}
+
+function getGoogleOAuthCredentials(): { clientId: string; clientSecret: string } {
+  const clientId = Deno.env.get('GOOGLE_CLIENT_ID')
+  const clientSecret = Deno.env.get('GOOGLE_CLIENT_SECRET')
+  if (!clientId || !clientSecret) {
+    throw new DriveApiError('Google Drive server credentials are missing.', 500)
+  }
+  return { clientId, clientSecret }
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function formatBackupFileName(date: Date): string {
+  const pad = (n: number) => String(n).padStart(2, '0')
+  const yyyy = date.getUTCFullYear()
+  const mm = pad(date.getUTCMonth() + 1)
+  const dd = pad(date.getUTCDate())
+  const hh = pad(date.getUTCHours())
+  const min = pad(date.getUTCMinutes())
+  return `kioku-backup-${yyyy}-${mm}-${dd}-${hh}${min}.json`
+}
+
+async function getValidAccessToken(
+  admin: SupabaseClient,
+  userId: string,
+): Promise<string> {
+  const { data: row, error } = await admin
+    .from('user_drive_tokens')
+    .select('user_id, refresh_token, access_token, access_token_expires_at')
+    .eq('user_id', userId)
+    .maybeSingle<Pick<DriveTokenRow, 'user_id' | 'refresh_token' | 'access_token' | 'access_token_expires_at'>>()
+
+  if (error) {
+    throw new DriveApiError(`Failed reading Google Drive credentials: ${error.message}`, 500)
+  }
+
+  if (!row || !row.refresh_token) {
+    throw new DriveApiError('Google Drive is not connected.', 400)
+  }
+
+  if (row.access_token && row.access_token_expires_at) {
+    const expiresAtMs = Date.parse(row.access_token_expires_at)
+    if (!Number.isNaN(expiresAtMs) && expiresAtMs - Date.now() > ACCESS_TOKEN_BUFFER_MS) {
+      return row.access_token
+    }
+  }
+
+  const { clientId, clientSecret } = getGoogleOAuthCredentials()
+
+  const body = new URLSearchParams({
+    client_id: clientId,
+    client_secret: clientSecret,
+    refresh_token: row.refresh_token,
+    grant_type: 'refresh_token',
+  })
+
+  const tokenRes = await fetch(GOOGLE_TOKEN_ENDPOINT, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: body.toString(),
+  })
+
+  const tokenData = (await tokenRes.json().catch(() => ({}))) as {
+    access_token?: string
+    expires_in?: number
+    refresh_token?: string
+    error?: string
+    error_description?: string
+  }
+
+  if (!tokenRes.ok || !tokenData.access_token) {
+    if (tokenData.error === 'invalid_grant') {
+      throw new DriveApiError('DRIVE_REAUTH_REQUIRED', 401, 'DRIVE_REAUTH_REQUIRED')
+    }
+    throw new DriveApiError(
+      tokenData.error_description || tokenData.error || 'Failed to refresh Google Drive access token.',
+      502,
+    )
+  }
+
+  const expiresInSec =
+    typeof tokenData.expires_in === 'number' && tokenData.expires_in > 0
+      ? tokenData.expires_in
+      : 3600
+  const expiresAtIso = new Date(Date.now() + expiresInSec * 1000).toISOString()
+
+  const updatePayload: Record<string, string> = {
+    access_token: tokenData.access_token,
+    access_token_expires_at: expiresAtIso,
+  }
+  if (tokenData.refresh_token) {
+    updatePayload.refresh_token = tokenData.refresh_token
+  }
+
+  const { error: updateError } = await admin
+    .from('user_drive_tokens')
+    .update(updatePayload)
+    .eq('user_id', userId)
+
+  if (updateError) {
+    throw new DriveApiError(
+      `Failed saving refreshed Google Drive token: ${updateError.message}`,
+      500,
+    )
+  }
+
+  return tokenData.access_token
+}
+
+async function driveFetchJson<T>(
+  url: string,
+  accessToken: string,
+  init: RequestInit = {},
+): Promise<T> {
+  const headers = new Headers(init.headers)
+  headers.set('Authorization', `Bearer ${accessToken}`)
+
+  const res = await fetch(url, {
+    ...init,
+    headers,
+  })
+
+  if (res.status === 401) {
+    throw new DriveApiError('DRIVE_REAUTH_REQUIRED', 401, 'DRIVE_REAUTH_REQUIRED')
+  }
+
+  const text = await res.text()
+  let parsed: unknown = null
+  if (text) {
+    try {
+      parsed = JSON.parse(text)
+    } catch {
+      parsed = null
+    }
+  }
+
+  if (!res.ok) {
+    const apiMessage =
+      isPlainObject(parsed) &&
+      isPlainObject(parsed.error) &&
+      typeof parsed.error.message === 'string'
+        ? parsed.error.message
+        : `Google Drive request failed (${res.status}).`
+    throw new DriveApiError(apiMessage, res.status >= 400 && res.status < 500 ? res.status : 502)
+  }
+
+  return parsed as T
+}
+
+async function isDriveFolderUsable(
+  folderId: string,
+  accessToken: string,
+): Promise<boolean> {
+  const url = `${DRIVE_FILES_ENDPOINT}/${encodeURIComponent(folderId)}?fields=id,trashed,mimeType,parents`
+  const res = await fetch(url, {
+    headers: { Authorization: `Bearer ${accessToken}` },
+  })
+
+  if (res.status === 401) {
+    throw new DriveApiError('DRIVE_REAUTH_REQUIRED', 401, 'DRIVE_REAUTH_REQUIRED')
+  }
+
+  if (!res.ok) {
+    return false
+  }
+
+  const meta = (await res.json().catch(() => null)) as {
+    id?: string
+    trashed?: boolean
+    mimeType?: string
+    parents?: string[]
+  } | null
+
+  if (!meta || meta.trashed || meta.mimeType !== FOLDER_MIME_TYPE) {
+    return false
+  }
+
+  // Also ensure parent "Kioku" folder was not trashed
+  const parentId = meta.parents?.[0]
+  if (parentId) {
+    const parentUrl = `${DRIVE_FILES_ENDPOINT}/${encodeURIComponent(parentId)}?fields=id,trashed`
+    const parentRes = await fetch(parentUrl, {
+      headers: { Authorization: `Bearer ${accessToken}` },
+    })
+    if (parentRes.status === 401) {
+      throw new DriveApiError('DRIVE_REAUTH_REQUIRED', 401, 'DRIVE_REAUTH_REQUIRED')
+    }
+    if (!parentRes.ok) {
+      return false
+    }
+    const parentMeta = (await parentRes.json().catch(() => null)) as {
+      trashed?: boolean
+    } | null
+    if (!parentMeta || parentMeta.trashed) {
+      return false
+    }
+  }
+
+  return true
+}
+
+async function findOrCreateChildFolder(
+  name: string,
+  parentId: string,
+  accessToken: string,
+): Promise<string> {
+  const escapedName = name.replace(/\\/g, '\\\\').replace(/'/g, "\\'")
+  const escapedParent = parentId.replace(/\\/g, '\\\\').replace(/'/g, "\\'")
+  const q = `name = '${escapedName}' and mimeType = '${FOLDER_MIME_TYPE}' and '${escapedParent}' in parents and trashed = false`
+
+  const listParams = new URLSearchParams({
+    q,
+    spaces: 'drive',
+    fields: 'files(id,name)',
+    pageSize: '1',
+  })
+
+  const listed = await driveFetchJson<{ files?: Array<{ id?: string }> }>(
+    `${DRIVE_FILES_ENDPOINT}?${listParams.toString()}`,
+    accessToken,
+  )
+
+  const existingId = listed.files?.[0]?.id
+  if (existingId) {
+    return existingId
+  }
+
+  const created = await driveFetchJson<{ id?: string }>(
+    `${DRIVE_FILES_ENDPOINT}?fields=id`,
+    accessToken,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name,
+        mimeType: FOLDER_MIME_TYPE,
+        parents: [parentId],
+      }),
+    },
+  )
+
+  if (!created.id) {
+    throw new DriveApiError(`Failed to create "${name}" folder in Google Drive.`, 502)
+  }
+
+  return created.id
+}
+
+async function ensureBackupFolder(
+  admin: SupabaseClient,
+  userId: string,
+  accessToken: string,
+): Promise<string> {
+  const { data: row, error } = await admin
+    .from('user_drive_tokens')
+    .select('backup_folder_id')
+    .eq('user_id', userId)
+    .maybeSingle<Pick<DriveTokenRow, 'backup_folder_id'>>()
+
+  if (error) {
+    throw new DriveApiError(`Failed checking cached backup folder: ${error.message}`, 500)
+  }
+
+  if (row?.backup_folder_id) {
+    const usable = await isDriveFolderUsable(row.backup_folder_id, accessToken)
+    if (usable) {
+      return row.backup_folder_id
+    }
+  }
+
+  const kiokuFolderId = await findOrCreateChildFolder('Kioku', 'root', accessToken)
+  const backupsFolderId = await findOrCreateChildFolder('Backups', kiokuFolderId, accessToken)
+
+  const { error: updateError } = await admin
+    .from('user_drive_tokens')
+    .update({ backup_folder_id: backupsFolderId })
+    .eq('user_id', userId)
+
+  if (updateError) {
+    throw new DriveApiError(`Failed caching backup folder ID: ${updateError.message}`, 500)
+  }
+
+  return backupsFolderId
+}
+
+async function fetchAllUserRows(
+  admin: SupabaseClient,
+  table: string,
+  userId: string,
+): Promise<Record<string, unknown>[]> {
+  const rows: Record<string, unknown>[] = []
+  let offset = 0
+
+  while (true) {
+    const { data, error } = await admin
+      .from(table)
+      .select('*')
+      .eq('user_id', userId)
+      .order('id', { ascending: true })
+      .range(offset, offset + FETCH_PAGE_SIZE - 1)
+
+    if (error) {
+      throw new DriveApiError(`Failed exporting ${table}: ${error.message}`, 500)
+    }
+
+    const batch = (data ?? []) as Record<string, unknown>[]
+    rows.push(...batch)
+
+    if (batch.length < FETCH_PAGE_SIZE) {
+      break
+    }
+    offset += FETCH_PAGE_SIZE
+  }
+
+  return rows
+}
+
+async function downloadDriveFileJson(
+  fileId: string,
+  accessToken: string,
+): Promise<unknown> {
+  const url = `${DRIVE_FILES_ENDPOINT}/${encodeURIComponent(fileId)}?alt=media`
+  const res = await fetch(url, {
+    headers: { Authorization: `Bearer ${accessToken}` },
+  })
+
+  if (res.status === 401) {
+    throw new DriveApiError('DRIVE_REAUTH_REQUIRED', 401, 'DRIVE_REAUTH_REQUIRED')
+  }
+
+  if (!res.ok) {
+    throw new DriveApiError(
+      res.status === 404
+        ? 'Backup file was not found in Google Drive.'
+        : `Failed downloading backup file from Google Drive (${res.status}).`,
+      res.status >= 400 && res.status < 500 ? res.status : 502,
+    )
+  }
+
+  const rawText = await res.text()
+  try {
+    return JSON.parse(rawText)
+  } catch {
+    throw new DriveApiError('Backup file is not valid JSON.', 400)
+  }
+}
+
+function validateBackupPayload(input: unknown): ValidatedBackupPayload {
+  if (!isPlainObject(input)) {
+    throw new DriveApiError('Invalid backup format: expected a JSON object.', 400)
+  }
+
+  if (input.version !== 1) {
+    throw new DriveApiError('Unsupported backup version. Expected version 1.', 400)
+  }
+
+  if (!isPlainObject(input.data)) {
+    throw new DriveApiError('Invalid backup format: missing "data" section.', 400)
+  }
+
+  const requiredTables = ['note_types', 'decks', 'notes', 'cards', 'revlog'] as const
+  for (const table of requiredTables) {
+    const arr = input.data[table]
+    if (!Array.isArray(arr)) {
+      throw new DriveApiError(`Invalid backup format: "data.${table}" must be an array.`, 400)
+    }
+    for (let i = 0; i < arr.length; i += 1) {
+      if (!isPlainObject(arr[i])) {
+        throw new DriveApiError(
+          `Invalid backup format: "data.${table}[${i}]" must be an object.`,
+          400,
+        )
+      }
+    }
+  }
+
+  return {
+    version: 1,
+    data: {
+      note_types: input.data.note_types as Record<string, unknown>[],
+      decks: input.data.decks as Record<string, unknown>[],
+      notes: input.data.notes as Record<string, unknown>[],
+      cards: input.data.cards as Record<string, unknown>[],
+      revlog: input.data.revlog as Record<string, unknown>[],
+    },
+  }
+}
+
+function remapBackupRowsForUser(
+  data: ValidatedBackupPayload['data'],
+  userId: string,
+): ValidatedBackupPayload['data'] {
+  const allRows = [
+    ...data.note_types,
+    ...data.decks,
+    ...data.notes,
+    ...data.cards,
+    ...data.revlog,
+  ]
+
+  // If the backup originated from a different user account, generate fresh UUIDs
+  // while preserving every foreign key relationship so cross-account restores on
+  // the same Supabase project never hit primary-key collisions.
+  const isForeignUserBackup = allRows.some(
+    (row) => typeof row.user_id === 'string' && row.user_id.length > 0 && row.user_id !== userId,
+  )
+
+  if (!isForeignUserBackup) {
+    return {
+      note_types: data.note_types.map((row) => ({ ...row, user_id: userId })),
+      decks: data.decks.map((row) => ({ ...row, user_id: userId })),
+      notes: data.notes.map((row) => ({ ...row, user_id: userId })),
+      cards: data.cards.map((row) => ({ ...row, user_id: userId })),
+      revlog: data.revlog.map((row) => ({ ...row, user_id: userId })),
+    }
+  }
+
+  const noteTypeIdMap = new Map<string, string>()
+  const deckIdMap = new Map<string, string>()
+  const noteIdMap = new Map<string, string>()
+  const cardIdMap = new Map<string, string>()
+
+  const noteTypes = data.note_types.map((row) => {
+    const newId = crypto.randomUUID()
+    if (typeof row.id === 'string' && row.id) {
+      noteTypeIdMap.set(row.id, newId)
+    }
+    return { ...row, id: newId, user_id: userId }
+  })
+
+  const decks = data.decks.map((row) => {
+    const newId = crypto.randomUUID()
+    if (typeof row.id === 'string' && row.id) {
+      deckIdMap.set(row.id, newId)
+    }
+    return { ...row, id: newId, user_id: userId }
+  })
+
+  const notes = data.notes.map((row) => {
+    const newId = crypto.randomUUID()
+    if (typeof row.id === 'string' && row.id) {
+      noteIdMap.set(row.id, newId)
+    }
+    const oldNtId = typeof row.note_type_id === 'string' ? row.note_type_id : ''
+    return {
+      ...row,
+      id: newId,
+      user_id: userId,
+      note_type_id: noteTypeIdMap.get(oldNtId) ?? row.note_type_id,
+    }
+  })
+
+  const cards = data.cards.map((row) => {
+    const newId = crypto.randomUUID()
+    if (typeof row.id === 'string' && row.id) {
+      cardIdMap.set(row.id, newId)
+    }
+    const oldNoteId = typeof row.note_id === 'string' ? row.note_id : ''
+    const oldDeckId = typeof row.deck_id === 'string' ? row.deck_id : ''
+    return {
+      ...row,
+      id: newId,
+      user_id: userId,
+      note_id: noteIdMap.get(oldNoteId) ?? row.note_id,
+      deck_id: deckIdMap.get(oldDeckId) ?? row.deck_id,
+    }
+  })
+
+  const revlog = data.revlog.map((row) => {
+    const oldCardId = typeof row.card_id === 'string' ? row.card_id : ''
+    return {
+      ...row,
+      id: crypto.randomUUID(),
+      user_id: userId,
+      card_id: cardIdMap.get(oldCardId) ?? row.card_id,
+    }
+  })
+
+  return {
+    note_types: noteTypes,
+    decks,
+    notes,
+    cards,
+    revlog,
+  }
+}
+
+async function insertRowsInBatches(
+  admin: SupabaseClient,
+  table: string,
+  rows: Record<string, unknown>[],
+): Promise<void> {
+  for (let i = 0; i < rows.length; i += INSERT_BATCH_SIZE) {
+    const chunk = rows.slice(i, i + INSERT_BATCH_SIZE)
+    const { error } = await admin.from(table).insert(chunk)
+    if (error) {
+      throw new DriveApiError(`Failed inserting into ${table}: ${error.message}`, 500)
+    }
+  }
+}
+
+async function handleStatus(
+  admin: SupabaseClient,
+  userId: string,
+): Promise<Response> {
+  const { data, error } = await admin
+    .from('user_drive_tokens')
+    .select('user_id, last_backup_at')
+    .eq('user_id', userId)
+    .maybeSingle<Pick<DriveTokenRow, 'user_id' | 'last_backup_at'>>()
+
+  if (error) {
+    throw new DriveApiError(`Failed checking Google Drive status: ${error.message}`, 500)
+  }
+
+  return jsonResponse(
+    {
+      connected: Boolean(data),
+      lastBackupAt: data?.last_backup_at ?? null,
+    },
+    200,
+  )
+}
+
+async function handleExchangeCode(
+  admin: SupabaseClient,
+  userId: string,
+  payload: Record<string, unknown>,
+): Promise<Response> {
+  const code = typeof payload.code === 'string' ? payload.code.trim() : ''
+  const redirectUri =
+    typeof payload.redirectUri === 'string' ? payload.redirectUri.trim() : ''
+
+  if (!code || !redirectUri) {
+    throw new DriveApiError('Missing authorization code or redirect URI.', 400)
+  }
+
+  const { clientId, clientSecret } = getGoogleOAuthCredentials()
+
+  const formBody = new URLSearchParams({
+    code,
+    client_id: clientId,
+    client_secret: clientSecret,
+    redirect_uri: redirectUri,
+    grant_type: 'authorization_code',
+  })
+
+  const tokenRes = await fetch(GOOGLE_TOKEN_ENDPOINT, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: formBody.toString(),
+  })
+
+  const tokenData = (await tokenRes.json().catch(() => ({}))) as {
+    access_token?: string
+    refresh_token?: string
+    expires_in?: number
+    error?: string
+    error_description?: string
+  }
+
+  if (!tokenRes.ok) {
+    throw new DriveApiError(
+      tokenData.error_description || tokenData.error || 'Google OAuth code exchange failed.',
+      400,
+    )
+  }
+
+  if (!tokenData.refresh_token) {
+    throw new DriveApiError(
+      'Google did not return a refresh token. Please remove Kioku from your Google Account permissions and connect again.',
+      400,
+    )
+  }
+
+  const expiresInSec =
+    typeof tokenData.expires_in === 'number' && tokenData.expires_in > 0
+      ? tokenData.expires_in
+      : 3600
+  const expiresAtIso = new Date(Date.now() + expiresInSec * 1000).toISOString()
+
+  const { error: upsertError } = await admin.from('user_drive_tokens').upsert(
+    {
+      user_id: userId,
+      refresh_token: tokenData.refresh_token,
+      access_token: tokenData.access_token ?? null,
+      access_token_expires_at: expiresAtIso,
+    },
+    { onConflict: 'user_id' },
+  )
+
+  if (upsertError) {
+    throw new DriveApiError(`Failed saving Google Drive connection: ${upsertError.message}`, 500)
+  }
+
+  return jsonResponse({ connected: true }, 200)
+}
+
+async function handleDisconnect(
+  admin: SupabaseClient,
+  userId: string,
+): Promise<Response> {
+  const { data: row, error: fetchError } = await admin
+    .from('user_drive_tokens')
+    .select('refresh_token')
+    .eq('user_id', userId)
+    .maybeSingle<Pick<DriveTokenRow, 'refresh_token'>>()
+
+  if (fetchError) {
+    throw new DriveApiError(`Failed reading Google Drive connection: ${fetchError.message}`, 500)
+  }
+
+  if (row?.refresh_token) {
+    try {
+      await fetch(GOOGLE_REVOKE_ENDPOINT, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({ token: row.refresh_token }).toString(),
+      })
+    } catch {
+      // Best-effort revocation; still disconnect locally.
+    }
+  }
+
+  const { error: deleteError } = await admin
+    .from('user_drive_tokens')
+    .delete()
+    .eq('user_id', userId)
+
+  if (deleteError) {
+    throw new DriveApiError(`Failed disconnecting Google Drive: ${deleteError.message}`, 500)
+  }
+
+  return jsonResponse({ connected: false }, 200)
+}
+
+async function handleBackup(
+  admin: SupabaseClient,
+  userId: string,
+): Promise<Response> {
+  const accessToken = await getValidAccessToken(admin, userId)
+  const folderId = await ensureBackupFolder(admin, userId, accessToken)
+
+  const [noteTypes, decks, notes, cards, revlog, userFonts] = await Promise.all([
+    fetchAllUserRows(admin, 'note_types', userId),
+    fetchAllUserRows(admin, 'decks', userId),
+    fetchAllUserRows(admin, 'notes', userId),
+    fetchAllUserRows(admin, 'cards', userId),
+    fetchAllUserRows(admin, 'revlog', userId),
+    fetchAllUserRows(admin, 'user_fonts', userId),
+  ])
+
+  const now = new Date()
+  const exportedAt = now.toISOString()
+  const fileName = formatBackupFileName(now)
+
+  const backupPayload = {
+    version: 1,
+    app: 'kioku',
+    exportedAt,
+    counts: {
+      note_types: noteTypes.length,
+      decks: decks.length,
+      notes: notes.length,
+      cards: cards.length,
+      revlog: revlog.length,
+      user_fonts: userFonts.length,
+    },
+    data: {
+      note_types: noteTypes,
+      decks,
+      notes,
+      cards,
+      revlog,
+      user_fonts: userFonts,
+    },
+  }
+
+  const boundary = `kioku_backup_${crypto.randomUUID().replace(/-/g, '')}`
+  const metadataPart = JSON.stringify({
+    name: fileName,
+    parents: [folderId],
+    mimeType: 'application/json',
+  })
+  const mediaPart = JSON.stringify(backupPayload)
+
+  const multipartString =
+    `--${boundary}\r\n` +
+    `Content-Type: application/json; charset=UTF-8\r\n\r\n` +
+    `${metadataPart}\r\n` +
+    `--${boundary}\r\n` +
+    `Content-Type: application/json; charset=UTF-8\r\n\r\n` +
+    `${mediaPart}\r\n` +
+    `--${boundary}--`
+
+  const encodedBody = new TextEncoder().encode(multipartString)
+
+  const uploaded = await driveFetchJson<{
+    id?: string
+    name?: string
+    size?: string
+    createdTime?: string
+  }>(
+    `${DRIVE_UPLOAD_ENDPOINT}?uploadType=multipart&fields=id,name,size,createdTime`,
+    accessToken,
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': `multipart/related; boundary=${boundary}`,
+      },
+      body: encodedBody,
+    },
+  )
+
+  const { error: updateErr } = await admin
+    .from('user_drive_tokens')
+    .update({ last_backup_at: exportedAt })
+    .eq('user_id', userId)
+
+  if (updateErr) {
+    throw new DriveApiError(`Backup uploaded, but failed updating last_backup_at: ${updateErr.message}`, 500)
+  }
+
+  return jsonResponse(
+    {
+      file: {
+        id: uploaded.id ?? '',
+        name: uploaded.name ?? fileName,
+        size: uploaded.size ?? String(encodedBody.byteLength),
+        createdTime: uploaded.createdTime ?? exportedAt,
+      },
+    },
+    200,
+  )
+}
+
+async function handleListBackups(
+  admin: SupabaseClient,
+  userId: string,
+): Promise<Response> {
+  const accessToken = await getValidAccessToken(admin, userId)
+  const folderId = await ensureBackupFolder(admin, userId, accessToken)
+
+  const escapedFolderId = folderId.replace(/\\/g, '\\\\').replace(/'/g, "\\'")
+  const params = new URLSearchParams({
+    q: `'${escapedFolderId}' in parents and trashed = false and mimeType != '${FOLDER_MIME_TYPE}'`,
+    orderBy: 'createdTime desc',
+    fields: 'files(id,name,size,createdTime)',
+    pageSize: '100',
+  })
+
+  const listed = await driveFetchJson<{
+    files?: Array<{
+      id: string
+      name: string
+      size?: string
+      createdTime?: string
+    }>
+  }>(`${DRIVE_FILES_ENDPOINT}?${params.toString()}`, accessToken)
+
+  return jsonResponse({ files: listed.files ?? [] }, 200)
+}
+
+async function handleDownloadBackup(
+  admin: SupabaseClient,
+  userId: string,
+  payload: Record<string, unknown>,
+): Promise<Response> {
+  const fileId = typeof payload.fileId === 'string' ? payload.fileId.trim() : ''
+  if (!fileId) {
+    throw new DriveApiError('Missing fileId.', 400)
+  }
+
+  const accessToken = await getValidAccessToken(admin, userId)
+  const backupJson = await downloadDriveFileJson(fileId, accessToken)
+
+  return jsonResponse(backupJson, 200)
+}
+
+async function handleRestoreBackup(
+  admin: SupabaseClient,
+  userId: string,
+  payload: Record<string, unknown>,
+): Promise<Response> {
+  let rawBackup: unknown = payload.backup
+
+  if (rawBackup === undefined || rawBackup === null) {
+    const fileId = typeof payload.fileId === 'string' ? payload.fileId.trim() : ''
+    if (!fileId) {
+      throw new DriveApiError('Provide either a Drive fileId or a backup JSON payload.', 400)
+    }
+    const accessToken = await getValidAccessToken(admin, userId)
+    rawBackup = await downloadDriveFileJson(fileId, accessToken)
+  }
+
+  // 1. Validate structure strictly BEFORE deleting any live data
+  const validated = validateBackupPayload(rawBackup)
+  const remapped = remapBackupRowsForUser(validated.data, userId)
+
+  // 2. Delete existing user rows in strict FK-safe order
+  const deleteOrder = ['revlog', 'cards', 'notes', 'decks', 'note_types'] as const
+  for (const table of deleteOrder) {
+    const { error } = await admin.from(table).delete().eq('user_id', userId)
+    if (error) {
+      throw new DriveApiError(`Failed clearing existing ${table}: ${error.message}`, 500)
+    }
+  }
+
+  // 3. Insert restored rows in strict parent-first order in batches of 200
+  const insertOrder = ['note_types', 'decks', 'notes', 'cards', 'revlog'] as const
+  for (const table of insertOrder) {
+    const rows = remapped[table]
+    if (rows.length > 0) {
+      await insertRowsInBatches(admin, table, rows)
+    }
+  }
+
+  return jsonResponse(
+    {
+      restored: {
+        note_types: remapped.note_types.length,
+        decks: remapped.decks.length,
+        notes: remapped.notes.length,
+        cards: remapped.cards.length,
+        revlog: remapped.revlog.length,
+      },
+    },
+    200,
+  )
+}
+
+Deno.serve(async (req: Request) => {
+  if (req.method === 'OPTIONS') {
+    return new Response('ok', { headers: CORS_HEADERS })
+  }
+
+  if (req.method !== 'POST') {
+    return jsonResponse({ error: 'Method not allowed.' }, 405)
+  }
+
+  const supabaseUrl = Deno.env.get('SUPABASE_URL')
+  const serviceRoleKey = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')
+  if (!supabaseUrl || !serviceRoleKey) {
+    return jsonResponse({ error: 'Server configuration missing.' }, 500)
+  }
+
+  const authHeader = req.headers.get('Authorization')
+  const token = authHeader?.replace(/^Bearer\s+/i, '').trim()
+  if (!token) {
+    return jsonResponse({ error: 'Missing Authorization token.' }, 401)
+  }
+
+  const admin = createClient(supabaseUrl, serviceRoleKey, {
+    auth: {
+      autoRefreshToken: false,
+      persistSession: false,
+    },
+  })
+
+  // Validate caller JWT via admin.auth.getUser(token) on every request
+  const {
+    data: { user },
+    error: authError,
+  } = await admin.auth.getUser(token)
+
+  if (authError || !user) {
+    return jsonResponse(
+      { error: authError?.message ?? 'Invalid or expired session.' },
+      401,
+    )
+  }
+
+  let body: unknown
+  try {
+    body = await req.json()
+  } catch {
+    return jsonResponse({ error: 'Invalid JSON request body.' }, 400)
+  }
+
+  if (!isPlainObject(body) || typeof body.action !== 'string') {
+    return jsonResponse({ error: 'Missing or invalid "action" field.' }, 400)
+  }
+
+  try {
+    switch (body.action) {
+      case 'status':
+        return await handleStatus(admin, user.id)
+      case 'exchange-code':
+        return await handleExchangeCode(admin, user.id, body)
+      case 'disconnect':
+        return await handleDisconnect(admin, user.id)
+      case 'backup':
+        return await handleBackup(admin, user.id)
+      case 'list-backups':
+        return await handleListBackups(admin, user.id)
+      case 'download-backup':
+        return await handleDownloadBackup(admin, user.id, body)
+      case 'restore-backup':
+        return await handleRestoreBackup(admin, user.id, body)
+      default:
+        return jsonResponse({ error: `Unknown action: ${body.action}` }, 400)
+    }
+  } catch (err: unknown) {
+    if (err instanceof DriveApiError) {
+      return jsonResponse({ error: err.code ?? err.message }, err.status)
+    }
+    const message =
+      err instanceof Error ? err.message : 'Unexpected server error.'
+    return jsonResponse({ error: message }, 500)
+  }
+})

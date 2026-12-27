@@ -2,6 +2,10 @@ import type { Session } from '@supabase/supabase-js'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { AccountMenu } from './components/AccountMenu'
 import { AuthScreen } from './components/AuthScreen'
+import {
+  BackupsModal,
+  type DriveOAuthModalState,
+} from './components/BackupsModal'
 import { BrowsePage } from './components/BrowsePage'
 import { DecksPage } from './components/DecksPage'
 import { HankoMark } from './components/HankoMark'
@@ -15,6 +19,11 @@ import {
   fetchDecksWithCounts,
   fetchNoteTypes,
 } from './lib/db'
+import {
+  clearDriveCallbackJob,
+  getOrStartDriveCallbackJob,
+  hasPendingDriveCallback,
+} from './lib/driveBackup'
 import { formatFriendlyError } from './lib/errors'
 import { listUserFonts } from './lib/fonts'
 import { getFsrsScheduler } from './lib/fsrs'
@@ -145,6 +154,13 @@ function AuthenticatedApp({
   const [browseNavKey, setBrowseNavKey] = useState(0)
   const [editingTarget, setEditingTarget] = useState<EditingNoteTarget | null>(null)
   const [studyingDeckId, setStudyingDeckId] = useState<string | null>(null)
+  const [showBackupsModal, setShowBackupsModal] = useState<boolean>(() =>
+    hasPendingDriveCallback(),
+  )
+  const [driveOAuthState, setDriveOAuthState] = useState<DriveOAuthModalState>(
+    () =>
+      hasPendingDriveCallback() ? { status: 'exchanging' } : { status: 'idle' },
+  )
 
   const [toast, setToast] = useState<ToastMessage | null>(null)
   const toastTimerRef = useRef<number | null>(null)
@@ -182,6 +198,45 @@ function AuthenticatedApp({
     const nextFonts = await listUserFonts(userId)
     setUserFonts(nextFonts)
   }, [userId])
+
+  const refreshAllAfterRestore = useCallback(async () => {
+    const [loadedNoteTypes, loadedDecks, loadedFonts] = await Promise.all([
+      ensureDefaultBasicNoteType(userId),
+      fetchDecksWithCounts(userId),
+      listUserFonts(userId).catch(() => [] as UserFont[]),
+    ])
+    setNoteTypes(loadedNoteTypes)
+    setDecks(loadedDecks)
+    setUserFonts(loadedFonts)
+    setEditingTarget(null)
+    setLastNoteTypeId(null)
+    setLastDeckId(null)
+    setBrowseInitialDeckId('all')
+    setBrowseNavKey((prev) => prev + 1)
+    setLoadError(null)
+  }, [userId])
+
+  useEffect(() => {
+    const job = getOrStartDriveCallbackJob()
+    if (!job) return
+
+    let cancelled = false
+
+    job.promise.then((res) => {
+      if (cancelled) return
+      clearDriveCallbackJob()
+      if (res.ok) {
+        setDriveOAuthState({ status: 'connected' })
+        showToast('Google Drive connected')
+      } else {
+        setDriveOAuthState({ status: 'error', message: res.error })
+      }
+    })
+
+    return () => {
+      cancelled = true
+    }
+  }, [showToast])
 
   useEffect(() => {
     let cancelled = false
@@ -289,7 +344,20 @@ function AuthenticatedApp({
           onExit={handleExitStudy}
           onNotify={showToast}
         />
-        <Toast toast={toast} onDismiss={() => setToast(null)} />
+        {showBackupsModal && (
+        <BackupsModal
+          oauthState={driveOAuthState}
+          onClearOAuthState={() => setDriveOAuthState({ status: 'idle' })}
+          onClose={() => {
+            setShowBackupsModal(false)
+            setDriveOAuthState({ status: 'idle' })
+          }}
+          onRestored={refreshAllAfterRestore}
+          onNotify={showToast}
+        />
+      )}
+
+      <Toast toast={toast} onDismiss={() => setToast(null)} />
       </>
     )
   }
@@ -339,6 +407,7 @@ function AuthenticatedApp({
               email={session.user.email}
               signingOut={signingOut}
               onSignOut={handleSignOut}
+              onOpenBackups={() => setShowBackupsModal(true)}
             />
           </div>
         </div>
@@ -363,6 +432,7 @@ function AuthenticatedApp({
             onRefreshDecks={refreshDecks}
             onStudyDeck={(deckId) => setStudyingDeckId(deckId)}
             onBrowseDeck={handleBrowseDeck}
+            onOpenBackups={() => setShowBackupsModal(true)}
             onNotify={showToast}
           />
         )}
@@ -411,6 +481,19 @@ function AuthenticatedApp({
           />
         )}
       </main>
+
+      {showBackupsModal && (
+        <BackupsModal
+          oauthState={driveOAuthState}
+          onClearOAuthState={() => setDriveOAuthState({ status: 'idle' })}
+          onClose={() => {
+            setShowBackupsModal(false)
+            setDriveOAuthState({ status: 'idle' })
+          }}
+          onRestored={refreshAllAfterRestore}
+          onNotify={showToast}
+        />
+      )}
 
       <Toast toast={toast} onDismiss={() => setToast(null)} />
 

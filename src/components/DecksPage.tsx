@@ -15,6 +15,7 @@ interface DecksPageProps {
   onRefreshDecks: () => Promise<void>
   onStudyDeck: (deckId: string) => void
   onBrowseDeck: (deckId: string) => void
+  onOpenBackups: () => void
   onNotify: (text: string, tone?: 'success' | 'info') => void
 }
 
@@ -48,6 +49,7 @@ export function DecksPage({
   onRefreshDecks,
   onStudyDeck,
   onBrowseDeck,
+  onOpenBackups,
   onNotify,
 }: DecksPageProps) {
   const [showNewDeckForm, setShowNewDeckForm] = useState(false)
@@ -138,6 +140,14 @@ export function DecksPage({
             className="min-h-[44px] shrink-0 rounded-md border border-border bg-surface px-3 text-sm font-medium text-text-muted transition-colors hover:bg-surface-subtle hover:text-text sm:min-h-[38px]"
           >
             Export
+          </button>
+
+          <button
+            type="button"
+            onClick={onOpenBackups}
+            className="min-h-[44px] shrink-0 rounded-md border border-border bg-surface px-3 text-sm font-medium text-text-muted transition-colors hover:bg-surface-subtle hover:text-text sm:min-h-[38px]"
+          >
+            Backups
           </button>
 
           <button
