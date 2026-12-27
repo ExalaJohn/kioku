@@ -1,5 +1,5 @@
 import { getNextFourAmLocal } from './cardRenderer'
-import { createNewFsrsCard, hydrateFsrsCard } from './fsrs'
+import { createNewFsrsCard, getFsrsScheduler, hydrateFsrsCard } from './fsrs'
 import { classifyCardQueue, computeQueueCounts, type QueueCardLike } from './queueCounts'
 import { supabase } from './supabase'
 import type {
@@ -137,29 +137,6 @@ export async function createDeck(userId: string, name: string): Promise<Deck> {
   return data as Deck
 }
 
-export async function deleteDeck(userId: string, deckId: string): Promise<void> {
-  // Delete cards belonging to the deck first so deletion succeeds even without ON DELETE CASCADE
-  const { error: cardsError } = await supabase
-    .from('cards')
-    .delete()
-    .eq('user_id', userId)
-    .eq('deck_id', deckId)
-
-  if (cardsError) {
-    throw new Error(cardsError.message)
-  }
-
-  const { error: deckError } = await supabase
-    .from('decks')
-    .delete()
-    .eq('user_id', userId)
-    .eq('id', deckId)
-
-  if (deckError) {
-    throw new Error(deckError.message)
-  }
-}
-
 export async function fetchNoteTypes(userId: string): Promise<NoteType[]> {
   const { data, error } = await supabase
     .from('note_types')
@@ -274,18 +251,6 @@ export async function updateNoteType(
   return normalizeNoteType(data as Record<string, unknown>)
 }
 
-export async function deleteNoteType(userId: string, noteTypeId: string): Promise<void> {
-  const { error } = await supabase
-    .from('note_types')
-    .delete()
-    .eq('user_id', userId)
-    .eq('id', noteTypeId)
-
-  if (error) {
-    throw new Error(error.message)
-  }
-}
-
 export interface CreateNoteWithCardInput {
   userId: string
   noteTypeId: string
@@ -383,110 +348,149 @@ export async function updateNoteAndCardDeck(input: UpdateNoteAndCardInput): Prom
   }
 }
 
-export async function fetchDeckCardsWithNotes(
+export async function fetchBrowseCards(
   userId: string,
-  deckId: string,
+  deckId: string | 'all',
+  decks: DeckWithCounts[],
   noteTypes: NoteType[],
 ): Promise<CardWithNote[]> {
-  const { data: cardsData, error: cardsError } = await supabase
-    .from('cards')
-    .select('id, user_id, note_id, deck_id, fsrs_state, due, suspended, buried_until, created_at')
-    .eq('user_id', userId)
-    .eq('deck_id', deckId)
-    .order('created_at', { ascending: false })
-
-  if (cardsError) {
-    throw new Error(cardsError.message)
-  }
-
-  if (!cardsData || cardsData.length === 0) {
-    return []
-  }
-
-  const noteIds = Array.from(new Set(cardsData.map((card) => String(card.note_id))))
-
-  const { data: notesData, error: notesError } = await supabase
-    .from('notes')
-    .select('id, user_id, note_type_id, fields, created_at')
-    .eq('user_id', userId)
-    .in('id', noteIds)
-
-  if (notesError) {
-    throw new Error(notesError.message)
-  }
-
-  const notesById = new Map<string, Note>()
-  for (const row of notesData ?? []) {
-    notesById.set(String(row.id), {
-      id: String(row.id),
-      user_id: String(row.user_id),
-      note_type_id: String(row.note_type_id),
-      fields: normalizeNoteFields(row.fields),
-      created_at: typeof row.created_at === 'string' ? row.created_at : '',
-    })
-  }
-
+  const decksById = new Map(decks.map((d) => [d.id, d.name]))
   const noteTypesById = new Map(noteTypes.map((nt) => [nt.id, nt]))
-
   const results: CardWithNote[] = []
-  for (const card of cardsData) {
-    const note = notesById.get(String(card.note_id))
-    if (!note) continue
+  let offset = 0
 
-    const noteType = noteTypesById.get(note.note_type_id)
-    results.push({
-      id: String(card.id),
-      user_id: String(card.user_id),
-      note_id: String(card.note_id),
-      deck_id: String(card.deck_id),
-      fsrs_state: hydrateFsrsCard(card.fsrs_state),
-      due: String(card.due),
-      suspended: Boolean(card.suspended),
-      buried_until: typeof card.buried_until === 'string' ? card.buried_until : null,
-      created_at: typeof card.created_at === 'string' ? card.created_at : '',
-      note,
-      noteTypeName: noteType?.name ?? 'Unknown Type',
-      noteTypeFields: noteType?.fields ?? Object.keys(note.fields),
-    })
+  while (true) {
+    let query = supabase
+      .from('cards')
+      .select(
+        `
+        id, user_id, note_id, deck_id, fsrs_state, due, suspended, buried_until, created_at,
+        notes!inner (
+          id, user_id, note_type_id, fields, created_at
+        )
+      `,
+      )
+      .eq('user_id', userId)
+      .order('created_at', { ascending: false })
+      .range(offset, offset + PAGE_SIZE - 1)
+
+    if (deckId !== 'all') {
+      query = query.eq('deck_id', deckId)
+    }
+
+    const { data, error } = await query
+    if (error) {
+      throw new Error(error.message)
+    }
+
+    const batch = data ?? []
+    for (const rawRow of batch) {
+      const row = rawRow as Record<string, unknown>
+      const noteRaw = unwrapSingleRelation(
+        row.notes as Record<string, unknown> | Record<string, unknown>[] | null,
+      )
+      if (!noteRaw) continue
+
+      const note: Note = {
+        id: String(noteRaw.id),
+        user_id: String(noteRaw.user_id),
+        note_type_id: String(noteRaw.note_type_id),
+        fields: normalizeNoteFields(noteRaw.fields),
+        created_at: typeof noteRaw.created_at === 'string' ? noteRaw.created_at : '',
+      }
+
+      const noteType = noteTypesById.get(note.note_type_id)
+      const cardDeckId = String(row.deck_id)
+
+      results.push({
+        id: String(row.id),
+        user_id: String(row.user_id),
+        note_id: String(row.note_id),
+        deck_id: cardDeckId,
+        fsrs_state: hydrateFsrsCard(row.fsrs_state),
+        due: String(row.due),
+        suspended: Boolean(row.suspended),
+        buried_until: typeof row.buried_until === 'string' ? row.buried_until : null,
+        created_at: typeof row.created_at === 'string' ? row.created_at : '',
+        note,
+        deckName: decksById.get(cardDeckId) ?? 'Unknown Deck',
+        noteTypeName: noteType?.name ?? 'Unknown Type',
+        noteTypeFields: noteType?.fields ?? Object.keys(note.fields),
+      })
+    }
+
+    if (batch.length < PAGE_SIZE) break
+    offset += PAGE_SIZE
   }
 
   return results
 }
 
-export async function deleteCardAndOrphanNote(
+const BULK_UPDATE_BATCH_SIZE = 100
+
+export async function bulkChangeCardsDeck(
   userId: string,
-  cardId: string,
-  noteId: string,
+  cardIds: readonly string[],
+  targetDeckId: string,
 ): Promise<void> {
-  const { error: deleteCardError } = await supabase
-    .from('cards')
-    .delete()
-    .eq('user_id', userId)
-    .eq('id', cardId)
+  const uniqueIds = Array.from(new Set(cardIds.filter(Boolean)))
+  const nowIso = new Date().toISOString()
 
-  if (deleteCardError) {
-    throw new Error(deleteCardError.message)
-  }
-
-  const { count, error: countError } = await supabase
-    .from('cards')
-    .select('id', { count: 'exact', head: true })
-    .eq('user_id', userId)
-    .eq('note_id', noteId)
-
-  if (countError) {
-    throw new Error(countError.message)
-  }
-
-  if ((count ?? 0) === 0) {
-    const { error: deleteNoteError } = await supabase
-      .from('notes')
-      .delete()
+  for (let i = 0; i < uniqueIds.length; i += BULK_UPDATE_BATCH_SIZE) {
+    const chunk = uniqueIds.slice(i, i + BULK_UPDATE_BATCH_SIZE)
+    const { error } = await supabase
+      .from('cards')
+      .update({ deck_id: targetDeckId, updated_at: nowIso })
       .eq('user_id', userId)
-      .eq('id', noteId)
+      .in('id', chunk)
 
-    if (deleteNoteError) {
-      throw new Error(deleteNoteError.message)
+    if (error) {
+      throw new Error(error.message)
+    }
+  }
+}
+
+export async function bulkSetCardsSuspended(
+  userId: string,
+  cardIds: readonly string[],
+  suspended: boolean,
+): Promise<void> {
+  const uniqueIds = Array.from(new Set(cardIds.filter(Boolean)))
+  const nowIso = new Date().toISOString()
+
+  for (let i = 0; i < uniqueIds.length; i += BULK_UPDATE_BATCH_SIZE) {
+    const chunk = uniqueIds.slice(i, i + BULK_UPDATE_BATCH_SIZE)
+    const { error } = await supabase
+      .from('cards')
+      .update({ suspended, updated_at: nowIso })
+      .eq('user_id', userId)
+      .in('id', chunk)
+
+    if (error) {
+      throw new Error(error.message)
+    }
+  }
+}
+
+export async function bulkSetCardsBuriedUntil(
+  userId: string,
+  cardIds: readonly string[],
+  buriedUntil: Date | null,
+): Promise<void> {
+  const uniqueIds = Array.from(new Set(cardIds.filter(Boolean)))
+  const nowIso = new Date().toISOString()
+  const buriedValue = buriedUntil ? buriedUntil.toISOString() : null
+
+  for (let i = 0; i < uniqueIds.length; i += BULK_UPDATE_BATCH_SIZE) {
+    const chunk = uniqueIds.slice(i, i + BULK_UPDATE_BATCH_SIZE)
+    const { error } = await supabase
+      .from('cards')
+      .update({ buried_until: buriedValue, updated_at: nowIso })
+      .eq('user_id', userId)
+      .in('id', chunk)
+
+    if (error) {
+      throw new Error(error.message)
     }
   }
 }
@@ -695,4 +699,363 @@ export async function suspendCard(userId: string, cardId: string): Promise<void>
   if (error) {
     throw new Error(error.message)
   }
+}
+
+export type DuplicatePolicy = 'skip' | 'update' | 'allow'
+
+export interface ImportNotesBatchInput {
+  userId: string
+  deckId: string
+  noteType: NoteType
+  mappedRows: Record<string, string>[]
+  duplicatePolicy: DuplicatePolicy
+}
+
+export interface ImportNotesResult {
+  added: number
+  updated: number
+  skipped: number
+}
+
+const IMPORT_INSERT_BATCH_SIZE = 100
+const IMPORT_UPDATE_CONCURRENCY = 20
+const PAGE_SIZE = 1000
+
+async function fetchExistingNoteKeyMap(
+  userId: string,
+  noteTypeId: string,
+  firstFieldName: string,
+): Promise<Map<string, string>> {
+  const map = new Map<string, string>()
+  let offset = 0
+
+  while (true) {
+    const { data, error } = await supabase
+      .from('notes')
+      .select('id, fields')
+      .eq('user_id', userId)
+      .eq('note_type_id', noteTypeId)
+      .order('created_at', { ascending: true })
+      .range(offset, offset + PAGE_SIZE - 1)
+
+    if (error) {
+      throw new Error(error.message)
+    }
+
+    const batch = data ?? []
+    for (const row of batch) {
+      const normalized = normalizeNoteFields(row.fields)
+      const key = (normalized[firstFieldName] ?? '').trim()
+      if (key && !map.has(key)) {
+        map.set(key, String(row.id))
+      }
+    }
+
+    if (batch.length < PAGE_SIZE) {
+      break
+    }
+    offset += PAGE_SIZE
+  }
+
+  return map
+}
+
+/**
+ * Batch-imports mapped note rows into `notes` (linked ONLY to `note_type_id`)
+ * and initializes matching `cards` rows with `ts-fsrs` `scheduler.newCard({ now })`
+ * in batches of 100, respecting Skip / Update / Import anyway duplicate policies.
+ */
+export async function importNotesBatch(
+  input: ImportNotesBatchInput,
+): Promise<ImportNotesResult> {
+  const firstFieldName = input.noteType.fields[0] ?? ''
+  const existingByKey =
+    firstFieldName && input.duplicatePolicy !== 'allow'
+      ? await fetchExistingNoteKeyMap(
+          input.userId,
+          input.noteType.id,
+          firstFieldName,
+        )
+      : new Map<string, string>()
+
+  const toInsert: Record<string, string>[] = []
+  const toUpdate = new Map<string, Record<string, string>>()
+  const seenInsertKeys = new Set<string>()
+  let skipped = 0
+
+  for (const rowFields of input.mappedRows) {
+    const fullFields: Record<string, string> = {}
+    let hasContent = false
+    for (const fieldName of input.noteType.fields) {
+      const val = rowFields[fieldName] ?? ''
+      fullFields[fieldName] = val
+      if (val.trim().length > 0) {
+        hasContent = true
+      }
+    }
+
+    if (!hasContent) {
+      skipped += 1
+      continue
+    }
+
+    const key = firstFieldName ? (fullFields[firstFieldName] ?? '').trim() : ''
+
+    if (input.duplicatePolicy === 'skip' && key) {
+      if (existingByKey.has(key) || seenInsertKeys.has(key)) {
+        skipped += 1
+        continue
+      }
+      seenInsertKeys.add(key)
+      toInsert.push(fullFields)
+      continue
+    }
+
+    if (input.duplicatePolicy === 'update' && key) {
+      const existingNoteId = existingByKey.get(key)
+      if (existingNoteId) {
+        toUpdate.set(existingNoteId, fullFields)
+        continue
+      }
+      if (seenInsertKeys.has(key)) {
+        // Later row with same key in the same import overwrites the queued insert
+        const existingIdx = toInsert.findIndex(
+          (item) => (item[firstFieldName] ?? '').trim() === key,
+        )
+        if (existingIdx !== -1) {
+          toInsert[existingIdx] = fullFields
+          continue
+        }
+      }
+      seenInsertKeys.add(key)
+      toInsert.push(fullFields)
+      continue
+    }
+
+    toInsert.push(fullFields)
+  }
+
+  let added = 0
+  if (toInsert.length > 0) {
+    const scheduler = await getFsrsScheduler()
+
+    for (let i = 0; i < toInsert.length; i += IMPORT_INSERT_BATCH_SIZE) {
+      const batch = toInsert.slice(i, i + IMPORT_INSERT_BATCH_SIZE)
+      const now = new Date()
+      const nowIso = now.toISOString()
+
+      const { data: insertedNotes, error: notesError } = await supabase
+        .from('notes')
+        .insert(
+          batch.map((fields) => ({
+            user_id: input.userId,
+            note_type_id: input.noteType.id,
+            fields,
+          })),
+        )
+        .select('id')
+
+      if (notesError || !insertedNotes) {
+        throw new Error(notesError?.message ?? 'Failed to insert imported notes.')
+      }
+
+      const insertedIds = insertedNotes.map((row) => String(row.id))
+      const cardRows = insertedIds.map((noteId) => ({
+        user_id: input.userId,
+        note_id: noteId,
+        deck_id: input.deckId,
+        fsrs_state: scheduler.newCard({ now }),
+        due: nowIso,
+      }))
+
+      const { error: cardsError } = await supabase.from('cards').insert(cardRows)
+      if (cardsError) {
+        // Clean up orphaned notes from this failed batch
+        await supabase
+          .from('notes')
+          .delete()
+          .eq('user_id', input.userId)
+          .in('id', insertedIds)
+        throw new Error(cardsError.message)
+      }
+
+      added += insertedIds.length
+    }
+  }
+
+  let updated = 0
+  const updateEntries = Array.from(toUpdate.entries())
+  for (let i = 0; i < updateEntries.length; i += IMPORT_UPDATE_CONCURRENCY) {
+    const chunk = updateEntries.slice(i, i + IMPORT_UPDATE_CONCURRENCY)
+    const results = await Promise.all(
+      chunk.map(([noteId, fields]) =>
+        supabase
+          .from('notes')
+          .update({ fields })
+          .eq('user_id', input.userId)
+          .eq('id', noteId),
+      ),
+    )
+
+    const failed = results.find((res) => res.error)
+    if (failed?.error) {
+      throw new Error(failed.error.message)
+    }
+
+    updated += chunk.length
+  }
+
+  return { added, updated, skipped }
+}
+
+/**
+ * Returns the distinct `note_type_id` values present in `All Decks` or a specific deck.
+ */
+export async function fetchNoteTypeIdsInScope(
+  userId: string,
+  deckId: string | 'all',
+): Promise<string[]> {
+  const ids = new Set<string>()
+  let offset = 0
+
+  if (deckId === 'all') {
+    while (true) {
+      const { data, error } = await supabase
+        .from('notes')
+        .select('note_type_id')
+        .eq('user_id', userId)
+        .range(offset, offset + PAGE_SIZE - 1)
+
+      if (error) {
+        throw new Error(error.message)
+      }
+
+      const batch = data ?? []
+      for (const row of batch) {
+        if (row.note_type_id) ids.add(String(row.note_type_id))
+      }
+
+      if (batch.length < PAGE_SIZE) break
+      offset += PAGE_SIZE
+    }
+
+    return Array.from(ids)
+  }
+
+  while (true) {
+    const { data, error } = await supabase
+      .from('cards')
+      .select('notes!inner(note_type_id)')
+      .eq('user_id', userId)
+      .eq('deck_id', deckId)
+      .range(offset, offset + PAGE_SIZE - 1)
+
+    if (error) {
+      throw new Error(error.message)
+    }
+
+    const batch = data ?? []
+    for (const rawRow of batch) {
+      const row = rawRow as Record<string, unknown>
+      const noteRel = unwrapSingleRelation(
+        row.notes as Record<string, unknown> | Record<string, unknown>[] | null,
+      )
+      if (noteRel?.note_type_id) {
+        ids.add(String(noteRel.note_type_id))
+      }
+    }
+
+    if (batch.length < PAGE_SIZE) break
+    offset += PAGE_SIZE
+  }
+
+  return Array.from(ids)
+}
+
+/**
+ * Fetches notes for Export matching the selected scope (`All Decks` or a deck)
+ * and `noteTypeId`, deduplicated by `note_id`.
+ */
+export async function fetchExportableNotes(
+  userId: string,
+  deckId: string | 'all',
+  noteTypeId: string,
+): Promise<Note[]> {
+  const byId = new Map<string, Note>()
+  let offset = 0
+
+  if (deckId === 'all') {
+    while (true) {
+      const { data, error } = await supabase
+        .from('notes')
+        .select('id, user_id, note_type_id, fields, created_at')
+        .eq('user_id', userId)
+        .eq('note_type_id', noteTypeId)
+        .order('created_at', { ascending: true })
+        .range(offset, offset + PAGE_SIZE - 1)
+
+      if (error) {
+        throw new Error(error.message)
+      }
+
+      const batch = data ?? []
+      for (const row of batch) {
+        const id = String(row.id)
+        if (!byId.has(id)) {
+          byId.set(id, {
+            id,
+            user_id: String(row.user_id),
+            note_type_id: String(row.note_type_id),
+            fields: normalizeNoteFields(row.fields),
+            created_at: typeof row.created_at === 'string' ? row.created_at : '',
+          })
+        }
+      }
+
+      if (batch.length < PAGE_SIZE) break
+      offset += PAGE_SIZE
+    }
+
+    return Array.from(byId.values())
+  }
+
+  while (true) {
+    const { data, error } = await supabase
+      .from('cards')
+      .select('id, notes!inner(id, user_id, note_type_id, fields, created_at)')
+      .eq('user_id', userId)
+      .eq('deck_id', deckId)
+      .eq('notes.note_type_id', noteTypeId)
+      .order('created_at', { ascending: true })
+      .range(offset, offset + PAGE_SIZE - 1)
+
+    if (error) {
+      throw new Error(error.message)
+    }
+
+    const batch = data ?? []
+    for (const rawRow of batch) {
+      const row = rawRow as Record<string, unknown>
+      const noteRel = unwrapSingleRelation(
+        row.notes as Record<string, unknown> | Record<string, unknown>[] | null,
+      )
+      if (!noteRel) continue
+
+      const id = String(noteRel.id)
+      if (!byId.has(id)) {
+        byId.set(id, {
+          id,
+          user_id: String(noteRel.user_id),
+          note_type_id: String(noteRel.note_type_id),
+          fields: normalizeNoteFields(noteRel.fields),
+          created_at: typeof noteRel.created_at === 'string' ? noteRel.created_at : '',
+        })
+      }
+    }
+
+    if (batch.length < PAGE_SIZE) break
+    offset += PAGE_SIZE
+  }
+
+  return Array.from(byId.values())
 }

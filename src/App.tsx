@@ -2,6 +2,7 @@ import type { Session } from '@supabase/supabase-js'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { AccountMenu } from './components/AccountMenu'
 import { AuthScreen } from './components/AuthScreen'
+import { BrowsePage } from './components/BrowsePage'
 import { DecksPage } from './components/DecksPage'
 import { HankoMark } from './components/HankoMark'
 import { NoteEditorPage } from './components/NoteEditorPage'
@@ -33,6 +34,7 @@ const NAV_ITEMS: ReadonlyArray<{
   mobileLabel: string
 }> = [
   { id: 'decks', desktopLabel: 'Decks', mobileLabel: 'Decks' },
+  { id: 'browse', desktopLabel: 'Browse', mobileLabel: 'Browse' },
   { id: 'add', desktopLabel: 'Add Note', mobileLabel: 'Add' },
   { id: 'note-types', desktopLabel: 'Note Types', mobileLabel: 'Types' },
 ]
@@ -54,6 +56,25 @@ function MobileTabIcon({ id }: { id: AppTab }) {
         <rect x="4" y="5" width="16" height="14" rx="1.5" />
         <path d="M8 9h8" />
         <path d="M8 13h5" />
+      </svg>
+    )
+  }
+
+  if (id === 'browse') {
+    return (
+      <svg
+        width="18"
+        height="18"
+        viewBox="0 0 24 24"
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="1.75"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+        aria-hidden="true"
+      >
+        <circle cx="11" cy="11" r="6" />
+        <path d="m20 20-3.5-3.5" />
       </svg>
     )
   }
@@ -117,9 +138,11 @@ function AuthenticatedApp({
   const [loadError, setLoadError] = useState<string | null>(null)
   const [signingOut, setSigningOut] = useState(false)
 
-  // Session memory for Add Note dropdowns
+  // Session memory for Add Note dropdowns & Browse filter
   const [lastNoteTypeId, setLastNoteTypeId] = useState<string | null>(null)
   const [lastDeckId, setLastDeckId] = useState<string | null>(null)
+  const [browseInitialDeckId, setBrowseInitialDeckId] = useState<string | 'all'>('all')
+  const [browseNavKey, setBrowseNavKey] = useState(0)
   const [editingTarget, setEditingTarget] = useState<EditingNoteTarget | null>(null)
   const [studyingDeckId, setStudyingDeckId] = useState<string | null>(null)
 
@@ -213,6 +236,13 @@ function AuthenticatedApp({
     setActiveTab(tab)
   }
 
+  function handleBrowseDeck(deckId: string) {
+    setEditingTarget(null)
+    setBrowseInitialDeckId(deckId)
+    setBrowseNavKey((prev) => prev + 1)
+    setActiveTab('browse')
+  }
+
   function handleAddNoteInDeck(deckId: string) {
     setEditingTarget(null)
     setLastDeckId(deckId)
@@ -226,7 +256,7 @@ function AuthenticatedApp({
 
   function handleCancelEdit() {
     setEditingTarget(null)
-    setActiveTab('decks')
+    setActiveTab('browse')
   }
 
   const handleRememberSelection = useCallback(
@@ -332,6 +362,19 @@ function AuthenticatedApp({
             loading={loadingData}
             onRefreshDecks={refreshDecks}
             onStudyDeck={(deckId) => setStudyingDeckId(deckId)}
+            onBrowseDeck={handleBrowseDeck}
+            onNotify={showToast}
+          />
+        )}
+
+        {activeTab === 'browse' && (
+          <BrowsePage
+            key={`browse-${browseNavKey}`}
+            userId={userId}
+            decks={decks}
+            noteTypes={noteTypes}
+            initialDeckId={browseInitialDeckId}
+            onRefreshDecks={refreshDecks}
             onAddNoteInDeck={handleAddNoteInDeck}
             onEditNote={handleEditNote}
             onNotify={showToast}
@@ -362,6 +405,7 @@ function AuthenticatedApp({
             userFonts={userFonts}
             loading={loadingData}
             onRefreshNoteTypes={refreshNoteTypes}
+            onRefreshDecks={refreshDecks}
             onRefreshFonts={refreshFonts}
             onNotify={showToast}
           />
@@ -375,7 +419,7 @@ function AuthenticatedApp({
         aria-label="Mobile Navigation"
         className="fixed inset-x-0 bottom-0 z-20 border-t border-border bg-surface pb-[env(safe-area-inset-bottom)] sm:hidden"
       >
-        <div className="mx-auto grid max-w-3xl grid-cols-3">
+        <div className="mx-auto grid max-w-3xl grid-cols-4">
           {NAV_ITEMS.map((item) => {
             const isActive = activeTab === item.id
             return (

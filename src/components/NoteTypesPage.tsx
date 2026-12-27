@@ -2,9 +2,13 @@ import { useRef, useState, type ChangeEvent, type FormEvent } from 'react'
 import {
   createNoteType,
   DEFAULT_BASIC_NOTE_TYPE,
-  deleteNoteType,
   updateNoteType,
 } from '../lib/db'
+import {
+  deleteNoteType,
+  getNoteTypeDeleteImpact,
+  type NoteTypeDeleteImpact,
+} from '../lib/deleteService'
 import { formatFriendlyError } from '../lib/errors'
 import {
   ACCEPTED_FONT_EXTENSIONS,
@@ -23,6 +27,7 @@ interface NoteTypesPageProps {
   userFonts: UserFont[]
   loading: boolean
   onRefreshNoteTypes: () => Promise<void>
+  onRefreshDecks: () => Promise<void>
   onRefreshFonts: () => Promise<void>
   onNotify: (text: string, tone?: 'success' | 'info') => void
 }
@@ -70,6 +75,7 @@ export function NoteTypesPage({
   userFonts,
   loading,
   onRefreshNoteTypes,
+  onRefreshDecks,
   onRefreshFonts,
   onNotify,
 }: NoteTypesPageProps) {
@@ -78,6 +84,8 @@ export function NoteTypesPage({
   const [editorTab, setEditorTab] = useState<EditorTab>('fields')
   const [saving, setSaving] = useState(false)
   const [deleting, setDeleting] = useState(false)
+  const [loadingDeleteImpact, setLoadingDeleteImpact] = useState(false)
+  const [deleteImpact, setDeleteImpact] = useState<NoteTypeDeleteImpact | null>(null)
   const [confirmDelete, setConfirmDelete] = useState(false)
   const [error, setError] = useState<string | null>(null)
 
@@ -113,6 +121,7 @@ export function NoteTypesPage({
     setSelectedId(noteTypeId)
     setDraftOverride(null)
     setConfirmDelete(false)
+    setDeleteImpact(null)
     setError(null)
   }
 
@@ -121,6 +130,7 @@ export function NoteTypesPage({
     setDraftOverride(createEmptyDraft())
     setEditorTab('fields')
     setConfirmDelete(false)
+    setDeleteImpact(null)
     setError(null)
   }
 
@@ -227,6 +237,26 @@ export function NoteTypesPage({
     }
   }
 
+  async function handleRequestDelete() {
+    if (!currentDraft?.id) return
+    setError(null)
+    setLoadingDeleteImpact(true)
+    try {
+      const impact = await getNoteTypeDeleteImpact(userId, currentDraft.id)
+      setDeleteImpact(impact)
+      setConfirmDelete(true)
+    } catch (err: unknown) {
+      setError(
+        formatFriendlyError(
+          err,
+          'Unable to check notes using this Note Type.',
+        ),
+      )
+    } finally {
+      setLoadingDeleteImpact(false)
+    }
+  }
+
   async function handleDelete() {
     if (!currentDraft?.id) return
     setError(null)
@@ -234,19 +264,16 @@ export function NoteTypesPage({
     try {
       const deletedName = currentDraft.name
       await deleteNoteType(userId, currentDraft.id)
-      await onRefreshNoteTypes()
+      await Promise.all([onRefreshNoteTypes(), onRefreshDecks()])
       setSelectedId(null)
       setDraftOverride(null)
       setConfirmDelete(false)
+      setDeleteImpact(null)
       onNotify(`Deleted "${deletedName}"`, 'info')
     } catch (err: unknown) {
-      setError(
-        formatFriendlyError(
-          err,
-          'This Note Type cannot be deleted while existing notes still use it.',
-        ),
-      )
+      setError(formatFriendlyError(err, 'Unable to delete Note Type.'))
       setConfirmDelete(false)
+      setDeleteImpact(null)
     } finally {
       setDeleting(false)
     }
@@ -777,18 +804,30 @@ export function NoteTypesPage({
                 {currentDraft.id && noteTypes.length > 1 && (
                   confirmDelete ? (
                     <div className="flex flex-wrap items-center gap-2 text-xs">
-                      <span className="text-text">Delete this Note Type?</span>
+                      <span className="text-text">
+                        Delete <strong className="font-semibold">{currentDraft.name}</strong>
+                        {deleteImpact && (deleteImpact.noteCount > 0 || deleteImpact.cardCount > 0)
+                          ? ` along with ${deleteImpact.noteCount} ${deleteImpact.noteCount === 1 ? 'note' : 'notes'} and ${deleteImpact.cardCount} ${deleteImpact.cardCount === 1 ? 'card' : 'cards'}?`
+                          : '? (0 notes affected.)'}{' '}
+                        <span className="text-text-muted">
+                          Decks &amp; review history stay untouched.
+                        </span>
+                      </span>
                       <button
                         type="button"
                         disabled={deleting}
-                        onClick={handleDelete}
+                        onClick={() => void handleDelete()}
                         className="min-h-[36px] rounded-md bg-stamp px-3 font-medium text-[#FCFBF8] transition-opacity hover:opacity-90 disabled:opacity-50"
                       >
-                        {deleting ? 'Deleting…' : 'Confirm'}
+                        {deleting ? 'Deleting…' : 'Confirm Delete'}
                       </button>
                       <button
                         type="button"
-                        onClick={() => setConfirmDelete(false)}
+                        disabled={deleting}
+                        onClick={() => {
+                          setConfirmDelete(false)
+                          setDeleteImpact(null)
+                        }}
                         className="min-h-[36px] rounded-md border border-border bg-surface px-2.5 font-medium text-text-muted hover:text-text"
                       >
                         Cancel
@@ -797,10 +836,11 @@ export function NoteTypesPage({
                   ) : (
                     <button
                       type="button"
-                      onClick={() => setConfirmDelete(true)}
-                      className="min-h-[40px] rounded-md px-2 text-xs font-medium text-text-muted transition-colors hover:text-stamp sm:min-h-[36px]"
+                      disabled={loadingDeleteImpact}
+                      onClick={() => void handleRequestDelete()}
+                      className="min-h-[40px] rounded-md px-2 text-xs font-medium text-text-muted transition-colors hover:text-stamp disabled:opacity-50 sm:min-h-[36px]"
                     >
-                      Delete Note Type
+                      {loadingDeleteImpact ? 'Checking…' : 'Delete Note Type'}
                     </button>
                   )
                 )}
