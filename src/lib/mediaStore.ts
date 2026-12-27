@@ -511,27 +511,29 @@ export function escapeHtmlAttribute(value: string): string {
 }
 
 const SOUND_TOKEN_REGEX = /\[sound:([^\]]+)\]/gi
-const IMG_SRC_REGEX =
-  /(<img\b[^>]*?\bsrc\s*=\s*)(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))/gi
+const IMG_SRC_ATTR_REGEX =
+  /(<img\b[^>]*?\s)src\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))/gi
 const EXTERNAL_OR_INLINE_URL = /^(?:https?:|data:|blob:|\/\/|#)/i
 
 export interface ResolvedCardMedia {
   html: string
-  sounds: string[]
+  imageFilenames: string[]
+  soundFilenames: string[]
 }
 
 /**
- * Resolves Anki-compatible media references inside rendered card HTML:
- * 1. Replaces `[sound:filename]` tokens with compact replay buttons and collects
- *    the ordered list of sound filenames.
- * 2. Resolves relative `<img src="filename">` references found in `user_media`
- *    into `data:` URLs from IndexedDB / Google Drive for sandboxed iframe rendering.
+ * Prepares Anki-compatible card HTML for lightweight sandboxed `iframe.srcdoc` rendering:
+ * 1. Replaces `[sound:filename]` tokens with compact `.kioku-sound-btn` replay buttons
+ *    and collects `soundFilenames` in order.
+ * 2. Replaces relative `<img src="filename">` matching `user_media` with a lightweight
+ *    `data-kioku-img="filename"` placeholder (stripping the broken relative `src` and
+ *    never inlining base64 into `srcdoc`) and returns the deduplicated `imageFilenames`.
  */
 export async function resolveCardMedia(
   userId: string,
   html: string,
 ): Promise<ResolvedCardMedia> {
-  const sounds: string[] = []
+  const soundFilenames: string[] = []
 
   // Step 1: Replace [sound:filename] tokens with compact replay buttons
   let workingHtml = html.replace(
@@ -539,71 +541,100 @@ export async function resolveCardMedia(
     (_match, rawFilename: string) => {
       const filename = decodeBasicHtmlEntities(rawFilename).trim()
       if (!filename) return ''
-      sounds.push(filename)
+      soundFilenames.push(filename)
       const escaped = escapeHtmlAttribute(filename)
       return `<button type="button" class="kioku-sound-btn" data-kioku-sound="${escaped}" aria-label="Play audio ${escaped}">▶</button>`
     },
   )
 
-  // Step 2: Find relative <img src="..."> targets
-  const imgMatches: Array<{ rawSrc: string }> = []
-  IMG_SRC_REGEX.lastIndex = 0
-  let match = IMG_SRC_REGEX.exec(workingHtml)
-  while (match !== null) {
-    const rawSrc = match[2] ?? match[3] ?? match[4] ?? ''
+  // Step 2: Check for relative <img src="..."> targets
+  IMG_SRC_ATTR_REGEX.lastIndex = 0
+  let hasRelativeImg = false
+  let scanMatch = IMG_SRC_ATTR_REGEX.exec(workingHtml)
+  while (scanMatch !== null) {
+    const rawSrc = scanMatch[2] ?? scanMatch[3] ?? scanMatch[4] ?? ''
     const trimmed = rawSrc.trim()
     if (trimmed && !EXTERNAL_OR_INLINE_URL.test(trimmed)) {
-      imgMatches.push({ rawSrc })
+      hasRelativeImg = true
+      break
     }
-    match = IMG_SRC_REGEX.exec(workingHtml)
+    scanMatch = IMG_SRC_ATTR_REGEX.exec(workingHtml)
   }
 
-  if (imgMatches.length === 0) {
-    return { html: workingHtml, sounds }
+  if (!hasRelativeImg) {
+    return { html: workingHtml, imageFilenames: [], soundFilenames }
   }
 
   let mediaMap: Map<string, UserMediaRecord>
   try {
     mediaMap = await loadUserMediaMap(userId)
   } catch {
-    return { html: workingHtml, sounds }
+    return { html: workingHtml, imageFilenames: [], soundFilenames }
   }
 
-  // Deduplicate and resolve all matched images in parallel
-  const resolvedByRawSrc = new Map<string, string>()
-  const uniqueRawSrcs = Array.from(new Set(imgMatches.map((m) => m.rawSrc)))
+  const matchedFilenames = new Set<string>()
+  IMG_SRC_ATTR_REGEX.lastIndex = 0
+  workingHtml = workingHtml.replace(
+    IMG_SRC_ATTR_REGEX,
+    (
+      fullMatch: string,
+      prefix: string,
+      dqVal: string | undefined,
+      sqVal: string | undefined,
+      uqVal: string | undefined,
+    ) => {
+      const rawSrc = dqVal ?? sqVal ?? uqVal ?? ''
+      const trimmed = rawSrc.trim()
+      if (!trimmed || EXTERNAL_OR_INLINE_URL.test(trimmed)) {
+        return fullMatch
+      }
+      const record = findMediaRecordInMap(mediaMap, rawSrc)
+      if (!record) {
+        return fullMatch
+      }
+      matchedFilenames.add(record.filename)
+      return `${prefix}data-kioku-img="${escapeHtmlAttribute(record.filename)}"`
+    },
+  )
+
+  return {
+    html: workingHtml,
+    imageFilenames: Array.from(matchedFilenames),
+    soundFilenames,
+  }
+}
+
+/**
+ * Resolves a list of `user_media` image filenames (used on a single card side)
+ * into a `{ [filename]: dataUrl }` map for `postMessage` injection into the iframe.
+ */
+export async function resolveImageDataUrls(
+  userId: string,
+  imageFilenames: readonly string[],
+): Promise<Record<string, string>> {
+  if (imageFilenames.length === 0) return {}
+
+  let mediaMap: Map<string, UserMediaRecord>
+  try {
+    mediaMap = await loadUserMediaMap(userId)
+  } catch {
+    return {}
+  }
+
+  const images: Record<string, string> = {}
+  const uniqueNames = Array.from(new Set(imageFilenames))
 
   await Promise.all(
-    uniqueRawSrcs.map(async (rawSrc) => {
-      const record = findMediaRecordInMap(mediaMap, rawSrc)
+    uniqueNames.map(async (filename) => {
+      const record = findMediaRecordInMap(mediaMap, filename)
       if (!record) return
       try {
-        const dataUrl = await getMediaDataUrl(record.drive_file_id)
-        resolvedByRawSrc.set(rawSrc, dataUrl)
+        images[filename] = await getMediaDataUrl(record.drive_file_id)
       } catch {
-        // Keep original src if fetch fails
+        // Leave image unresolved on error without breaking card render
       }
     }),
   )
 
-  if (resolvedByRawSrc.size > 0) {
-    IMG_SRC_REGEX.lastIndex = 0
-    workingHtml = workingHtml.replace(
-      IMG_SRC_REGEX,
-      (
-        fullMatch: string,
-        prefix: string,
-        dqVal: string | undefined,
-        sqVal: string | undefined,
-        uqVal: string | undefined,
-      ) => {
-        const rawSrc = dqVal ?? sqVal ?? uqVal ?? ''
-        const resolved = resolvedByRawSrc.get(rawSrc)
-        if (!resolved) return fullMatch
-        return `${prefix}"${resolved}"`
-      },
-    )
-  }
-
-  return { html: workingHtml, sounds }
+  return images
 }

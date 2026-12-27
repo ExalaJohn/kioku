@@ -4,9 +4,10 @@ import {
   ACCEPTED_FONT_EXTENSIONS,
   buildFontFaceCss,
   deriveDefaultFamilyName,
+  evictDriveFontBuffer,
   getFontFormat,
   getFontMeta,
-  resolveFontUrlMap,
+  loadDriveFontBuffers,
   rewriteRelativeFontUrls,
   sanitizeFontFileName,
 } from './fontCss'
@@ -19,7 +20,7 @@ export {
   deriveDefaultFamilyName,
   getFontFormat,
   getFontMeta,
-  resolveFontUrlMap,
+  loadDriveFontBuffers,
   rewriteRelativeFontUrls,
   sanitizeFontFileName,
 }
@@ -242,6 +243,7 @@ export async function deleteUserFont(
   font: Pick<UserFont, 'id' | 'storage_path' | 'drive_file_id'>,
 ): Promise<void> {
   if (font.drive_file_id) {
+    evictDriveFontBuffer(font.drive_file_id)
     try {
       await deleteMediaFile(userId, { driveFileId: font.drive_file_id })
     } catch {

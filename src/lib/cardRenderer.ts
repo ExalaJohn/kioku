@@ -52,22 +52,26 @@ export function renderCardTemplate(
   return interpolateFields(noteType.back_template, fields, frontHtml)
 }
 
-/**
- * Builds an Anki-faithful `srcDoc` for the sandboxed card iframe.
- * Matches Anki's DOM (`<html class="nightMode night_mode">` / `<body class="card ..."><div id="qa">`),
- * injects minimal-specificity Kioku fallback styles first, then uploaded `@font-face` rules,
- * places the Note Type's custom CSS (with relative `url(...)` rewritten) LAST inside `<head>`,
- * and wires `.kioku-sound-btn` clicks to `window.parent.postMessage`.
- */
-export function buildCardSrcDoc(params: {
+export interface BuildCardDocumentParams {
   noteType: Pick<NoteType, 'front_template' | 'back_template' | 'css'>
   fields: Record<string, string>
   side: 'front' | 'back'
   isDark: boolean
+  frameId?: string
   userFonts?: readonly UserFont[]
-  resolvedFontUrls?: ReadonlyMap<string, string>
   renderedHtml?: string
-}): string {
+}
+
+/**
+ * Builds a lightweight Anki-faithful `srcDoc` for the sandboxed card iframe.
+ * - Matches Anki's DOM (`<html class="nightMode night_mode">` / `<body class="card ..."><div id="qa">`).
+ * - Includes `@font-face` CSS ONLY for legacy Supabase Storage HTTPS URLs (never base64 Drive fonts/images).
+ * - Posts `{ type: 'kioku-frame-ready', frameId }` when ready and listens for
+ *   `{ type: 'kioku-inject-assets', fonts, images }` to register Drive `FontFace`s
+ *   and populate `img[data-kioku-img]` elements without bloating `srcdoc`.
+ * - Posts `{ type: 'kioku-play-sound', filename }` when `.kioku-sound-btn` is clicked.
+ */
+export function buildCardSrcDoc(params: BuildCardDocumentParams): string {
   const palette = params.isDark ? THEME_PALETTES.dark : THEME_PALETTES.light
   const nightClasses = params.isDark ? 'nightMode night_mode' : ''
   const bodyClass = nightClasses ? `card ${nightClasses}` : 'card'
@@ -75,15 +79,15 @@ export function buildCardSrcDoc(params: {
     params.renderedHtml ??
     renderCardTemplate(params.noteType, params.fields, params.side)
   const fonts = params.userFonts ?? []
-  const fontFaceCss = buildFontFaceCss(fonts, params.resolvedFontUrls).replace(
-    /<\/style/gi,
-    '<\\/style',
-  )
+  const fontFaceCss = buildFontFaceCss(fonts).replace(/<\/style/gi, '<\\/style')
   const rewrittenCustomCss = rewriteRelativeFontUrls(
     params.noteType.css,
     fonts,
-    params.resolvedFontUrls,
   ).replace(/<\/style/gi, '<\\/style')
+  const serializedFrameId = JSON.stringify(params.frameId ?? params.side).replace(
+    /<\/script/gi,
+    '<\\/script',
+  )
 
   const fontFaceStyleTag = fontFaceCss
     ? `\n<style>\n${fontFaceCss}\n</style>`
@@ -124,6 +128,9 @@ export function buildCardSrcDoc(params: {
     max-width: 100%;
     height: auto;
   }
+  img[data-kioku-img]:not([src]) {
+    opacity: 0;
+  }
   .kioku-sound-btn {
     display: inline-flex;
     align-items: center;
@@ -157,22 +164,80 @@ ${rewrittenCustomCss}
 </head>
 <body class="${bodyClass}"><div id="qa">${renderedHtml}</div>
 <script>
-document.addEventListener('click', function (event) {
-  var target = event.target;
-  if (!target || typeof target.closest !== 'function') return;
-  var btn = target.closest('.kioku-sound-btn');
-  if (!btn) return;
-  event.preventDefault();
-  event.stopPropagation();
-  var filename = btn.getAttribute('data-kioku-sound');
-  if (filename && window.parent) {
-    window.parent.postMessage({ type: 'kioku-play-sound', filename: filename }, '*');
+(function () {
+  var FRAME_ID = ${serializedFrameId};
+  var registeredFonts = Object.create(null);
+
+  window.addEventListener('message', function (event) {
+    var data = event.data;
+    if (!data || data.type !== 'kioku-inject-assets') return;
+
+    if (Array.isArray(data.fonts) && typeof FontFace === 'function' && document.fonts) {
+      for (var i = 0; i < data.fonts.length; i += 1) {
+        var entry = data.fonts[i];
+        if (!entry || typeof entry.familyName !== 'string' || !entry.bytes) continue;
+        if (registeredFonts[entry.familyName]) continue;
+        registeredFonts[entry.familyName] = true;
+        try {
+          (function (familyName, bytes) {
+            var face = new FontFace(familyName, bytes);
+            face.load().then(function (loaded) {
+              document.fonts.add(loaded);
+            }).catch(function () {
+              delete registeredFonts[familyName];
+            });
+          })(entry.familyName, entry.bytes);
+        } catch (_err) {
+          delete registeredFonts[entry.familyName];
+        }
+      }
+    }
+
+    if (data.images && typeof data.images === 'object') {
+      var imgs = document.querySelectorAll('img[data-kioku-img]');
+      for (var j = 0; j < imgs.length; j += 1) {
+        var img = imgs[j];
+        var key = img.getAttribute('data-kioku-img');
+        if (key && Object.prototype.hasOwnProperty.call(data.images, key)) {
+          var dataUrl = data.images[key];
+          if (typeof dataUrl === 'string' && img.getAttribute('src') !== dataUrl) {
+            img.setAttribute('src', dataUrl);
+          }
+        }
+      }
+    }
+  });
+
+  document.addEventListener('click', function (event) {
+    var target = event.target;
+    if (!target || typeof target.closest !== 'function') return;
+    var btn = target.closest('.kioku-sound-btn');
+    if (!btn) return;
+    event.preventDefault();
+    event.stopPropagation();
+    var filename = btn.getAttribute('data-kioku-sound');
+    if (filename && window.parent) {
+      window.parent.postMessage({ type: 'kioku-play-sound', filename: filename }, '*');
+    }
+  });
+
+  function notifyReady() {
+    if (window.parent) {
+      window.parent.postMessage({ type: 'kioku-frame-ready', frameId: FRAME_ID }, '*');
+    }
   }
-});
+
+  notifyReady();
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', notifyReady, { once: true });
+  }
+})();
 </script>
 </body>
 </html>`
 }
+
+export const buildCardDocument = buildCardSrcDoc
 
 /**
  * Formats an FSRS predicted interval cleanly for rating button labels.

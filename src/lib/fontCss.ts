@@ -1,11 +1,16 @@
 import type { UserFont } from '../types/kioku'
-import { getMediaDataUrl } from './mediaStore'
+import { getMediaBlob } from './mediaStore'
 
 export type FontFormat = UserFont['format']
 
 export interface FontMeta {
   contentType: string
   format: FontFormat
+}
+
+export interface DriveFontBuffer {
+  familyName: string
+  buffer: ArrayBuffer
 }
 
 const FONT_EXTENSION_MAP: Readonly<Record<string, FontMeta>> = {
@@ -16,6 +21,9 @@ const FONT_EXTENSION_MAP: Readonly<Record<string, FontMeta>> = {
 }
 
 export const ACCEPTED_FONT_EXTENSIONS = '.ttf,.otf,.woff,.woff2'
+
+const driveFontBufferCache = new Map<string, ArrayBuffer>()
+const inFlightFontBufferLoads = new Map<string, Promise<ArrayBuffer>>()
 
 function getExtension(fileName: string): string {
   const clean = fileName.split(/[?#]/)[0]
@@ -63,53 +71,74 @@ function escapeCssSingleQuoted(value: string): string {
   return value.replace(/\\/g, '\\\\').replace(/'/g, "\\'")
 }
 
-/**
- * Resolves font URLs for all user fonts:
- * - Drive-backed fonts (`drive_file_id`) are loaded from IndexedDB / Drive as `data:` URLs.
- * - Legacy Supabase Storage fonts (`storage_path`) use their public Storage URL.
- */
-export async function resolveFontUrlMap(
-  fonts: readonly UserFont[],
-): Promise<Map<string, string>> {
-  const resolved = new Map<string, string>()
-  if (fonts.length === 0) return resolved
+async function loadSingleDriveFontBuffer(driveFileId: string): Promise<ArrayBuffer> {
+  const cached = driveFontBufferCache.get(driveFileId)
+  if (cached) {
+    return cached
+  }
 
-  await Promise.all(
-    fonts.map(async (font) => {
-      if (font.drive_file_id) {
-        try {
-          const dataUrl = await getMediaDataUrl(font.drive_file_id)
-          resolved.set(font.id, dataUrl)
-        } catch {
-          if (font.public_url) {
-            resolved.set(font.id, font.public_url)
-          }
-        }
-      } else if (font.public_url) {
-        resolved.set(font.id, font.public_url)
+  const inFlight = inFlightFontBufferLoads.get(driveFileId)
+  if (inFlight) {
+    return inFlight
+  }
+
+  const promise = (async () => {
+    const blob = await getMediaBlob(driveFileId)
+    const buffer = await blob.arrayBuffer()
+    driveFontBufferCache.set(driveFileId, buffer)
+    return buffer
+  })().finally(() => {
+    inFlightFontBufferLoads.delete(driveFileId)
+  })
+
+  inFlightFontBufferLoads.set(driveFileId, promise)
+  return promise
+}
+
+/**
+ * Loads raw ArrayBuffers for all Google Drive-backed custom fonts via IndexedDB/Drive
+ * and caches each ArrayBuffer in memory by `drive_file_id` so card flips do zero extra reads.
+ */
+export async function loadDriveFontBuffers(
+  fonts: readonly UserFont[],
+): Promise<DriveFontBuffer[]> {
+  const driveFonts = fonts.filter(
+    (font): font is UserFont & { drive_file_id: string } =>
+      typeof font.drive_file_id === 'string' && font.drive_file_id.length > 0,
+  )
+  if (driveFonts.length === 0) return []
+
+  const results = await Promise.all(
+    driveFonts.map(async (font): Promise<DriveFontBuffer | null> => {
+      try {
+        const buffer = await loadSingleDriveFontBuffer(font.drive_file_id)
+        return { familyName: font.family_name, buffer }
+      } catch {
+        return null
       }
     }),
   )
 
-  return resolved
+  return results.filter((item): item is DriveFontBuffer => item !== null)
+}
+
+export function evictDriveFontBuffer(driveFileId: string): void {
+  driveFontBufferCache.delete(driveFileId)
 }
 
 /**
- * Generates `@font-face` rules for all uploaded user fonts using resolved
- * `data:` URLs (Drive) or public Storage URLs (legacy) with proper `format(...)`.
+ * Generates `@font-face` CSS ONLY for legacy Supabase Storage fonts (short HTTPS URLs
+ * where `drive_file_id` is null). Drive-backed fonts are injected via `postMessage` +
+ * `FontFace` so `iframe.srcdoc` stays lightweight.
  */
-export function buildFontFaceCss(
-  fonts: readonly UserFont[],
-  resolvedUrls?: ReadonlyMap<string, string>,
-): string {
+export function buildFontFaceCss(fonts: readonly UserFont[]): string {
   if (fonts.length === 0) return ''
 
   const rules: string[] = []
   for (const font of fonts) {
-    const rawUrl = resolvedUrls?.get(font.id) ?? font.public_url
-    if (!rawUrl) continue
+    if (font.drive_file_id || !font.public_url) continue
     const family = escapeCssSingleQuoted(font.family_name)
-    const url = escapeCssSingleQuoted(rawUrl)
+    const url = escapeCssSingleQuoted(font.public_url)
     rules.push(`@font-face {
   font-family: '${family}';
   src: url('${url}') format('${font.format}');
@@ -130,19 +159,18 @@ function safeDecodeUriComponent(value: string): string {
 
 /**
  * Rewrites Anki-style relative font references inside Note Type CSS
- * (e.g. `url("_font.ttf")` or `url("font.ttf")`) to the matching uploaded font's
- * resolved URL (Drive `data:` URL or Supabase Storage URL).
- * External URLs (`https://`, `data:`, etc.) are untouched.
+ * (e.g. `url("_font.ttf")` or `url("font.ttf")`) for legacy Supabase Storage fonts
+ * (`drive_file_id` is null). Drive fonts are loaded via `FontFace` injection.
  */
 export function rewriteRelativeFontUrls(
   css: string,
   fonts: readonly UserFont[],
-  resolvedUrls?: ReadonlyMap<string, string>,
 ): string {
   if (!css || fonts.length === 0) return css
 
   const byFileName = new Map<string, UserFont>()
   for (const font of fonts) {
+    if (font.drive_file_id || !font.public_url) continue
     const storageBase = font.storage_path
       ? (font.storage_path.split('/').pop() ?? '')
       : ''
@@ -165,6 +193,8 @@ export function rewriteRelativeFontUrls(
     }
   }
 
+  if (byFileName.size === 0) return css
+
   return css.replace(
     /url\(\s*(['"]?)([^)'"]+)\1\s*\)/gi,
     (fullMatch, _quote: string, rawTarget: string) => {
@@ -176,16 +206,11 @@ export function rewriteRelativeFontUrls(
       const cleanPath = safeDecodeUriComponent(trimmed.split(/[?#]/)[0])
       const baseName = (cleanPath.split('/').pop() ?? cleanPath).toLowerCase()
       const matched = byFileName.get(baseName)
-      if (!matched) {
+      if (!matched || !matched.public_url) {
         return fullMatch
       }
 
-      const targetUrl = resolvedUrls?.get(matched.id) ?? matched.public_url
-      if (!targetUrl) {
-        return fullMatch
-      }
-
-      const safeUrl = targetUrl.replace(/"/g, '\\"')
+      const safeUrl = matched.public_url.replace(/"/g, '\\"')
       return `url("${safeUrl}")`
     },
   )
