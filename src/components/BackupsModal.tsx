@@ -13,10 +13,12 @@ import {
   DriveReauthError,
   formatBackupSize,
   formatBackupTimestamp,
+  getBackupKind,
   getDriveStatus,
   listDriveBackups,
   restoreFromDriveBackup,
   restoreFromLocalBackup,
+  setDriveAutoBackup,
   startGoogleDriveOAuth,
   triggerJsonFileDownload,
   validateLocalBackupJson,
@@ -35,6 +37,8 @@ export type DriveOAuthModalState =
 
 interface BackupsModalProps {
   oauthState: DriveOAuthModalState
+  initialReauthRequired?: boolean
+  onReauthStateChange?: (needed: boolean) => void
   onClearOAuthState: () => void
   onClose: () => void
   onRestored: () => Promise<void>
@@ -59,6 +63,8 @@ function formatRestoreSummary(counts: RestoreCounts): string {
 
 export function BackupsModal({
   oauthState,
+  initialReauthRequired = false,
+  onReauthStateChange,
   onClearOAuthState,
   onClose,
   onRestored,
@@ -71,17 +77,27 @@ export function BackupsModal({
   const [driveStatus, setDriveStatus] = useState<DriveStatus>({
     connected: false,
     lastBackupAt: null,
+    autoBackupEnabled: true,
   })
   const [loadingStatus, setLoadingStatus] = useState(true)
-  const [reauthRequired, setReauthRequired] = useState(false)
+  const [reauthRequired, setReauthRequired] = useState(initialReauthRequired)
 
   const [files, setFiles] = useState<DriveBackupFile[]>([])
   const [loadingFiles, setLoadingFiles] = useState(false)
 
   const [backingUp, setBackingUp] = useState(false)
+  const [togglingAutoBackup, setTogglingAutoBackup] = useState(false)
   const [disconnecting, setDisconnecting] = useState(false)
   const [downloadingFileId, setDownloadingFileId] = useState<string | null>(null)
   const [restoring, setRestoring] = useState(false)
+
+  const updateReauthRequired = useCallback(
+    (needed: boolean) => {
+      setReauthRequired(needed)
+      onReauthStateChange?.(needed)
+    },
+    [onReauthStateChange],
+  )
 
   const [pendingRestore, setPendingRestore] = useState<PendingRestoreTarget | null>(
     null,
@@ -102,10 +118,10 @@ export function BackupsModal({
     try {
       const nextFiles = await listDriveBackups()
       setFiles(nextFiles)
-      setReauthRequired(false)
+      updateReauthRequired(false)
     } catch (err: unknown) {
       if (err instanceof DriveReauthError) {
-        setReauthRequired(true)
+        updateReauthRequired(true)
         setFiles([])
       } else {
         setError(formatFriendlyError(err, 'Unable to load Drive backups.'))
@@ -113,7 +129,7 @@ export function BackupsModal({
     } finally {
       setLoadingFiles(false)
     }
-  }, [])
+  }, [updateReauthRequired])
 
   useEffect(() => {
     if (oauthState.status === 'exchanging') {
@@ -126,10 +142,10 @@ export function BackupsModal({
       .then(async (status) => {
         if (cancelled) return
         setDriveStatus(status)
-        setReauthRequired(false)
         setError(null)
 
         if (!status.connected) {
+          updateReauthRequired(false)
           setFiles([])
           return
         }
@@ -139,12 +155,12 @@ export function BackupsModal({
           const nextFiles = await listDriveBackups()
           if (!cancelled) {
             setFiles(nextFiles)
-            setReauthRequired(false)
+            updateReauthRequired(false)
           }
         } catch (err: unknown) {
           if (!cancelled) {
             if (err instanceof DriveReauthError) {
-              setReauthRequired(true)
+              updateReauthRequired(true)
               setFiles([])
             } else {
               setError(formatFriendlyError(err, 'Unable to load Drive backups.'))
@@ -159,7 +175,7 @@ export function BackupsModal({
       .catch((err: unknown) => {
         if (!cancelled) {
           if (err instanceof DriveReauthError) {
-            setReauthRequired(true)
+            updateReauthRequired(true)
           } else {
             setError(
               formatFriendlyError(err, 'Unable to check Google Drive status.'),
@@ -176,7 +192,7 @@ export function BackupsModal({
     return () => {
       cancelled = true
     }
-  }, [oauthState.status])
+  }, [oauthState.status, updateReauthRequired])
 
   useEffect(() => {
     const previousOverflow = document.body.style.overflow
@@ -223,23 +239,59 @@ export function BackupsModal({
     setBackingUp(true)
 
     try {
-      const { file } = await backupToDrive()
-      setDriveStatus({
-        connected: true,
-        lastBackupAt: file.createdTime ?? new Date().toISOString(),
-      })
-      setReauthRequired(false)
-      setFiles((prev) => [file, ...prev.filter((item) => item.id !== file.id)])
-      setSuccessMessage(`Backup saved to Kioku/Backups/${file.name}`)
-      onNotify('Backup saved to Google Drive')
+      const result = await backupToDrive({ auto: false })
+      if (!result.skipped) {
+        const { file } = result
+        setDriveStatus((prev) => ({
+          ...prev,
+          connected: true,
+          lastBackupAt: file.createdTime ?? new Date().toISOString(),
+        }))
+        updateReauthRequired(false)
+        setFiles((prev) => [file, ...prev.filter((item) => item.id !== file.id)])
+        setSuccessMessage(`Backup saved to Kioku/Backups/${file.name}`)
+        onNotify('Backup saved to Google Drive')
+      }
     } catch (err: unknown) {
       if (err instanceof DriveReauthError) {
-        setReauthRequired(true)
+        updateReauthRequired(true)
       } else {
         setError(formatFriendlyError(err, 'Unable to create Google Drive backup.'))
       }
     } finally {
       setBackingUp(false)
+    }
+  }
+
+  async function handleToggleAutoBackup() {
+    if (isBusy || togglingAutoBackup) return
+    setError(null)
+    setSuccessMessage(null)
+    const nextEnabled = !driveStatus.autoBackupEnabled
+    setTogglingAutoBackup(true)
+
+    try {
+      const res = await setDriveAutoBackup(nextEnabled)
+      setDriveStatus((prev) => ({
+        ...prev,
+        autoBackupEnabled: res.autoBackupEnabled,
+      }))
+      onNotify(
+        res.autoBackupEnabled
+          ? 'Daily auto-backup enabled'
+          : 'Daily auto-backup paused',
+        'info',
+      )
+    } catch (err: unknown) {
+      if (err instanceof DriveReauthError) {
+        updateReauthRequired(true)
+      } else {
+        setError(
+          formatFriendlyError(err, 'Unable to update auto-backup setting.'),
+        )
+      }
+    } finally {
+      setTogglingAutoBackup(false)
     }
   }
 
@@ -252,8 +304,12 @@ export function BackupsModal({
 
     try {
       await disconnectDrive()
-      setDriveStatus({ connected: false, lastBackupAt: null })
-      setReauthRequired(false)
+      setDriveStatus({
+        connected: false,
+        lastBackupAt: null,
+        autoBackupEnabled: true,
+      })
+      updateReauthRequired(false)
       setFiles([])
       if (pendingRestore?.source === 'drive') {
         setPendingRestore(null)
@@ -279,7 +335,7 @@ export function BackupsModal({
       onNotify(`Downloaded ${file.name}`)
     } catch (err: unknown) {
       if (err instanceof DriveReauthError) {
-        setReauthRequired(true)
+        updateReauthRequired(true)
       } else {
         setError(formatFriendlyError(err, 'Unable to download backup file.'))
       }
@@ -350,7 +406,7 @@ export function BackupsModal({
       onNotify(summaryText)
     } catch (err: unknown) {
       if (err instanceof DriveReauthError) {
-        setReauthRequired(true)
+        updateReauthRequired(true)
         setPendingRestore(null)
         setConfirmText('')
       } else {
@@ -479,6 +535,50 @@ export function BackupsModal({
                   </span>
                 </p>
 
+                <div className="flex items-center justify-between gap-3 rounded-md border border-border bg-surface px-3 py-2.5">
+                  <div className="min-w-0">
+                    <p
+                      id="auto-backup-label"
+                      className="text-xs font-medium text-text"
+                    >
+                      Auto-backup daily
+                    </p>
+                    <p
+                      id="auto-backup-desc"
+                      className="mt-0.5 text-[11px] text-text-muted"
+                    >
+                      Runs once every 24h on open · keeps last 30
+                    </p>
+                  </div>
+
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={driveStatus.autoBackupEnabled}
+                    aria-labelledby="auto-backup-label"
+                    aria-describedby="auto-backup-desc"
+                    disabled={isBusy || togglingAutoBackup}
+                    onClick={() => void handleToggleAutoBackup()}
+                    className="inline-flex min-h-[44px] min-w-[44px] shrink-0 items-center justify-end focus:outline-none disabled:opacity-50 sm:min-h-[32px]"
+                  >
+                    <span
+                      className={`relative inline-flex h-6 w-11 items-center rounded-full border transition-colors ${
+                        driveStatus.autoBackupEnabled
+                          ? 'border-accent bg-accent'
+                          : 'border-border bg-surface-subtle'
+                      }`}
+                    >
+                      <span
+                        className={`inline-block h-4 w-4 rounded-full transition-transform ${
+                          driveStatus.autoBackupEnabled
+                            ? 'translate-x-5 bg-[#FCFBF8]'
+                            : 'translate-x-1 bg-text-muted'
+                        }`}
+                      />
+                    </span>
+                  </button>
+                </div>
+
                 <div className="flex flex-wrap items-center gap-2">
                   <button
                     type="button"
@@ -543,6 +643,7 @@ export function BackupsModal({
                   <ul className="divide-y divide-border overflow-hidden rounded-md border border-border bg-bg">
                     {files.map((file) => {
                       const sizeLabel = formatBackupSize(file.size)
+                      const backupKind = getBackupKind(file.name)
                       const isDownloading = downloadingFileId === file.id
                       const isSelectedForRestore =
                         pendingRestore?.source === 'drive' &&
@@ -554,9 +655,21 @@ export function BackupsModal({
                           className="flex flex-col gap-2.5 px-3.5 py-3 sm:flex-row sm:items-center sm:justify-between"
                         >
                           <div className="min-w-0 flex-1">
-                            <p className="break-all font-mono text-xs font-medium text-text sm:truncate">
-                              {file.name}
-                            </p>
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <p className="min-w-0 break-all font-mono text-xs font-medium text-text sm:truncate">
+                                {file.name}
+                              </p>
+                              {backupKind === 'auto' && (
+                                <span className="shrink-0 rounded-[4px] border border-border bg-surface-subtle px-1.5 py-0.5 text-[10px] font-medium tracking-wide text-text-muted uppercase">
+                                  Auto
+                                </span>
+                              )}
+                              {backupKind === 'manual' && (
+                                <span className="shrink-0 rounded-[4px] border border-border bg-surface px-1.5 py-0.5 text-[10px] font-medium tracking-wide text-text uppercase">
+                                  Manual
+                                </span>
+                              )}
+                            </div>
                             <p className="mt-0.5 text-[11px] text-text-muted">
                               {formatBackupTimestamp(file.createdTime)}
                               {sizeLabel ? ` · ${sizeLabel}` : ''}

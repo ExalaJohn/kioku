@@ -14,6 +14,10 @@ const DRIVE_UPLOAD_ENDPOINT = 'https://www.googleapis.com/upload/drive/v3/files'
 const FOLDER_MIME_TYPE = 'application/vnd.google-apps.folder'
 
 const ACCESS_TOKEN_BUFFER_MS = 2 * 60 * 1000
+const AUTO_BACKUP_INTERVAL_MS = 24 * 60 * 60 * 1000
+const MAX_AUTO_BACKUPS = 30
+const AUTO_BACKUP_PREFIX = 'kioku-auto-'
+const MANUAL_BACKUP_PREFIX = 'kioku-backup-'
 const FETCH_PAGE_SIZE = 1000
 const INSERT_BATCH_SIZE = 200
 
@@ -35,6 +39,7 @@ interface DriveTokenRow {
   access_token_expires_at: string | null
   backup_folder_id: string | null
   last_backup_at: string | null
+  auto_backup_enabled: boolean | null
 }
 
 interface ValidatedBackupPayload {
@@ -71,14 +76,15 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
-function formatBackupFileName(date: Date): string {
+function formatBackupFileName(date: Date, isAuto: boolean): string {
   const pad = (n: number) => String(n).padStart(2, '0')
   const yyyy = date.getUTCFullYear()
   const mm = pad(date.getUTCMonth() + 1)
   const dd = pad(date.getUTCDate())
   const hh = pad(date.getUTCHours())
   const min = pad(date.getUTCMinutes())
-  return `kioku-backup-${yyyy}-${mm}-${dd}-${hh}${min}.json`
+  const prefix = isAuto ? AUTO_BACKUP_PREFIX : MANUAL_BACKUP_PREFIX
+  return `${prefix}${yyyy}-${mm}-${dd}-${hh}${min}.json`
 }
 
 async function getValidAccessToken(
@@ -566,9 +572,9 @@ async function handleStatus(
 ): Promise<Response> {
   const { data, error } = await admin
     .from('user_drive_tokens')
-    .select('user_id, last_backup_at')
+    .select('user_id, last_backup_at, auto_backup_enabled')
     .eq('user_id', userId)
-    .maybeSingle<Pick<DriveTokenRow, 'user_id' | 'last_backup_at'>>()
+    .maybeSingle<Pick<DriveTokenRow, 'user_id' | 'last_backup_at' | 'auto_backup_enabled'>>()
 
   if (error) {
     throw new DriveApiError(`Failed checking Google Drive status: ${error.message}`, 500)
@@ -578,6 +584,42 @@ async function handleStatus(
     {
       connected: Boolean(data),
       lastBackupAt: data?.last_backup_at ?? null,
+      autoBackupEnabled: data ? (data.auto_backup_enabled ?? true) : true,
+    },
+    200,
+  )
+}
+
+async function handleSetAutoBackup(
+  admin: SupabaseClient,
+  userId: string,
+  payload: Record<string, unknown>,
+): Promise<Response> {
+  if (typeof payload.enabled !== 'boolean') {
+    throw new DriveApiError('Missing or invalid "enabled" boolean field.', 400)
+  }
+
+  const { data, error } = await admin
+    .from('user_drive_tokens')
+    .update({ auto_backup_enabled: payload.enabled })
+    .eq('user_id', userId)
+    .select('auto_backup_enabled')
+    .maybeSingle<Pick<DriveTokenRow, 'auto_backup_enabled'>>()
+
+  if (error) {
+    throw new DriveApiError(
+      `Failed updating auto-backup preference: ${error.message}`,
+      500,
+    )
+  }
+
+  if (!data) {
+    throw new DriveApiError('Google Drive is not connected.', 400)
+  }
+
+  return jsonResponse(
+    {
+      autoBackupEnabled: data.auto_backup_enabled ?? payload.enabled,
     },
     200,
   )
@@ -695,12 +737,122 @@ async function handleDisconnect(
   return jsonResponse({ connected: false }, 200)
 }
 
+async function pruneOldAutoBackups(
+  folderId: string,
+  accessToken: string,
+): Promise<number> {
+  const escapedFolderId = folderId.replace(/\\/g, '\\\\').replace(/'/g, "\\'")
+  const autoFiles: Array<{ id: string; name: string }> = []
+  let pageToken: string | undefined
+
+  try {
+    do {
+      const params = new URLSearchParams({
+        q: `'${escapedFolderId}' in parents and trashed = false and mimeType != '${FOLDER_MIME_TYPE}' and name contains '${AUTO_BACKUP_PREFIX}'`,
+        orderBy: 'createdTime desc',
+        fields: 'nextPageToken,files(id,name)',
+        pageSize: '100',
+      })
+      if (pageToken) {
+        params.set('pageToken', pageToken)
+      }
+
+      const listed = await driveFetchJson<{
+        nextPageToken?: string
+        files?: Array<{ id?: string; name?: string }>
+      }>(`${DRIVE_FILES_ENDPOINT}?${params.toString()}`, accessToken)
+
+      for (const file of listed.files ?? []) {
+        if (
+          typeof file.id === 'string' &&
+          file.id &&
+          typeof file.name === 'string' &&
+          file.name.startsWith(AUTO_BACKUP_PREFIX)
+        ) {
+          autoFiles.push({ id: file.id, name: file.name })
+        }
+      }
+
+      pageToken = listed.nextPageToken
+    } while (pageToken)
+  } catch {
+    // Best-effort pruning; never fail the backup response.
+    return 0
+  }
+
+  if (autoFiles.length <= MAX_AUTO_BACKUPS) {
+    return 0
+  }
+
+  const toDelete = autoFiles.slice(MAX_AUTO_BACKUPS)
+  let prunedCount = 0
+
+  for (const file of toDelete) {
+    try {
+      const res = await fetch(
+        `${DRIVE_FILES_ENDPOINT}/${encodeURIComponent(file.id)}`,
+        {
+          method: 'DELETE',
+          headers: { Authorization: `Bearer ${accessToken}` },
+        },
+      )
+      if (res.ok || res.status === 404) {
+        prunedCount += 1
+      }
+    } catch {
+      // Best-effort per-file delete; continue pruning remaining old auto-backups.
+    }
+  }
+
+  return prunedCount
+}
+
 async function handleBackup(
   admin: SupabaseClient,
   userId: string,
+  payload: Record<string, unknown>,
 ): Promise<Response> {
-  const accessToken = await getValidAccessToken(admin, userId)
-  const folderId = await ensureBackupFolder(admin, userId, accessToken)
+  const isAuto = payload.auto === true
+
+  if (isAuto) {
+    const { data: tokenRow, error: tokenErr } = await admin
+      .from('user_drive_tokens')
+      .select('auto_backup_enabled, last_backup_at')
+      .eq('user_id', userId)
+      .maybeSingle<Pick<DriveTokenRow, 'auto_backup_enabled' | 'last_backup_at'>>()
+
+    if (tokenErr) {
+      throw new DriveApiError(
+        `Failed checking Google Drive backup settings: ${tokenErr.message}`,
+        500,
+      )
+    }
+
+    if (!tokenRow) {
+      throw new DriveApiError('Google Drive is not connected.', 400)
+    }
+
+    if (tokenRow.auto_backup_enabled === false) {
+      return jsonResponse({ skipped: true, reason: 'disabled' }, 200)
+    }
+
+    if (tokenRow.last_backup_at) {
+      const lastBackupMs = Date.parse(tokenRow.last_backup_at)
+      if (
+        !Number.isNaN(lastBackupMs) &&
+        Date.now() - lastBackupMs < AUTO_BACKUP_INTERVAL_MS
+      ) {
+        return jsonResponse(
+          {
+            skipped: true,
+            reason: 'recent',
+            lastBackupAt: tokenRow.last_backup_at,
+          },
+          200,
+        )
+      }
+    }
+  }
 
   const [noteTypes, decks, notes, cards, revlog, userFonts] = await Promise.all([
     fetchAllUserRows(admin, 'note_types', userId),
@@ -711,9 +863,16 @@ async function handleBackup(
     fetchAllUserRows(admin, 'user_fonts', userId),
   ])
 
+  if (isAuto && decks.length === 0 && notes.length === 0 && revlog.length === 0) {
+    return jsonResponse({ skipped: true, reason: 'empty' }, 200)
+  }
+
+  const accessToken = await getValidAccessToken(admin, userId)
+  const folderId = await ensureBackupFolder(admin, userId, accessToken)
+
   const now = new Date()
   const exportedAt = now.toISOString()
-  const fileName = formatBackupFileName(now)
+  const fileName = formatBackupFileName(now, isAuto)
 
   const backupPayload = {
     version: 1,
@@ -782,14 +941,20 @@ async function handleBackup(
     throw new DriveApiError(`Backup uploaded, but failed updating last_backup_at: ${updateErr.message}`, 500)
   }
 
+  const prunedCount = isAuto
+    ? await pruneOldAutoBackups(folderId, accessToken)
+    : 0
+
   return jsonResponse(
     {
+      skipped: false,
       file: {
         id: uploaded.id ?? '',
         name: uploaded.name ?? fileName,
         size: uploaded.size ?? String(encodedBody.byteLength),
         createdTime: uploaded.createdTime ?? exportedAt,
       },
+      prunedCount,
     },
     200,
   )
@@ -946,12 +1111,14 @@ Deno.serve(async (req: Request) => {
     switch (body.action) {
       case 'status':
         return await handleStatus(admin, user.id)
+      case 'set-auto-backup':
+        return await handleSetAutoBackup(admin, user.id, body)
       case 'exchange-code':
         return await handleExchangeCode(admin, user.id, body)
       case 'disconnect':
         return await handleDisconnect(admin, user.id)
       case 'backup':
-        return await handleBackup(admin, user.id)
+        return await handleBackup(admin, user.id, body)
       case 'list-backups':
         return await handleListBackups(admin, user.id)
       case 'download-backup':

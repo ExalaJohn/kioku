@@ -12,6 +12,7 @@ interface DecksPageProps {
   decks: DeckWithCounts[]
   noteTypes: NoteType[]
   loading: boolean
+  driveReauthNeeded?: boolean
   onRefreshDecks: () => Promise<void>
   onStudyDeck: (deckId: string) => void
   onBrowseDeck: (deckId: string) => void
@@ -46,6 +47,7 @@ export function DecksPage({
   decks,
   noteTypes,
   loading,
+  driveReauthNeeded = false,
   onRefreshDecks,
   onStudyDeck,
   onBrowseDeck,
@@ -145,9 +147,20 @@ export function DecksPage({
           <button
             type="button"
             onClick={onOpenBackups}
-            className="min-h-[44px] shrink-0 rounded-md border border-border bg-surface px-3 text-sm font-medium text-text-muted transition-colors hover:bg-surface-subtle hover:text-text sm:min-h-[38px]"
+            title={
+              driveReauthNeeded
+                ? 'Google Drive needs reconnection'
+                : 'Backups'
+            }
+            className="inline-flex min-h-[44px] shrink-0 items-center gap-1.5 rounded-md border border-border bg-surface px-3 text-sm font-medium text-text-muted transition-colors hover:bg-surface-subtle hover:text-text sm:min-h-[38px]"
           >
-            Backups
+            <span>Backups</span>
+            {driveReauthNeeded && (
+              <span
+                aria-label="Google Drive reconnection needed"
+                className="h-2 w-2 rounded-full bg-stamp"
+              />
+            )}
           </button>
 
           <button

@@ -3,6 +3,8 @@ import { supabase } from './supabase'
 
 export const DRIVE_OAUTH_STATE_KEY = 'kioku-drive-oauth-state'
 export const DRIVE_CALLBACK_PATH = '/drive-callback'
+export const AUTO_BACKUP_INTERVAL_MS = 24 * 60 * 60 * 1000
+const AUTO_BACKUP_SESSION_KEY_PREFIX = 'kioku-drive-auto-checked:'
 
 export class DriveReauthError extends Error {
   constructor(
@@ -16,7 +18,20 @@ export class DriveReauthError extends Error {
 export interface DriveStatus {
   connected: boolean
   lastBackupAt: string | null
+  autoBackupEnabled: boolean
 }
+
+export type DriveBackupResult =
+  | {
+      skipped: true
+      reason: 'disabled' | 'recent' | 'empty'
+      lastBackupAt?: string | null
+    }
+  | {
+      skipped: false
+      file: DriveBackupFile
+      prunedCount: number
+    }
 
 export interface DriveBackupFile {
   id: string
@@ -47,6 +62,10 @@ export interface DriveCallbackJob {
 }
 
 let activeDriveCallbackJob: DriveCallbackJob | null = null
+const autoBackupSessionJobs = new Map<
+  string,
+  Promise<{ reauthRequired: boolean }>
+>()
 
 export function getDriveRedirectUri(): string {
   return `${window.location.origin}${DRIVE_CALLBACK_PATH}`
@@ -136,7 +155,25 @@ async function invokeGoogleDrive<T>(
 }
 
 export async function getDriveStatus(): Promise<DriveStatus> {
-  return invokeGoogleDrive<DriveStatus>({ action: 'status' })
+  const res = await invokeGoogleDrive<{
+    connected: boolean
+    lastBackupAt: string | null
+    autoBackupEnabled?: boolean
+  }>({ action: 'status' })
+  return {
+    connected: Boolean(res.connected),
+    lastBackupAt: res.lastBackupAt ?? null,
+    autoBackupEnabled: res.autoBackupEnabled ?? true,
+  }
+}
+
+export async function setDriveAutoBackup(
+  enabled: boolean,
+): Promise<{ autoBackupEnabled: boolean }> {
+  return invokeGoogleDrive<{ autoBackupEnabled: boolean }>({
+    action: 'set-auto-backup',
+    enabled,
+  })
 }
 
 export async function exchangeDriveCode(
@@ -154,8 +191,71 @@ export async function disconnectDrive(): Promise<void> {
   await invokeGoogleDrive<{ connected: boolean }>({ action: 'disconnect' })
 }
 
-export async function backupToDrive(): Promise<{ file: DriveBackupFile }> {
-  return invokeGoogleDrive<{ file: DriveBackupFile }>({ action: 'backup' })
+export async function backupToDrive(options?: {
+  auto?: boolean
+}): Promise<DriveBackupResult> {
+  return invokeGoogleDrive<DriveBackupResult>({
+    action: 'backup',
+    auto: Boolean(options?.auto),
+  })
+}
+
+export function isAutoBackupDue(lastBackupAt: string | null | undefined): boolean {
+  if (!lastBackupAt) return true
+  const lastMs = Date.parse(lastBackupAt)
+  if (Number.isNaN(lastMs)) return true
+  return Date.now() - lastMs >= AUTO_BACKUP_INTERVAL_MS
+}
+
+/**
+ * Runs the silent once-per-session daily auto-backup check for a signed-in user.
+ * Guarded by both an in-memory promise map (StrictMode-safe) and sessionStorage.
+ */
+export function runBackgroundAutoBackupCheck(
+  userId: string,
+): Promise<{ reauthRequired: boolean }> | null {
+  const existing = autoBackupSessionJobs.get(userId)
+  if (existing) {
+    return existing
+  }
+
+  const storageKey = `${AUTO_BACKUP_SESSION_KEY_PREFIX}${userId}`
+  try {
+    if (window.sessionStorage.getItem(storageKey) === '1') {
+      return null
+    }
+    window.sessionStorage.setItem(storageKey, '1')
+  } catch {
+    // Proceed with in-memory guard if sessionStorage is unavailable.
+  }
+
+  const job = (async (): Promise<{ reauthRequired: boolean }> => {
+    try {
+      const status = await getDriveStatus()
+      if (!status.connected || !status.autoBackupEnabled) {
+        return { reauthRequired: false }
+      }
+      if (!isAutoBackupDue(status.lastBackupAt)) {
+        return { reauthRequired: false }
+      }
+      await backupToDrive({ auto: true })
+      return { reauthRequired: false }
+    } catch (err: unknown) {
+      if (err instanceof DriveReauthError) {
+        return { reauthRequired: true }
+      }
+      return { reauthRequired: false }
+    }
+  })()
+
+  autoBackupSessionJobs.set(userId, job)
+  return job
+}
+
+export function getBackupKind(fileName: string): 'auto' | 'manual' | null {
+  if (fileName.startsWith('kioku-auto-')) return 'auto'
+  if (fileName.startsWith('kioku-backup-')) return 'manual'
+  return null
 }
 
 export async function listDriveBackups(): Promise<DriveBackupFile[]> {
