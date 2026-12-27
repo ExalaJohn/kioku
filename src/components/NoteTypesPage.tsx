@@ -1,4 +1,4 @@
-import { useState, type FormEvent } from 'react'
+import { useRef, useState, type ChangeEvent, type FormEvent } from 'react'
 import {
   createNoteType,
   DEFAULT_BASIC_NOTE_TYPE,
@@ -6,15 +6,24 @@ import {
   updateNoteType,
 } from '../lib/db'
 import { formatFriendlyError } from '../lib/errors'
-import type { NoteType } from '../types/kioku'
+import {
+  ACCEPTED_FONT_EXTENSIONS,
+  deleteUserFont,
+  updateUserFontFamily,
+  uploadUserFont,
+} from '../lib/fonts'
+import type { NoteType, UserFont } from '../types/kioku'
+import { CodeEditor } from './CodeEditor'
 
 type EditorTab = 'fields' | 'templates' | 'css'
 
 interface NoteTypesPageProps {
   userId: string
   noteTypes: NoteType[]
+  userFonts: UserFont[]
   loading: boolean
   onRefreshNoteTypes: () => Promise<void>
+  onRefreshFonts: () => Promise<void>
   onNotify: (text: string, tone?: 'success' | 'info') => void
 }
 
@@ -58,8 +67,10 @@ function noteTypeToDraft(noteType: NoteType): DraftNoteType {
 export function NoteTypesPage({
   userId,
   noteTypes,
+  userFonts,
   loading,
   onRefreshNoteTypes,
+  onRefreshFonts,
   onNotify,
 }: NoteTypesPageProps) {
   const [selectedId, setSelectedId] = useState<string | 'new' | null>(null)
@@ -69,6 +80,15 @@ export function NoteTypesPage({
   const [deleting, setDeleting] = useState(false)
   const [confirmDelete, setConfirmDelete] = useState(false)
   const [error, setError] = useState<string | null>(null)
+
+  // Custom Fonts panel state
+  const fontInputRef = useRef<HTMLInputElement>(null)
+  const [uploadingFont, setUploadingFont] = useState(false)
+  const [fontError, setFontError] = useState<string | null>(null)
+  const [familyDrafts, setFamilyDrafts] = useState<Record<string, string>>({})
+  const [savingFontId, setSavingFontId] = useState<string | null>(null)
+  const [confirmDeleteFontId, setConfirmDeleteFontId] = useState<string | null>(null)
+  const [deletingFontId, setDeletingFontId] = useState<string | null>(null)
 
   const isCreatingNew = selectedId === 'new'
   const activeNoteType = isCreatingNew
@@ -232,6 +252,74 @@ export function NoteTypesPage({
     }
   }
 
+  async function handleFontFileChange(event: ChangeEvent<HTMLInputElement>) {
+    const file = event.target.files?.[0]
+    event.target.value = ''
+    if (!file) return
+
+    setFontError(null)
+    setUploadingFont(true)
+    try {
+      const uploaded = await uploadUserFont(userId, file)
+      await onRefreshFonts()
+      onNotify(`Uploaded font "${uploaded.family_name}"`)
+    } catch (err: unknown) {
+      setFontError(formatFriendlyError(err, 'Unable to upload font file.'))
+    } finally {
+      setUploadingFont(false)
+    }
+  }
+
+  async function handleSaveFontFamily(font: UserFont) {
+    const nextFamily = (familyDrafts[font.id] ?? font.family_name).trim()
+    if (!nextFamily) {
+      setFontError('Font family name cannot be empty.')
+      return
+    }
+
+    setFontError(null)
+    setSavingFontId(font.id)
+    try {
+      await updateUserFontFamily(userId, font.id, nextFamily)
+      setFamilyDrafts((prev) => {
+        const next = { ...prev }
+        delete next[font.id]
+        return next
+      })
+      await onRefreshFonts()
+      onNotify(`Renamed font to "${nextFamily}"`)
+    } catch (err: unknown) {
+      setFontError(formatFriendlyError(err, 'Unable to rename font family.'))
+    } finally {
+      setSavingFontId(null)
+    }
+  }
+
+  async function handleCopyFontFamily(fontFamily: string) {
+    const snippet = `font-family: '${fontFamily}';`
+    try {
+      await navigator.clipboard.writeText(snippet)
+      onNotify(`Copied ${snippet}`, 'info')
+    } catch {
+      onNotify(snippet, 'info')
+    }
+  }
+
+  async function handleDeleteFont(font: UserFont) {
+    setFontError(null)
+    setDeletingFontId(font.id)
+    try {
+      await deleteUserFont(userId, font)
+      setConfirmDeleteFontId(null)
+      await onRefreshFonts()
+      onNotify(`Deleted font "${font.family_name}"`, 'info')
+    } catch (err: unknown) {
+      setFontError(formatFriendlyError(err, 'Unable to delete font.'))
+    } finally {
+      setDeletingFontId(null)
+    }
+  }
+
   const validFieldNames = currentDraft
     ? currentDraft.fields.map((f) => f.trim()).filter(Boolean)
     : []
@@ -270,7 +358,7 @@ export function NoteTypesPage({
           <button
             type="button"
             onClick={startNewNoteType}
-            className="mt-5 min-h-[44px] rounded-md bg-accent px-4 text-sm font-medium text-[#FCFBF8] transition-opacity hover:opacity-90 sm:min-h-[38px] dark:text-[#141413]"
+            className="mt-5 min-h-[44px] rounded-md bg-accent px-4 text-sm font-medium text-[#FCFBF8] transition-opacity hover:opacity-90 sm:min-h-[38px]"
           >
             + New Note Type
           </button>
@@ -456,74 +544,220 @@ export function NoteTypesPage({
                     </div>
                   )}
 
-                  <div>
-                    <label
-                      htmlFor="nt-front-template"
-                      className="mb-1.5 block text-xs font-medium text-text-muted"
-                    >
-                      Front HTML Template
-                    </label>
-                    <textarea
-                      id="nt-front-template"
-                      rows={5}
-                      spellCheck={false}
-                      value={currentDraft.front_template}
-                      onChange={(e) =>
-                        updateDraft((draft) => ({
-                          ...draft,
-                          front_template: e.target.value,
-                        }))
-                      }
-                      className="w-full rounded-md border border-border bg-surface-subtle px-3.5 py-2.5 font-mono text-xs leading-relaxed text-text focus:border-accent focus:outline-none"
-                    />
-                  </div>
+                  <CodeEditor
+                    label="Front Template"
+                    language="html"
+                    value={currentDraft.front_template}
+                    defaultHeight={260}
+                    placeholder="{{Front}}"
+                    onChange={(nextValue) =>
+                      updateDraft((draft) => ({
+                        ...draft,
+                        front_template: nextValue,
+                      }))
+                    }
+                  />
 
-                  <div>
-                    <label
-                      htmlFor="nt-back-template"
-                      className="mb-1.5 block text-xs font-medium text-text-muted"
-                    >
-                      Back HTML Template
-                    </label>
-                    <textarea
-                      id="nt-back-template"
-                      rows={6}
-                      spellCheck={false}
-                      value={currentDraft.back_template}
-                      onChange={(e) =>
-                        updateDraft((draft) => ({
-                          ...draft,
-                          back_template: e.target.value,
-                        }))
-                      }
-                      className="w-full rounded-md border border-border bg-surface-subtle px-3.5 py-2.5 font-mono text-xs leading-relaxed text-text focus:border-accent focus:outline-none"
-                    />
-                  </div>
+                  <CodeEditor
+                    label="Back Template"
+                    language="html"
+                    value={currentDraft.back_template}
+                    defaultHeight={260}
+                    placeholder={'{{FrontSide}}\n<hr id="answer">\n{{Back}}'}
+                    onChange={(nextValue) =>
+                      updateDraft((draft) => ({
+                        ...draft,
+                        back_template: nextValue,
+                      }))
+                    }
+                  />
                 </div>
               )}
 
-              {/* TAB 3: STYLING (CSS) */}
+              {/* TAB 3: STYLING (CSS) + CUSTOM FONTS */}
               {editorTab === 'css' && (
-                <div>
-                  <label
-                    htmlFor="nt-css"
-                    className="mb-1.5 block text-xs font-medium text-text-muted"
-                  >
-                    Card Styling (CSS)
-                  </label>
-                  <p className="mb-3 text-xs text-text-muted">
-                    Applied inside the sandboxed card view during study sessions.
-                  </p>
-                  <textarea
-                    id="nt-css"
-                    rows={11}
-                    spellCheck={false}
-                    value={currentDraft.css}
-                    onChange={(e) =>
-                      updateDraft((draft) => ({ ...draft, css: e.target.value }))
-                    }
-                    className="w-full rounded-md border border-border bg-surface-subtle px-3.5 py-2.5 font-mono text-xs leading-relaxed text-text focus:border-accent focus:outline-none"
-                  />
+                <div className="space-y-6">
+                  <div className="space-y-2.5">
+                    <p className="text-xs text-text-muted">
+                      Applied inside the sandboxed card view during study sessions.
+                      Uploaded custom fonts can be referenced by{' '}
+                      <code className="rounded-xs bg-surface-subtle px-1 py-0.5 font-mono text-[11px] text-text">
+                        font-family
+                      </code>{' '}
+                      or Anki-style{' '}
+                      <code className="rounded-xs bg-surface-subtle px-1 py-0.5 font-mono text-[11px] text-text">
+                        url(&quot;_font.ttf&quot;)
+                      </code>
+                      .
+                    </p>
+                    <CodeEditor
+                      label="Styling (CSS)"
+                      language="css"
+                      value={currentDraft.css}
+                      defaultHeight={260}
+                      placeholder=".card { font-size: 20px; }"
+                      onChange={(nextValue) =>
+                        updateDraft((draft) => ({ ...draft, css: nextValue }))
+                      }
+                    />
+                  </div>
+
+                  {/* Custom Fonts Panel */}
+                  <div className="rounded-md border border-border bg-bg p-4">
+                    <div className="flex flex-wrap items-center justify-between gap-3">
+                      <div>
+                        <h2 className="text-sm font-semibold text-text">Custom Fonts</h2>
+                        <p className="mt-0.5 text-xs text-text-muted">
+                          Upload .ttf, .otf, .woff, or .woff2 fonts for your cards.
+                        </p>
+                      </div>
+
+                      <div>
+                        <input
+                          ref={fontInputRef}
+                          type="file"
+                          accept={ACCEPTED_FONT_EXTENSIONS}
+                          onChange={handleFontFileChange}
+                          className="sr-only"
+                          aria-label="Upload custom font file"
+                        />
+                        <button
+                          type="button"
+                          disabled={uploadingFont}
+                          onClick={() => fontInputRef.current?.click()}
+                          className="min-h-[44px] rounded-md border border-border bg-surface px-3.5 text-xs font-medium text-text transition-colors hover:bg-surface-subtle disabled:opacity-50 sm:min-h-[36px]"
+                        >
+                          {uploadingFont ? 'Uploading…' : '+ Upload Font'}
+                        </button>
+                      </div>
+                    </div>
+
+                    {fontError && (
+                      <div
+                        role="alert"
+                        className="mt-3 rounded-md border border-stamp/40 bg-stamp/5 px-3 py-2 text-xs text-stamp"
+                      >
+                        {fontError}
+                      </div>
+                    )}
+
+                    {userFonts.length === 0 ? (
+                      <p className="mt-3 border-t border-border pt-3 text-xs text-text-muted">
+                        No custom fonts uploaded yet. Uploaded fonts are automatically
+                        loaded via{' '}
+                        <code className="font-mono text-text">@font-face</code> during
+                        study.
+                      </p>
+                    ) : (
+                      <ul className="mt-3 divide-y divide-border overflow-hidden rounded-md border border-border bg-surface">
+                        {userFonts.map((font) => {
+                          const draftFamily =
+                            familyDrafts[font.id] ?? font.family_name
+                          const isFamilyDirty =
+                            draftFamily.trim() !== font.family_name
+                          const isConfirmingFont = confirmDeleteFontId === font.id
+
+                          return (
+                            <li key={font.id} className="p-3">
+                              <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+                                <div className="min-w-0 flex-1 space-y-1">
+                                  <div className="flex items-center gap-1.5">
+                                    <input
+                                      type="text"
+                                      value={draftFamily}
+                                      onChange={(e) =>
+                                        setFamilyDrafts((prev) => ({
+                                          ...prev,
+                                          [font.id]: e.target.value,
+                                        }))
+                                      }
+                                      onKeyDown={(e) => {
+                                        if (e.key === 'Enter') {
+                                          e.preventDefault()
+                                          if (isFamilyDirty) {
+                                            void handleSaveFontFamily(font)
+                                          }
+                                        }
+                                      }}
+                                      aria-label={`CSS font-family for ${font.file_name}`}
+                                      className="min-h-[38px] min-w-0 flex-1 rounded-md border border-border bg-bg px-2.5 text-xs font-medium text-text focus:border-accent focus:outline-none"
+                                    />
+                                    {isFamilyDirty && (
+                                      <button
+                                        type="button"
+                                        disabled={savingFontId === font.id}
+                                        onClick={() => void handleSaveFontFamily(font)}
+                                        className="min-h-[38px] shrink-0 rounded-md bg-accent px-2.5 text-xs font-medium text-[#FCFBF8] transition-opacity hover:opacity-90 disabled:opacity-50"
+                                      >
+                                        {savingFontId === font.id ? '…' : 'Save'}
+                                      </button>
+                                    )}
+                                  </div>
+                                  <p className="truncate font-mono text-[11px] text-text-muted">
+                                    {font.file_name} · {font.format}
+                                  </p>
+                                </div>
+
+                                <div className="flex shrink-0 items-center gap-1.5">
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      void handleCopyFontFamily(font.family_name)
+                                    }
+                                    className="min-h-[38px] rounded-md border border-border bg-surface px-2.5 text-xs font-medium text-text-muted transition-colors hover:bg-surface-subtle hover:text-text"
+                                  >
+                                    Copy CSS
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setConfirmDeleteFontId(
+                                        isConfirmingFont ? null : font.id,
+                                      )
+                                    }
+                                    className="min-h-[38px] rounded-md border border-border bg-surface px-2.5 text-xs font-medium text-text-muted transition-colors hover:border-stamp/40 hover:text-stamp"
+                                  >
+                                    Delete
+                                  </button>
+                                </div>
+                              </div>
+
+                              {isConfirmingFont && (
+                                <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 rounded-md border border-stamp/35 bg-stamp/5 px-3 py-2 text-xs">
+                                  <span className="text-text">
+                                    Remove{' '}
+                                    <strong className="font-semibold">
+                                      {font.family_name}
+                                    </strong>{' '}
+                                    from storage?
+                                  </span>
+                                  <div className="flex items-center gap-2">
+                                    <button
+                                      type="button"
+                                      onClick={() => setConfirmDeleteFontId(null)}
+                                      className="min-h-[34px] rounded-md border border-border bg-surface px-2.5 font-medium text-text-muted hover:text-text"
+                                    >
+                                      Cancel
+                                    </button>
+                                    <button
+                                      type="button"
+                                      disabled={deletingFontId === font.id}
+                                      onClick={() => void handleDeleteFont(font)}
+                                      className="min-h-[34px] rounded-md bg-stamp px-2.5 font-medium text-[#FCFBF8] transition-opacity hover:opacity-90 disabled:opacity-50"
+                                    >
+                                      {deletingFontId === font.id
+                                        ? 'Deleting…'
+                                        : 'Delete'}
+                                    </button>
+                                  </div>
+                                </div>
+                              )}
+                            </li>
+                          )
+                        })}
+                      </ul>
+                    )}
+                  </div>
                 </div>
               )}
 
@@ -592,7 +826,7 @@ export function NoteTypesPage({
                 <button
                   type="submit"
                   disabled={saving}
-                  className="min-h-[44px] rounded-md bg-accent px-4 text-sm font-medium text-[#FCFBF8] transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50 sm:min-h-[38px] dark:text-[#141413]"
+                  className="min-h-[44px] rounded-md bg-accent px-4 text-sm font-medium text-[#FCFBF8] transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50 sm:min-h-[38px]"
                 >
                   {saving
                     ? 'Saving…'

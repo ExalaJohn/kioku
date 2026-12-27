@@ -1,8 +1,10 @@
-import type { DefaultSchedulerCard } from 'ts-fsrs'
+import type { DefaultSchedulerCard, DefaultSchedulerRevlog } from 'ts-fsrs'
+import type { QueueCounts } from '../lib/queueCounts'
 
 export type AppTab = 'decks' | 'add' | 'note-types'
 
 export type KiokuFsrsCard = DefaultSchedulerCard<'FSRS-7'>
+export type KiokuFsrsRevlog = DefaultSchedulerRevlog<'FSRS-7'>
 
 export interface Deck {
   id: string
@@ -12,7 +14,7 @@ export interface Deck {
 }
 
 export interface DeckWithCounts extends Deck {
-  dueCount: number
+  queueCounts: QueueCounts
   totalCount: number
 }
 
@@ -49,6 +51,8 @@ export interface CardRecord {
   deck_id: string
   fsrs_state: KiokuFsrsCard
   due: string
+  suspended: boolean
+  buried_until: string | null
   created_at: string
 }
 
@@ -56,6 +60,40 @@ export interface CardWithNote extends CardRecord {
   note: Note
   noteTypeName: string
   noteTypeFields: string[]
+}
+
+export interface StudyCard extends CardRecord {
+  note: Note
+  noteType: NoteType
+}
+
+export interface UserFont {
+  id: string
+  user_id: string
+  family_name: string
+  file_name: string
+  storage_path: string
+  public_url: string
+  format: 'truetype' | 'opentype' | 'woff' | 'woff2'
+  created_at: string
+}
+
+export type StudyCommand =
+  | 'flip'
+  | 'rate-again'
+  | 'rate-hard'
+  | 'rate-good'
+  | 'rate-easy'
+  | 'undo'
+  | 'bury'
+  | 'suspend'
+
+export interface UndoReviewSnapshot {
+  studyCard: StudyCard
+  updatedFsrsCard: KiokuFsrsCard
+  revlogId: string
+  revlog: KiokuFsrsRevlog
+  requeued: boolean
 }
 
 export interface EditingNoteTarget {

@@ -184,7 +184,7 @@ export function AuthScreen({ isDark, onToggleTheme }: AuthScreenProps) {
             <button
               type="submit"
               disabled={submitting}
-              className="mt-1 min-h-[44px] w-full rounded-md bg-accent px-4 py-2.5 text-sm font-medium text-[#FCFBF8] transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50 dark:text-[#141413]"
+              className="mt-1 min-h-[44px] w-full rounded-md bg-accent px-4 py-2.5 text-sm font-medium text-[#FCFBF8] transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50"
             >
               {submitting
                 ? mode === 'login'

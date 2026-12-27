@@ -13,6 +13,7 @@ import type {
   EditingNoteTarget,
   NoteType,
 } from '../types/kioku'
+import { QueueCounters } from './QueueCounters'
 
 interface DecksPageProps {
   userId: string
@@ -20,6 +21,7 @@ interface DecksPageProps {
   noteTypes: NoteType[]
   loading: boolean
   onRefreshDecks: () => Promise<void>
+  onStudyDeck: (deckId: string) => void
   onAddNoteInDeck: (deckId: string) => void
   onEditNote: (target: EditingNoteTarget) => void
   onNotify: (text: string, tone?: 'success' | 'info') => void
@@ -73,6 +75,7 @@ export function DecksPage({
   noteTypes,
   loading,
   onRefreshDecks,
+  onStudyDeck,
   onAddNoteInDeck,
   onEditNote,
   onNotify,
@@ -90,6 +93,7 @@ export function DecksPage({
   const [loadedDeck, setLoadedDeck] = useState<{
     deckId: string
     cards: CardWithNote[]
+    loadedAtMs: number
     error: string | null
   } | null>(null)
   const [confirmDeleteCardId, setConfirmDeleteCardId] = useState<string | null>(null)
@@ -102,6 +106,10 @@ export function DecksPage({
     selectedDeckId !== null && loadedDeck?.deckId === selectedDeckId
       ? loadedDeck.cards
       : []
+  const cardsLoadedAtMs =
+    selectedDeckId !== null && loadedDeck?.deckId === selectedDeckId
+      ? loadedDeck.loadedAtMs
+      : 0
   const cardsError =
     selectedDeckId !== null && loadedDeck?.deckId === selectedDeckId
       ? loadedDeck.error
@@ -123,7 +131,12 @@ export function DecksPage({
     fetchDeckCardsWithNotes(userId, selectedDeckId, noteTypes)
       .then((cards) => {
         if (!cancelled) {
-          setLoadedDeck({ deckId: selectedDeckId, cards, error: null })
+          setLoadedDeck({
+            deckId: selectedDeckId,
+            cards,
+            loadedAtMs: Date.now(),
+            error: null,
+          })
         }
       })
       .catch((err: unknown) => {
@@ -131,6 +144,7 @@ export function DecksPage({
           setLoadedDeck({
             deckId: selectedDeckId,
             cards: [],
+            loadedAtMs: Date.now(),
             error: formatFriendlyError(err, 'Unable to load cards for this deck.'),
           })
         }
@@ -204,11 +218,8 @@ export function DecksPage({
   }
 
   function handleStudyClick(deck: DeckWithCounts) {
-    if (deck.dueCount === 0) {
-      onNotify(`No cards due in "${deck.name}" right now`, 'info')
-      return
-    }
-    onNotify('Study screen coming in Step 2 — tap a deck name to browse cards', 'info')
+    setConfirmDeleteDeckId(null)
+    onStudyDeck(deck.id)
   }
 
   // Selected Deck Card Browser View
@@ -232,17 +243,20 @@ export function DecksPage({
               <h1 className="font-serif text-xl font-semibold tracking-tight text-text">
                 {selectedDeck.name}
               </h1>
-              <p className="text-xs text-text-muted">
-                {selectedDeck.dueCount} due · {selectedDeck.totalCount}{' '}
-                {selectedDeck.totalCount === 1 ? 'card' : 'cards'}
-              </p>
+              <div className="mt-1 flex flex-wrap items-center gap-2">
+                <QueueCounters counts={selectedDeck.queueCounts} compact />
+                <span className="text-xs text-text-muted">
+                  {selectedDeck.totalCount}{' '}
+                  {selectedDeck.totalCount === 1 ? 'card' : 'cards'} total
+                </span>
+              </div>
             </div>
           </div>
 
           <button
             type="button"
             onClick={() => onAddNoteInDeck(selectedDeck.id)}
-            className="min-h-[44px] rounded-md bg-accent px-3.5 text-sm font-medium text-[#FCFBF8] transition-opacity hover:opacity-90 sm:min-h-[38px] dark:text-[#141413]"
+            className="min-h-[44px] rounded-md bg-accent px-3.5 text-sm font-medium text-[#FCFBF8] transition-opacity hover:opacity-90 sm:min-h-[38px]"
           >
             + Add Note
           </button>
@@ -272,7 +286,7 @@ export function DecksPage({
             <button
               type="button"
               onClick={() => onAddNoteInDeck(selectedDeck.id)}
-              className="mt-4 min-h-[44px] rounded-md bg-accent px-4 text-sm font-medium text-[#FCFBF8] transition-opacity hover:opacity-90 sm:min-h-[38px] dark:text-[#141413]"
+              className="mt-4 min-h-[44px] rounded-md bg-accent px-4 text-sm font-medium text-[#FCFBF8] transition-opacity hover:opacity-90 sm:min-h-[38px]"
             >
               + Add Note
             </button>
@@ -299,15 +313,22 @@ export function DecksPage({
                         <span className="rounded-xs border border-border bg-surface-subtle px-1.5 py-0.5 font-medium text-text-muted">
                           {card.noteTypeName}
                         </span>
-                        <span
-                          className={
-                            due.isDue
-                              ? 'font-medium text-accent'
-                              : 'text-text-muted'
-                          }
-                        >
-                          {due.text}
-                        </span>
+                        {card.suspended ? (
+                          <span className="font-medium text-stamp">Suspended</span>
+                        ) : card.buried_until &&
+                          new Date(card.buried_until).getTime() > cardsLoadedAtMs ? (
+                          <span className="font-medium text-rating-hard">Buried</span>
+                        ) : (
+                          <span
+                            className={
+                              due.isDue
+                                ? 'font-medium text-accent'
+                                : 'text-text-muted'
+                            }
+                          >
+                            {due.text}
+                          </span>
+                        )}
                       </div>
 
                       <p className="truncate text-sm font-medium text-text">
@@ -445,7 +466,7 @@ export function DecksPage({
             <button
               type="submit"
               disabled={creating}
-              className="min-h-[44px] rounded-md bg-accent px-4 text-sm font-medium text-[#FCFBF8] transition-opacity hover:opacity-90 disabled:opacity-50 sm:min-h-[38px] dark:text-[#141413]"
+              className="min-h-[44px] rounded-md bg-accent px-4 text-sm font-medium text-[#FCFBF8] transition-opacity hover:opacity-90 disabled:opacity-50 sm:min-h-[38px]"
             >
               {creating ? 'Creating…' : 'Create'}
             </button>
@@ -475,7 +496,7 @@ export function DecksPage({
           <button
             type="button"
             onClick={() => setShowNewDeckForm(true)}
-            className="mt-5 min-h-[44px] rounded-md bg-accent px-4 text-sm font-medium text-[#FCFBF8] transition-opacity hover:opacity-90 sm:min-h-[38px] dark:text-[#141413]"
+            className="mt-5 min-h-[44px] rounded-md bg-accent px-4 text-sm font-medium text-[#FCFBF8] transition-opacity hover:opacity-90 sm:min-h-[38px]"
           >
             + New Deck
           </button>
@@ -486,44 +507,45 @@ export function DecksPage({
             const isConfirming = confirmDeleteDeckId === deck.id
             return (
               <li key={deck.id} className="px-4 py-3.5">
-                <div className="flex items-center justify-between gap-3">
+                <div className="flex items-center justify-between gap-2.5 sm:gap-3">
                   <button
                     type="button"
-                    onClick={() => {
-                      setConfirmDeleteDeckId(null)
-                      setSelectedDeckId(deck.id)
-                    }}
+                    onClick={() => handleStudyClick(deck)}
                     className="group min-w-0 flex-1 py-1 text-left focus:outline-none"
                   >
                     <div className="truncate text-base font-medium text-text group-hover:text-accent">
                       {deck.name}
                     </div>
                     <div className="mt-0.5 text-xs text-text-muted">
-                      {deck.totalCount} {deck.totalCount === 1 ? 'card' : 'cards'} · Tap to browse
+                      {deck.totalCount} {deck.totalCount === 1 ? 'card' : 'cards'}
                     </div>
                   </button>
 
-                  <div className="flex shrink-0 items-center gap-2">
-                    <span
-                      className={`inline-flex min-w-[60px] items-center justify-center rounded-xs border px-2 py-1 text-xs font-medium tabular-nums ${
-                        deck.dueCount > 0
-                          ? 'border-accent/30 bg-surface-subtle text-accent'
-                          : 'border-border bg-bg text-text-muted'
-                      }`}
-                    >
-                      {deck.dueCount} due
-                    </span>
+                  <div className="flex shrink-0 items-center gap-1.5 sm:gap-2">
+                    <QueueCounters counts={deck.queueCounts} />
 
                     <button
                       type="button"
                       onClick={() => handleStudyClick(deck)}
-                      className={`min-h-[44px] rounded-md px-3.5 text-sm font-medium transition-opacity sm:min-h-[36px] ${
-                        deck.dueCount > 0
-                          ? 'bg-accent text-[#FCFBF8] hover:opacity-90 dark:text-[#141413]'
+                      className={`min-h-[44px] rounded-md px-3 text-sm font-medium transition-opacity sm:min-h-[36px] sm:px-3.5 ${
+                        deck.queueCounts.totalActionable > 0
+                          ? 'bg-accent text-[#FCFBF8] hover:opacity-90'
                           : 'border border-border bg-surface-subtle text-text-muted hover:text-text'
                       }`}
                     >
                       Study
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setConfirmDeleteDeckId(null)
+                        setSelectedDeckId(deck.id)
+                      }}
+                      title={`Browse cards in ${deck.name}`}
+                      className="min-h-[44px] rounded-md border border-border bg-surface px-2.5 text-xs font-medium text-text-muted transition-colors hover:bg-surface-subtle hover:text-text sm:min-h-[36px]"
+                    >
+                      Cards
                     </button>
 
                     <button

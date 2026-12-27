@@ -5,6 +5,7 @@ import { DecksPage } from './components/DecksPage'
 import { HankoMark } from './components/HankoMark'
 import { NoteEditorPage } from './components/NoteEditorPage'
 import { NoteTypesPage } from './components/NoteTypesPage'
+import { StudyScreen } from './components/StudyScreen'
 import { ThemeToggle } from './components/ThemeToggle'
 import { Toast, type ToastMessage } from './components/Toast'
 import {
@@ -13,6 +14,7 @@ import {
   fetchNoteTypes,
 } from './lib/db'
 import { formatFriendlyError } from './lib/errors'
+import { listUserFonts } from './lib/fonts'
 import { getFsrsScheduler } from './lib/fsrs'
 import { supabase } from './lib/supabase'
 import { useTheme } from './lib/theme'
@@ -21,6 +23,7 @@ import type {
   DeckWithCounts,
   EditingNoteTarget,
   NoteType,
+  UserFont,
 } from './types/kioku'
 
 const NAV_ITEMS: ReadonlyArray<{
@@ -108,6 +111,7 @@ function AuthenticatedApp({
   const [activeTab, setActiveTab] = useState<AppTab>('decks')
   const [decks, setDecks] = useState<DeckWithCounts[]>([])
   const [noteTypes, setNoteTypes] = useState<NoteType[]>([])
+  const [userFonts, setUserFonts] = useState<UserFont[]>([])
   const [loadingData, setLoadingData] = useState(true)
   const [loadError, setLoadError] = useState<string | null>(null)
   const [signingOut, setSigningOut] = useState(false)
@@ -116,6 +120,7 @@ function AuthenticatedApp({
   const [lastNoteTypeId, setLastNoteTypeId] = useState<string | null>(null)
   const [lastDeckId, setLastDeckId] = useState<string | null>(null)
   const [editingTarget, setEditingTarget] = useState<EditingNoteTarget | null>(null)
+  const [studyingDeckId, setStudyingDeckId] = useState<string | null>(null)
 
   const [toast, setToast] = useState<ToastMessage | null>(null)
   const toastTimerRef = useRef<number | null>(null)
@@ -149,6 +154,11 @@ function AuthenticatedApp({
     setNoteTypes(nextNoteTypes)
   }, [userId])
 
+  const refreshFonts = useCallback(async () => {
+    const nextFonts = await listUserFonts(userId)
+    setUserFonts(nextFonts)
+  }, [userId])
+
   useEffect(() => {
     let cancelled = false
 
@@ -158,11 +168,13 @@ function AuthenticatedApp({
     Promise.all([
       ensureDefaultBasicNoteType(userId),
       fetchDecksWithCounts(userId),
+      listUserFonts(userId).catch(() => [] as UserFont[]),
     ])
-      .then(([loadedNoteTypes, loadedDecks]) => {
+      .then(([loadedNoteTypes, loadedDecks, loadedFonts]) => {
         if (!cancelled) {
           setNoteTypes(loadedNoteTypes)
           setDecks(loadedDecks)
+          setUserFonts(loadedFonts)
           setLoadError(null)
         }
       })
@@ -223,6 +235,33 @@ function AuthenticatedApp({
     },
     [],
   )
+
+  const handleExitStudy = useCallback(() => {
+    setStudyingDeckId(null)
+    void refreshDecks()
+  }, [refreshDecks])
+
+  const studyingDeck = studyingDeckId
+    ? (decks.find((deck) => deck.id === studyingDeckId) ?? null)
+    : null
+
+  if (studyingDeck) {
+    return (
+      <>
+        <StudyScreen
+          key={studyingDeck.id}
+          userId={userId}
+          deck={studyingDeck}
+          userFonts={userFonts}
+          isDark={isDark}
+          onToggleTheme={onToggleTheme}
+          onExit={handleExitStudy}
+          onNotify={showToast}
+        />
+        <Toast toast={toast} onDismiss={() => setToast(null)} />
+      </>
+    )
+  }
 
   return (
     <div className="min-h-dvh bg-bg text-text">
@@ -297,6 +336,7 @@ function AuthenticatedApp({
             noteTypes={noteTypes}
             loading={loadingData}
             onRefreshDecks={refreshDecks}
+            onStudyDeck={(deckId) => setStudyingDeckId(deckId)}
             onAddNoteInDeck={handleAddNoteInDeck}
             onEditNote={handleEditNote}
             onNotify={showToast}
@@ -324,8 +364,10 @@ function AuthenticatedApp({
           <NoteTypesPage
             userId={userId}
             noteTypes={noteTypes}
+            userFonts={userFonts}
             loading={loadingData}
             onRefreshNoteTypes={refreshNoteTypes}
+            onRefreshFonts={refreshFonts}
             onNotify={showToast}
           />
         )}

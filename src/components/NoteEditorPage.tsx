@@ -169,7 +169,7 @@ export function NoteEditorPage({
           <button
             type="button"
             onClick={onGoToDecks}
-            className="mt-5 min-h-[44px] rounded-md bg-accent px-4 text-sm font-medium text-[#FCFBF8] transition-opacity hover:opacity-90 sm:min-h-[38px] dark:text-[#141413]"
+            className="mt-5 min-h-[44px] rounded-md bg-accent px-4 text-sm font-medium text-[#FCFBF8] transition-opacity hover:opacity-90 sm:min-h-[38px]"
           >
             Go to Decks
           </button>
@@ -285,7 +285,7 @@ export function NoteEditorPage({
           <button
             type="submit"
             disabled={saving || !selectedNoteType}
-            className="min-h-[44px] w-full rounded-md bg-accent px-6 text-sm font-medium text-[#FCFBF8] transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50 sm:min-h-[40px] sm:w-auto dark:text-[#141413]"
+            className="min-h-[44px] w-full rounded-md bg-accent px-6 text-sm font-medium text-[#FCFBF8] transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50 sm:min-h-[40px] sm:w-auto"
           >
             {saving
               ? 'Saving…'
