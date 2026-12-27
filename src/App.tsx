@@ -376,6 +376,7 @@ function AuthenticatedApp({
         />
         {showBackupsModal && (
           <BackupsModal
+            userId={userId}
             oauthState={driveOAuthState}
             initialReauthRequired={driveReauthNeeded}
             onReauthStateChange={setDriveReauthNeeded}
@@ -517,6 +518,7 @@ function AuthenticatedApp({
 
       {showBackupsModal && (
         <BackupsModal
+          userId={userId}
           oauthState={driveOAuthState}
           initialReauthRequired={driveReauthNeeded}
           onReauthStateChange={setDriveReauthNeeded}

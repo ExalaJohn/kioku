@@ -1473,28 +1473,30 @@ async function handleGetMedia(
   })
 }
 
-async function handleDeleteMedia(
+async function deleteOwnedMediaRow(
   admin: SupabaseClient,
   userId: string,
-  payload: Record<string, unknown>,
-): Promise<Response> {
-  const mediaRow = await lookupOwnedMedia(admin, userId, payload)
-  if (!mediaRow) {
-    return jsonResponse({ deleted: false }, 200)
+  accessToken: string,
+  mediaRow: Omit<UserMediaRow, 'user_id' | 'sha256'>,
+): Promise<void> {
+  const driveRes = await fetch(
+    `${DRIVE_FILES_ENDPOINT}/${encodeURIComponent(mediaRow.drive_file_id)}`,
+    {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${accessToken}` },
+    },
+  )
+
+  if (driveRes.status === 401) {
+    throw new DriveApiError('DRIVE_REAUTH_REQUIRED', 401, 'DRIVE_REAUTH_REQUIRED')
   }
 
-  // Best-effort deletion from Google Drive
-  try {
-    const accessToken = await getValidAccessToken(admin, userId)
-    await fetch(
-      `${DRIVE_FILES_ENDPOINT}/${encodeURIComponent(mediaRow.drive_file_id)}`,
-      {
-        method: 'DELETE',
-        headers: { Authorization: `Bearer ${accessToken}` },
-      },
+  // Treat HTTP 404 (already manually deleted in Drive) as success so metadata is still cleaned up
+  if (!driveRes.ok && driveRes.status !== 404) {
+    throw new DriveApiError(
+      `Failed deleting "${mediaRow.filename}" from Google Drive (${driveRes.status}).`,
+      driveRes.status >= 400 && driveRes.status < 500 ? driveRes.status : 502,
     )
-  } catch {
-    // Best-effort; still clean up metadata row.
   }
 
   const { error: deleteErr } = await admin
@@ -1504,10 +1506,103 @@ async function handleDeleteMedia(
     .eq('id', mediaRow.id)
 
   if (deleteErr) {
-    throw new DriveApiError(`Failed deleting media metadata: ${deleteErr.message}`, 500)
+    throw new DriveApiError(
+      `Failed deleting media metadata for "${mediaRow.filename}": ${deleteErr.message}`,
+      500,
+    )
+  }
+}
+
+async function handleDeleteMedia(
+  admin: SupabaseClient,
+  userId: string,
+  payload: Record<string, unknown>,
+): Promise<Response> {
+  // Batch delete support: { driveFileIds?: string[], mediaIds?: string[] }
+  const rawDriveIds = Array.isArray(payload.driveFileIds)
+    ? payload.driveFileIds.filter(
+        (v): v is string => typeof v === 'string' && v.trim().length > 0,
+      )
+    : []
+  const rawMediaIds = Array.isArray(payload.mediaIds)
+    ? payload.mediaIds.filter(
+        (v): v is string => typeof v === 'string' && v.trim().length > 0,
+      )
+    : []
+
+  if (rawDriveIds.length > 0 || rawMediaIds.length > 0) {
+    let query = admin
+      .from('user_media')
+      .select('id, filename, drive_file_id, mime_type, size_bytes, kind')
+      .eq('user_id', userId)
+
+    query =
+      rawMediaIds.length > 0
+        ? query.in('id', rawMediaIds)
+        : query.in('drive_file_id', rawDriveIds)
+
+    const { data, error } = await query
+    if (error) {
+      throw new DriveApiError(`Failed verifying media ownership: ${error.message}`, 500)
+    }
+
+    const ownedRows = (data ?? []) as Omit<UserMediaRow, 'user_id' | 'sha256'>[]
+    if (ownedRows.length === 0) {
+      return jsonResponse({ deletedIds: [], failed: [] }, 200)
+    }
+
+    const accessToken = await getValidAccessToken(admin, userId)
+    const deletedIds: string[] = []
+    const failed: Array<{ id: string; filename: string; error: string }> = []
+
+    for (const row of ownedRows) {
+      try {
+        await deleteOwnedMediaRow(admin, userId, accessToken, row)
+        deletedIds.push(row.id)
+      } catch (err: unknown) {
+        if (err instanceof DriveApiError && err.code === 'DRIVE_REAUTH_REQUIRED') {
+          throw err
+        }
+        failed.push({
+          id: row.id,
+          filename: row.filename,
+          error: err instanceof Error ? err.message : 'Delete failed.',
+        })
+      }
+    }
+
+    return jsonResponse({ deletedIds, failed }, 200)
   }
 
-  return jsonResponse({ deleted: true }, 200)
+  // Single-item delete support: { driveFileId?, filename?, mediaId? }
+  let mediaRow: Omit<UserMediaRow, 'user_id' | 'sha256'> | null = null
+  const mediaId =
+    typeof payload.mediaId === 'string' ? payload.mediaId.trim() : ''
+
+  if (mediaId) {
+    const { data, error } = await admin
+      .from('user_media')
+      .select('id, filename, drive_file_id, mime_type, size_bytes, kind')
+      .eq('user_id', userId)
+      .eq('id', mediaId)
+      .maybeSingle<Omit<UserMediaRow, 'user_id' | 'sha256'>>()
+
+    if (error) {
+      throw new DriveApiError(`Failed looking up media record: ${error.message}`, 500)
+    }
+    mediaRow = data ?? null
+  } else {
+    mediaRow = await lookupOwnedMedia(admin, userId, payload)
+  }
+
+  if (!mediaRow) {
+    return jsonResponse({ deleted: false }, 200)
+  }
+
+  const accessToken = await getValidAccessToken(admin, userId)
+  await deleteOwnedMediaRow(admin, userId, accessToken, mediaRow)
+
+  return jsonResponse({ deleted: true, id: mediaRow.id }, 200)
 }
 
 Deno.serve(async (req: Request) => {

@@ -135,6 +135,32 @@ async function idbDeleteEntry(driveFileId: string): Promise<void> {
   })
 }
 
+async function idbClearAllEntries(): Promise<void> {
+  const db = await openMediaDb()
+  if (!db) return
+
+  await new Promise<void>((resolve, reject) => {
+    try {
+      const tx = db.transaction(IDB_STORE, 'readwrite')
+      tx.objectStore(IDB_STORE).clear()
+      tx.oncomplete = () => resolve()
+      tx.onerror = () => reject(tx.error ?? new Error('Failed clearing media cache.'))
+      tx.onabort = () => reject(tx.error ?? new Error('Media cache clear aborted.'))
+    } catch (err) {
+      reject(err)
+    }
+  })
+}
+
+/**
+ * Clears all locally cached blobs in IndexedDB (`kioku-media-cache`) and
+ * in-memory data URLs without touching Google Drive or Supabase.
+ */
+export async function clearLocalMediaCache(): Promise<void> {
+  dataUrlCache.clear()
+  await idbClearAllEntries()
+}
+
 function setDataUrlCache(driveFileId: string, dataUrl: string): void {
   if (dataUrlCache.has(driveFileId)) {
     dataUrlCache.delete(driveFileId)
@@ -469,7 +495,7 @@ export async function getMediaDataUrl(driveFileId: string): Promise<string> {
 
 export async function deleteMediaFile(
   userId: string,
-  target: { driveFileId?: string; filename?: string },
+  target: { driveFileId?: string; filename?: string; mediaId?: string },
 ): Promise<void> {
   const accessToken = await getAccessTokenOrThrow()
   const res = await fetch(`${SUPABASE_URL}/functions/v1/google-drive`, {
@@ -483,6 +509,7 @@ export async function deleteMediaFile(
       action: 'delete-media',
       driveFileId: target.driveFileId,
       filename: target.filename,
+      mediaId: target.mediaId,
     }),
   })
 
@@ -498,6 +525,7 @@ export async function deleteMediaFile(
   if (cachedMediaUserId === userId && cachedMediaMap) {
     for (const [name, rec] of cachedMediaMap) {
       if (
+        (target.mediaId && rec.id === target.mediaId) ||
         (target.driveFileId && rec.drive_file_id === target.driveFileId) ||
         (target.filename && name === target.filename)
       ) {

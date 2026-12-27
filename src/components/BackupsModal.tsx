@@ -7,6 +7,12 @@ import {
   type FormEvent,
 } from 'react'
 import {
+  deleteUnusedMedia,
+  runMediaCheck,
+  type MediaCheckReport,
+  type MissingMediaItem,
+} from '../lib/checkMedia'
+import {
   backupToDrive,
   disconnectDrive,
   downloadDriveBackup,
@@ -28,6 +34,13 @@ import {
   type RestoreCounts,
 } from '../lib/driveBackup'
 import { formatFriendlyError } from '../lib/errors'
+import { isLocalFolderSupported, listLinkedFolders } from '../lib/localFolders'
+import {
+  autoIngestMissingMedia,
+  clearLocalMediaCache,
+  DriveNotConnectedError,
+  escapeHtmlAttribute,
+} from '../lib/mediaStore'
 
 export type DriveOAuthModalState =
   | { status: 'idle' }
@@ -36,6 +49,7 @@ export type DriveOAuthModalState =
   | { status: 'error'; message: string }
 
 interface BackupsModalProps {
+  userId: string
   oauthState: DriveOAuthModalState
   initialReauthRequired?: boolean
   onReauthStateChange?: (needed: boolean) => void
@@ -61,7 +75,21 @@ function formatRestoreSummary(counts: RestoreCounts): string {
   return `${counts.decks} ${counts.decks === 1 ? 'deck' : 'decks'} · ${counts.notes} ${counts.notes === 1 ? 'note' : 'notes'} · ${counts.cards} ${counts.cards === 1 ? 'card' : 'cards'} · ${counts.revlog} ${counts.revlog === 1 ? 'review' : 'reviews'}`
 }
 
+function formatMissingReferenceSummary(item: MissingMediaItem): string {
+  const parts: string[] = []
+  if (item.noteIds.length > 0) {
+    parts.push(
+      `${item.noteIds.length} ${item.noteIds.length === 1 ? 'note' : 'notes'}`,
+    )
+  }
+  if (item.noteTypeNames.length > 0) {
+    parts.push(`Note Type: ${item.noteTypeNames.join(', ')}`)
+  }
+  return parts.join(' · ') || 'Referenced'
+}
+
 export function BackupsModal({
+  userId,
   oauthState,
   initialReauthRequired = false,
   onReauthStateChange,
@@ -91,6 +119,20 @@ export function BackupsModal({
   const [downloadingFileId, setDownloadingFileId] = useState<string | null>(null)
   const [restoring, setRestoring] = useState(false)
 
+  // Check Media & Local Cache state
+  const [checkingMedia, setCheckingMedia] = useState(false)
+  const [mediaReport, setMediaReport] = useState<MediaCheckReport | null>(null)
+  const [unusedExpanded, setUnusedExpanded] = useState(true)
+  const [missingExpanded, setMissingExpanded] = useState(true)
+  const [confirmDeleteUnused, setConfirmDeleteUnused] = useState(false)
+  const [deleteUnusedProgress, setDeleteUnusedProgress] = useState<{
+    done: number
+    total: number
+  } | null>(null)
+  const [clearingLocalCache, setClearingLocalCache] = useState(false)
+  const [ingestingMissing, setIngestingMissing] = useState(false)
+  const [hasLinkedFolders, setHasLinkedFolders] = useState(false)
+
   const updateReauthRequired = useCallback(
     (needed: boolean) => {
       setReauthRequired(needed)
@@ -111,7 +153,26 @@ export function BackupsModal({
     oauthState.status === 'exchanging' ||
     backingUp ||
     disconnecting ||
-    restoring
+    restoring ||
+    checkingMedia ||
+    deleteUnusedProgress !== null ||
+    clearingLocalCache ||
+    ingestingMissing
+
+  useEffect(() => {
+    if (!isLocalFolderSupported()) return
+    let cancelled = false
+    listLinkedFolders()
+      .then((folders) => {
+        if (!cancelled) {
+          setHasLinkedFolders(folders.length > 0)
+        }
+      })
+      .catch(() => undefined)
+    return () => {
+      cancelled = true
+    }
+  }, [])
 
   const loadDriveBackups = useCallback(async () => {
     setLoadingFiles(true)
@@ -399,6 +460,8 @@ export function BackupsModal({
 
       setPendingRestore(null)
       setConfirmText('')
+      setMediaReport(null)
+      setConfirmDeleteUnused(false)
       await onRestored()
 
       const summaryText = `Restored: ${formatRestoreSummary(restored)}`
@@ -414,6 +477,151 @@ export function BackupsModal({
       }
     } finally {
       setRestoring(false)
+    }
+  }
+
+  async function handleCheckMedia() {
+    if (isBusy) return
+    setError(null)
+    setSuccessMessage(null)
+    setConfirmDeleteUnused(false)
+    setCheckingMedia(true)
+
+    try {
+      const report = await runMediaCheck(userId)
+      setMediaReport(report)
+      setUnusedExpanded(true)
+      setMissingExpanded(true)
+    } catch (err: unknown) {
+      setError(formatFriendlyError(err, 'Unable to scan media references.'))
+    } finally {
+      setCheckingMedia(false)
+    }
+  }
+
+  async function handleConfirmDeleteUnused() {
+    if (!mediaReport || mediaReport.unused.length === 0 || isBusy) return
+    setError(null)
+    setSuccessMessage(null)
+    const targetItems = mediaReport.unused
+    setDeleteUnusedProgress({ done: 0, total: targetItems.length })
+
+    try {
+      const result = await deleteUnusedMedia(
+        userId,
+        targetItems,
+        (done, total) => {
+          setDeleteUnusedProgress({ done, total })
+        },
+      )
+
+      const deletedSet = new Set(result.deletedIds)
+      const deletedBytes = targetItems
+        .filter((item) => deletedSet.has(item.id))
+        .reduce((sum, item) => sum + item.size_bytes, 0)
+
+      setMediaReport((prev) => {
+        if (!prev) return null
+        const remainingUnused = prev.unused.filter(
+          (item) => !deletedSet.has(item.id),
+        )
+        const remainingUnusedBytes = remainingUnused.reduce(
+          (sum, item) => sum + item.size_bytes,
+          0,
+        )
+        return {
+          ...prev,
+          unused: remainingUnused,
+          totalUnusedBytes: remainingUnusedBytes,
+          totals: {
+            ...prev.totals,
+            mediaCount: Math.max(0, prev.totals.mediaCount - deletedSet.size),
+            totalBytes: Math.max(0, prev.totals.totalBytes - deletedBytes),
+          },
+        }
+      })
+
+      setConfirmDeleteUnused(false)
+
+      if (result.failed.length > 0) {
+        setError(
+          `Deleted ${result.deletedIds.length} files, but ${result.failed.length} failed: ${result.failed[0].filename} (${result.failed[0].error})`,
+        )
+      } else if (result.deletedIds.length > 0) {
+        const reclaimedLabel = formatBackupSize(deletedBytes) || '0 B'
+        const msg = `Deleted ${result.deletedIds.length} unused ${result.deletedIds.length === 1 ? 'file' : 'files'} (${reclaimedLabel} reclaimed)`
+        setSuccessMessage(msg)
+        onNotify(msg)
+      }
+    } catch (err: unknown) {
+      if (err instanceof DriveReauthError) {
+        updateReauthRequired(true)
+        setConfirmDeleteUnused(false)
+      } else {
+        setError(formatFriendlyError(err, 'Unable to delete unused media.'))
+      }
+    } finally {
+      setDeleteUnusedProgress(null)
+    }
+  }
+
+  async function handleTryIngestMissing() {
+    if (!mediaReport || mediaReport.missing.length === 0 || isBusy) return
+    setError(null)
+    setSuccessMessage(null)
+    setIngestingMissing(true)
+
+    try {
+      const syntheticTags = mediaReport.missing.map((item) =>
+        item.kind === 'audio'
+          ? `[sound:${item.filename}]`
+          : `<img src="${escapeHtmlAttribute(item.filename)}">`,
+      )
+      const result = await autoIngestMissingMedia(userId, syntheticTags)
+
+      if (result.uploaded.length > 0) {
+        const refreshedReport = await runMediaCheck(userId)
+        setMediaReport(refreshedReport)
+        const msg = `Uploaded ${result.uploaded.length} missing ${result.uploaded.length === 1 ? 'file' : 'files'} from linked folders`
+        setSuccessMessage(msg)
+        onNotify(msg)
+      } else if (result.needsReconnect) {
+        setError(
+          'Linked local folders need permission. Open Add Note and click Reconnect Folders, then try again.',
+        )
+      } else {
+        onNotify('No matching missing files found in linked local folders.', 'info')
+      }
+    } catch (err: unknown) {
+      if (err instanceof DriveReauthError) {
+        updateReauthRequired(true)
+      } else if (err instanceof DriveNotConnectedError) {
+        setError('Connect Google Drive above before uploading missing media.')
+      } else {
+        setError(
+          formatFriendlyError(err, 'Unable to ingest missing media from folders.'),
+        )
+      }
+    } finally {
+      setIngestingMissing(false)
+    }
+  }
+
+  async function handleClearLocalCache() {
+    if (isBusy) return
+    setError(null)
+    setSuccessMessage(null)
+    setClearingLocalCache(true)
+
+    try {
+      await clearLocalMediaCache()
+      const msg = 'Cleared local media cache on this device'
+      setSuccessMessage(msg)
+      onNotify(msg, 'info')
+    } catch (err: unknown) {
+      setError(formatFriendlyError(err, 'Unable to clear local media cache.'))
+    } finally {
+      setClearingLocalCache(false)
     }
   }
 
@@ -706,7 +914,287 @@ export function BackupsModal({
               </div>
             )}
 
-          {/* 3. Local Backup / Disaster Recovery Section */}
+          {/* 3. Media Storage & Check Media Section */}
+          <div className="space-y-2">
+            <div className="flex items-baseline gap-2">
+              <h3 className="text-xs font-semibold tracking-wide text-text-muted uppercase">
+                Media Storage
+              </h3>
+              <span className="font-mono text-[11px] text-text-muted">
+                Kioku/Media
+              </span>
+            </div>
+
+            <div className="space-y-3 rounded-md border border-border bg-bg p-3.5">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="min-w-0 flex-1">
+                  <p className="text-xs font-medium text-text">
+                    Check Media &amp; Local Cache
+                  </p>
+                  <p className="mt-0.5 text-[11px] text-text-muted">
+                    Scan notes, templates, and fonts for unused or missing Drive
+                    media files.
+                  </p>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={isBusy}
+                    onClick={() => void handleCheckMedia()}
+                    className="min-h-[44px] rounded-md border border-border bg-surface px-3.5 text-xs font-medium text-text transition-colors hover:bg-surface-subtle disabled:opacity-45 sm:min-h-[36px]"
+                  >
+                    {checkingMedia ? 'Scanning…' : 'Check Media'}
+                  </button>
+
+                  <button
+                    type="button"
+                    disabled={isBusy}
+                    onClick={() => void handleClearLocalCache()}
+                    className="min-h-[44px] rounded-md border border-border bg-surface px-3 text-xs font-medium text-text-muted transition-colors hover:bg-surface-subtle hover:text-text disabled:opacity-45 sm:min-h-[36px]"
+                  >
+                    {clearingLocalCache ? 'Clearing…' : 'Clear Local Cache'}
+                  </button>
+                </div>
+              </div>
+
+              <p className="text-[11px] text-text-muted">
+                Clearing local cache frees space on this device only — files stay
+                safe in Google Drive and re-download on demand.
+              </p>
+
+              {mediaReport && (
+                <div className="space-y-3 border-t border-border pt-3">
+                  {/* Summary stats */}
+                  <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+                    <div className="rounded-sm border border-border bg-surface px-2.5 py-2">
+                      <p className="text-[10px] font-medium tracking-wide text-text-muted uppercase">
+                        Media Files
+                      </p>
+                      <p className="mt-0.5 text-sm font-semibold tabular-nums text-text">
+                        {mediaReport.totals.mediaCount}
+                      </p>
+                    </div>
+                    <div className="rounded-sm border border-border bg-surface px-2.5 py-2">
+                      <p className="text-[10px] font-medium tracking-wide text-text-muted uppercase">
+                        Drive Used
+                      </p>
+                      <p className="mt-0.5 text-sm font-semibold tabular-nums text-text">
+                        {formatBackupSize(mediaReport.totals.totalBytes) || '0 B'}
+                      </p>
+                    </div>
+                    <div className="rounded-sm border border-border bg-surface px-2.5 py-2">
+                      <p className="text-[10px] font-medium tracking-wide text-text-muted uppercase">
+                        Unused
+                      </p>
+                      <p
+                        className={`mt-0.5 text-sm font-semibold tabular-nums ${
+                          mediaReport.unused.length > 0
+                            ? 'text-rating-hard'
+                            : 'text-text'
+                        }`}
+                      >
+                        {mediaReport.unused.length}
+                        {mediaReport.unused.length > 0 && (
+                          <span className="ml-1 text-[11px] font-normal text-text-muted">
+                            ({formatBackupSize(mediaReport.totalUnusedBytes) || '0 B'})
+                          </span>
+                        )}
+                      </p>
+                    </div>
+                    <div className="rounded-sm border border-border bg-surface px-2.5 py-2">
+                      <p className="text-[10px] font-medium tracking-wide text-text-muted uppercase">
+                        Missing
+                      </p>
+                      <p
+                        className={`mt-0.5 text-sm font-semibold tabular-nums ${
+                          mediaReport.missing.length > 0
+                            ? 'text-stamp'
+                            : 'text-text'
+                        }`}
+                      >
+                        {mediaReport.missing.length}
+                      </p>
+                    </div>
+                  </div>
+
+                  <p className="text-[11px] text-text-muted">
+                    Scanned {mediaReport.totals.notesScanned}{' '}
+                    {mediaReport.totals.notesScanned === 1 ? 'note' : 'notes'} and{' '}
+                    {mediaReport.totals.noteTypesScanned}{' '}
+                    {mediaReport.totals.noteTypesScanned === 1
+                      ? 'note type'
+                      : 'note types'}
+                    .
+                  </p>
+
+                  {mediaReport.unused.length === 0 &&
+                    mediaReport.missing.length === 0 && (
+                      <div className="rounded-sm border border-rating-good/35 bg-rating-good/5 px-3 py-2 text-xs text-rating-good">
+                        All media is in sync — no unused or missing files found.
+                      </div>
+                    )}
+
+                  {/* Unused Files List */}
+                  {mediaReport.unused.length > 0 && (
+                    <div className="space-y-2 rounded-sm border border-border bg-surface p-3">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <button
+                          type="button"
+                          onClick={() => setUnusedExpanded((prev) => !prev)}
+                          aria-expanded={unusedExpanded}
+                          className="inline-flex items-center gap-1.5 text-xs font-medium text-text focus:outline-none"
+                        >
+                          <span className="text-[10px] text-text-muted">
+                            {unusedExpanded ? '▾' : '▸'}
+                          </span>
+                          <span>
+                            Unused Files ({mediaReport.unused.length}) ·{' '}
+                            {formatBackupSize(mediaReport.totalUnusedBytes) || '0 B'}{' '}
+                            reclaimable
+                          </span>
+                        </button>
+
+                        {!confirmDeleteUnused && (
+                          <button
+                            type="button"
+                            disabled={
+                              !driveStatus.connected || reauthRequired || isBusy
+                            }
+                            onClick={() => setConfirmDeleteUnused(true)}
+                            className="min-h-[36px] rounded-md border border-stamp/45 bg-surface px-3 text-xs font-medium text-stamp transition-colors hover:bg-stamp/5 disabled:cursor-not-allowed disabled:opacity-45 sm:min-h-[30px]"
+                          >
+                            Delete Unused Media
+                          </button>
+                        )}
+                      </div>
+
+                      {(!driveStatus.connected || reauthRequired) && (
+                        <p className="text-[11px] text-text-muted">
+                          Connect Google Drive above to delete unused files from
+                          Drive.
+                        </p>
+                      )}
+
+                      {confirmDeleteUnused && (
+                        <div className="flex flex-wrap items-center justify-between gap-2 rounded-sm border border-stamp/40 bg-stamp/5 px-3 py-2.5 text-xs">
+                          <span className="text-text">
+                            Permanently delete{' '}
+                            <strong className="font-semibold">
+                              {mediaReport.unused.length}
+                            </strong>{' '}
+                            unused{' '}
+                            {mediaReport.unused.length === 1 ? 'file' : 'files'} (
+                            {formatBackupSize(mediaReport.totalUnusedBytes) || '0 B'}
+                            ) from Google Drive and local cache?
+                          </span>
+                          <div className="flex items-center gap-2">
+                            <button
+                              type="button"
+                              disabled={deleteUnusedProgress !== null}
+                              onClick={() => setConfirmDeleteUnused(false)}
+                              className="min-h-[34px] rounded-md border border-border bg-surface px-3 font-medium text-text-muted hover:text-text disabled:opacity-45"
+                            >
+                              Cancel
+                            </button>
+                            <button
+                              type="button"
+                              disabled={deleteUnusedProgress !== null}
+                              onClick={() => void handleConfirmDeleteUnused()}
+                              className="min-h-[34px] rounded-md bg-stamp px-3 font-medium text-[#FCFBF8] transition-opacity hover:opacity-90 disabled:opacity-50"
+                            >
+                              {deleteUnusedProgress
+                                ? `Deleting ${deleteUnusedProgress.done} / ${deleteUnusedProgress.total}…`
+                                : 'Confirm Delete'}
+                            </button>
+                          </div>
+                        </div>
+                      )}
+
+                      {unusedExpanded && (
+                        <ul className="max-h-48 divide-y divide-border overflow-y-auto rounded-sm border border-border bg-bg">
+                          {mediaReport.unused.map((item) => (
+                            <li
+                              key={item.id}
+                              className="flex items-center justify-between gap-2 px-2.5 py-2 text-xs"
+                            >
+                              <div className="flex min-w-0 flex-1 items-center gap-1.5">
+                                <span className="truncate font-mono text-[11px] text-text">
+                                  {item.filename}
+                                </span>
+                                <span className="shrink-0 rounded-[4px] border border-border bg-surface-subtle px-1.5 py-0.5 text-[10px] font-medium text-text-muted uppercase">
+                                  {item.kind}
+                                </span>
+                              </div>
+                              <span className="shrink-0 tabular-nums text-[11px] text-text-muted">
+                                {formatBackupSize(item.size_bytes) || '0 B'}
+                              </span>
+                            </li>
+                          ))}
+                        </ul>
+                      )}
+                    </div>
+                  )}
+
+                  {/* Missing Files List */}
+                  {mediaReport.missing.length > 0 && (
+                    <div className="space-y-2 rounded-sm border border-border bg-surface p-3">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <button
+                          type="button"
+                          onClick={() => setMissingExpanded((prev) => !prev)}
+                          aria-expanded={missingExpanded}
+                          className="inline-flex items-center gap-1.5 text-xs font-medium text-text focus:outline-none"
+                        >
+                          <span className="text-[10px] text-text-muted">
+                            {missingExpanded ? '▾' : '▸'}
+                          </span>
+                          <span>
+                            Missing Files ({mediaReport.missing.length})
+                          </span>
+                        </button>
+
+                        {hasLinkedFolders &&
+                          driveStatus.connected &&
+                          !reauthRequired && (
+                            <button
+                              type="button"
+                              disabled={isBusy}
+                              onClick={() => void handleTryIngestMissing()}
+                              className="min-h-[36px] rounded-md border border-border bg-bg px-3 text-xs font-medium text-text transition-colors hover:border-accent hover:text-accent disabled:opacity-45 sm:min-h-[30px]"
+                            >
+                              {ingestingMissing
+                                ? 'Ingesting…'
+                                : 'Try Ingest from Linked Folders'}
+                            </button>
+                          )}
+                      </div>
+
+                      {missingExpanded && (
+                        <ul className="max-h-40 divide-y divide-border overflow-y-auto rounded-sm border border-border bg-bg">
+                          {mediaReport.missing.map((item) => (
+                            <li
+                              key={item.filename}
+                              className="flex flex-col gap-0.5 px-2.5 py-2 sm:flex-row sm:items-center sm:justify-between sm:gap-2"
+                            >
+                              <span className="truncate font-mono text-[11px] text-text">
+                                {item.filename}
+                              </span>
+                              <span className="shrink-0 text-[11px] text-text-muted">
+                                {formatMissingReferenceSummary(item)}
+                              </span>
+                            </li>
+                          ))}
+                        </ul>
+                      )}
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          </div>
+
+          {/* 4. Local Backup / Disaster Recovery Section */}
           <div className="space-y-2">
             <div className="flex items-baseline gap-2">
               <h3 className="text-xs font-semibold tracking-wide text-text-muted uppercase">
