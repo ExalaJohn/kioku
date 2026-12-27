@@ -1,24 +1,75 @@
 @import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+:root {
+  color-scheme: light;
+  --bg: #F5F2EB;
+  --surface: #FCFBF8;
+  --surface-subtle: #EDE9DF;
+  --border: #DFD9CD;
+  --text: #1C1B18;
+  --text-muted: #6E6A61;
+  --accent: #2B4C7E;
+  --stamp: #C83E2B;
+  --rating-again: #C83E2B;
+  --rating-hard: #B8862D;
+  --rating-good: #467355;
+  --rating-easy: #2B4C7E;
+}
+
+.dark {
+  color-scheme: dark;
+  --bg: #141413;
+  --surface: #1E1D1B;
+  --surface-subtle: #262522;
+  --border: #2F2D2A;
+  --text: #EDE9E0;
+  --text-muted: #9A9488;
+  --accent: #749AD1;
+  --stamp: #DF5A47;
+  --rating-again: #DF5A47;
+  --rating-hard: #D4A44A;
+  --rating-good: #669977;
+  --rating-easy: #749AD1;
+}
+
+@theme inline {
+  --color-bg: var(--bg);
+  --color-surface: var(--surface);
+  --color-surface-subtle: var(--surface-subtle);
+  --color-border: var(--border);
+  --color-text: var(--text);
+  --color-text-muted: var(--text-muted);
+  --color-accent: var(--accent);
+  --color-stamp: var(--stamp);
+  --color-rating-again: var(--rating-again);
+  --color-rating-hard: var(--rating-hard);
+  --color-rating-good: var(--rating-good);
+  --color-rating-easy: var(--rating-easy);
+
+  --font-sans: 'Noto Sans JP', system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+  --font-serif: 'Noto Serif JP', Georgia, 'Times New Roman', serif;
+}
 
 @layer base {
   html {
     -webkit-tap-highlight-color: transparent;
+    background-color: var(--bg);
+    color: var(--text);
   }
 
   body {
-    @apply bg-slate-50 text-slate-900 antialiased;
-    font-family:
-      system-ui,
-      -apple-system,
-      BlinkMacSystemFont,
-      'Segoe UI',
-      Roboto,
-      sans-serif;
+    background-color: var(--bg);
+    color: var(--text);
+    font-family: var(--font-sans);
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
   }
 }
 
 .kioku-visual-editor:empty::before {
   content: attr(data-placeholder);
-  color: rgb(148 163 184);
+  color: var(--text-muted);
+  opacity: 0.7;
   pointer-events: none;
 }

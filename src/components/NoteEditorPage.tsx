@@ -1,5 +1,6 @@
 import { useState, type FormEvent } from 'react'
 import { createNoteWithCard, updateNoteAndCardDeck } from '../lib/db'
+import { formatFriendlyError } from '../lib/errors'
 import type { DeckWithCounts, EditingNoteTarget, NoteType } from '../types/kioku'
 import { FieldEditor } from './FieldEditor'
 
@@ -7,9 +8,12 @@ interface NoteEditorPageProps {
   userId: string
   decks: DeckWithCounts[]
   noteTypes: NoteType[]
-  preferredDeckId: string | null
+  lastNoteTypeId: string | null
+  lastDeckId: string | null
   editingTarget: EditingNoteTarget | null
+  onRememberSelection: (noteTypeId: string, deckId: string) => void
   onSaved: () => Promise<void>
+  onNotify: (text: string, tone?: 'success' | 'info') => void
   onCancelEdit: () => void
   onGoToDecks: () => void
 }
@@ -26,19 +30,22 @@ export function NoteEditorPage({
   userId,
   decks,
   noteTypes,
-  preferredDeckId,
+  lastNoteTypeId,
+  lastDeckId,
   editingTarget,
+  onRememberSelection,
   onSaved,
+  onNotify,
   onCancelEdit,
   onGoToDecks,
 }: NoteEditorPageProps) {
   const isEditing = editingTarget !== null
 
   const [selectedNoteTypeId, setSelectedNoteTypeId] = useState<string>(
-    () => editingTarget?.noteTypeId ?? noteTypes[0]?.id ?? '',
+    () => editingTarget?.noteTypeId ?? lastNoteTypeId ?? noteTypes[0]?.id ?? '',
   )
   const [selectedDeckId, setSelectedDeckId] = useState<string>(
-    () => editingTarget?.deckId ?? preferredDeckId ?? decks[0]?.id ?? '',
+    () => editingTarget?.deckId ?? lastDeckId ?? decks[0]?.id ?? '',
   )
   const [fieldValues, setFieldValues] = useState<Record<string, string>>(
     () => (editingTarget ? { ...editingTarget.fields } : {}),
@@ -46,7 +53,6 @@ export function NoteEditorPage({
   const [resetKey, setResetKey] = useState(0)
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState<string | null>(null)
-  const [savedBanner, setSavedBanner] = useState<string | null>(null)
 
   const effectiveNoteTypeId = noteTypes.some((nt) => nt.id === selectedNoteTypeId)
     ? selectedNoteTypeId
@@ -59,6 +65,20 @@ export function NoteEditorPage({
   const selectedNoteType =
     noteTypes.find((nt) => nt.id === effectiveNoteTypeId) ?? null
 
+  function handleNoteTypeChange(nextNoteTypeId: string) {
+    setSelectedNoteTypeId(nextNoteTypeId)
+    if (!isEditing) {
+      onRememberSelection(nextNoteTypeId, effectiveDeckId)
+    }
+  }
+
+  function handleDeckChange(nextDeckId: string) {
+    setSelectedDeckId(nextDeckId)
+    if (!isEditing) {
+      onRememberSelection(effectiveNoteTypeId, nextDeckId)
+    }
+  }
+
   function handleFieldChange(fieldName: string, nextHtml: string) {
     setFieldValues((prev) => ({
       ...prev,
@@ -69,15 +89,14 @@ export function NoteEditorPage({
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
     setError(null)
-    setSavedBanner(null)
 
     if (!selectedNoteType) {
-      setError('Please select a Note Type.')
+      setError('Select a Note Type first.')
       return
     }
 
     if (!effectiveDeckId) {
-      setError('Please create and select a Deck first.')
+      setError('Create and select a Deck before saving a note.')
       return
     }
 
@@ -92,7 +111,7 @@ export function NoteEditorPage({
     }
 
     if (!anyContent) {
-      setError('Enter content in at least one field before saving.')
+      setError('Fill in at least one field before saving.')
       return
     }
 
@@ -108,6 +127,7 @@ export function NoteEditorPage({
           fields: fieldsPayload,
         })
         await onSaved()
+        onNotify('Note updated')
         onCancelEdit()
       } else {
         await createNoteWithCard({
@@ -116,13 +136,14 @@ export function NoteEditorPage({
           deckId: effectiveDeckId,
           fields: fieldsPayload,
         })
+        onRememberSelection(selectedNoteType.id, effectiveDeckId)
         setFieldValues({})
         setResetKey((prev) => prev + 1)
-        setSavedBanner('Note saved and card scheduled with FSRS.')
+        onNotify('Note saved')
         await onSaved()
       }
     } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : 'Failed to save note.')
+      setError(formatFriendlyError(err, 'Unable to save note. Please try again.'))
     } finally {
       setSaving(false)
     }
@@ -130,23 +151,25 @@ export function NoteEditorPage({
 
   if (decks.length === 0) {
     return (
-      <section className="space-y-4">
-        <div>
-          <h2 className="text-xl font-bold tracking-tight text-slate-900">Add Note</h2>
-          <p className="mt-0.5 text-sm text-slate-500">
-            Create a deck first so your new card has a place to live.
-          </p>
+      <section className="space-y-5">
+        <div className="flex items-baseline gap-2.5">
+          <h1 className="font-serif text-2xl font-semibold tracking-tight text-text">
+            Add Note
+          </h1>
+          <span className="text-xs tracking-wider text-text-muted">ノート追加</span>
         </div>
 
-        <div className="rounded-2xl border border-dashed border-slate-300 bg-white p-8 text-center">
-          <p className="text-sm font-medium text-slate-700">No decks available yet</p>
-          <p className="mt-1 text-xs text-slate-500">
-            Head to Decks to create your first deck, then come back to add notes.
+        <div className="rounded-md border border-border bg-surface px-6 py-10 text-center">
+          <p className="font-serif text-base font-medium text-text">
+            Create a deck first
+          </p>
+          <p className="mx-auto mt-1.5 max-w-xs text-sm text-text-muted">
+            Every note generates a card inside a deck. Create a deck to start adding notes.
           </p>
           <button
             type="button"
             onClick={onGoToDecks}
-            className="mt-4 rounded-xl bg-indigo-600 px-4 py-2 text-sm font-semibold text-white transition hover:bg-indigo-700"
+            className="mt-5 min-h-[44px] rounded-md bg-accent px-4 text-sm font-medium text-[#FCFBF8] transition-opacity hover:opacity-90 sm:min-h-[38px] dark:text-[#141413]"
           >
             Go to Decks
           </button>
@@ -157,23 +180,21 @@ export function NoteEditorPage({
 
   return (
     <section className="space-y-5">
-      <div className="flex items-center justify-between gap-3">
-        <div>
-          <h2 className="text-xl font-bold tracking-tight text-slate-900">
+      <div className="flex items-end justify-between gap-3">
+        <div className="flex items-baseline gap-2.5">
+          <h1 className="font-serif text-2xl font-semibold tracking-tight text-text">
             {isEditing ? 'Edit Note' : 'Add Note'}
-          </h2>
-          <p className="mt-0.5 text-sm text-slate-500">
-            {isEditing
-              ? 'Update note fields or move this card to another deck.'
-              : 'Use <> on any field to toggle Visual and Raw HTML editing.'}
-          </p>
+          </h1>
+          <span className="text-xs tracking-wider text-text-muted">
+            {isEditing ? 'ノート編集' : 'ノート追加'}
+          </span>
         </div>
 
         {isEditing && (
           <button
             type="button"
             onClick={onCancelEdit}
-            className="shrink-0 rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+            className="min-h-[44px] rounded-md border border-border bg-surface px-3 text-xs font-medium text-text-muted transition-colors hover:bg-surface-subtle hover:text-text sm:min-h-[36px]"
           >
             Cancel
           </button>
@@ -181,23 +202,20 @@ export function NoteEditorPage({
       </div>
 
       <form onSubmit={handleSubmit} className="space-y-4">
-        {/* Top selectors: Note Type + Deck */}
-        <div className="grid grid-cols-1 gap-3 rounded-2xl border border-slate-200 bg-white p-4 shadow-2xs sm:grid-cols-2">
-          <div>
+        {/* Side-by-side Note Type + Deck bar */}
+        <div className="grid grid-cols-2 gap-3 rounded-md border border-border bg-surface p-3.5">
+          <div className="min-w-0">
             <label
               htmlFor="note-type-select"
-              className="mb-1.5 block text-xs font-semibold tracking-wide text-slate-600 uppercase"
+              className="mb-1.5 block text-[11px] font-medium tracking-wide text-text-muted uppercase"
             >
               Note Type
             </label>
             <select
               id="note-type-select"
               value={effectiveNoteTypeId}
-              onChange={(e) => {
-                setSelectedNoteTypeId(e.target.value)
-                setSavedBanner(null)
-              }}
-              className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2.5 text-sm font-medium text-slate-900 focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/20 focus:outline-none"
+              onChange={(e) => handleNoteTypeChange(e.target.value)}
+              className="min-h-[44px] w-full truncate rounded-md border border-border bg-bg px-2.5 text-sm text-text focus:border-accent focus:outline-none sm:min-h-[38px] sm:px-3"
             >
               {noteTypes.map((nt) => (
                 <option key={nt.id} value={nt.id}>
@@ -207,21 +225,18 @@ export function NoteEditorPage({
             </select>
           </div>
 
-          <div>
+          <div className="min-w-0">
             <label
               htmlFor="deck-select"
-              className="mb-1.5 block text-xs font-semibold tracking-wide text-slate-600 uppercase"
+              className="mb-1.5 block text-[11px] font-medium tracking-wide text-text-muted uppercase"
             >
               Deck
             </label>
             <select
               id="deck-select"
               value={effectiveDeckId}
-              onChange={(e) => {
-                setSelectedDeckId(e.target.value)
-                setSavedBanner(null)
-              }}
-              className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2.5 text-sm font-medium text-slate-900 focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/20 focus:outline-none"
+              onChange={(e) => handleDeckChange(e.target.value)}
+              className="min-h-[44px] w-full truncate rounded-md border border-border bg-bg px-2.5 text-sm text-text focus:border-accent focus:outline-none sm:min-h-[38px] sm:px-3"
             >
               {decks.map((deck) => (
                 <option key={deck.id} value={deck.id}>
@@ -232,7 +247,7 @@ export function NoteEditorPage({
           </div>
         </div>
 
-        {/* Dynamic field editors */}
+        {/* Stacked field editors */}
         {selectedNoteType && (
           <div className="space-y-3">
             {selectedNoteType.fields.map((fieldName) => (
@@ -250,27 +265,19 @@ export function NoteEditorPage({
         {error && (
           <div
             role="alert"
-            className="rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700"
+            className="rounded-md border border-stamp/40 bg-stamp/5 px-4 py-3 text-sm text-stamp"
           >
             {error}
           </div>
         )}
 
-        {savedBanner && (
-          <div
-            role="status"
-            className="rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-800"
-          >
-            {savedBanner}
-          </div>
-        )}
-
-        <div className="flex items-center justify-end gap-2 pt-1">
+        {/* Anchored Save bar */}
+        <div className="flex items-center justify-end gap-2 border-t border-border pt-4">
           {isEditing && (
             <button
               type="button"
               onClick={onCancelEdit}
-              className="rounded-xl border border-slate-200 bg-white px-4 py-2.5 text-sm font-medium text-slate-700 transition hover:bg-slate-50"
+              className="min-h-[44px] rounded-md border border-border bg-surface px-4 text-sm font-medium text-text-muted transition-colors hover:bg-surface-subtle hover:text-text sm:min-h-[40px]"
             >
               Cancel
             </button>
@@ -278,13 +285,13 @@ export function NoteEditorPage({
           <button
             type="submit"
             disabled={saving || !selectedNoteType}
-            className="w-full rounded-xl bg-indigo-600 px-5 py-2.5 text-sm font-semibold text-white shadow-xs transition hover:bg-indigo-700 disabled:cursor-not-allowed disabled:opacity-60 sm:w-auto"
+            className="min-h-[44px] w-full rounded-md bg-accent px-6 text-sm font-medium text-[#FCFBF8] transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50 sm:min-h-[40px] sm:w-auto dark:text-[#141413]"
           >
             {saving
               ? 'Saving…'
               : isEditing
                 ? 'Save Changes'
-                : 'Add Note'}
+                : 'Save Note'}
           </button>
         </div>
       </form>

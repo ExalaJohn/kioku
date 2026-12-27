@@ -1,9 +1,17 @@
 import { useState, type FormEvent } from 'react'
+import { formatFriendlyError } from '../lib/errors'
 import { supabase } from '../lib/supabase'
+import { HankoMark } from './HankoMark'
+import { ThemeToggle } from './ThemeToggle'
 
 type AuthMode = 'login' | 'signup'
 
-export function AuthScreen() {
+interface AuthScreenProps {
+  isDark: boolean
+  onToggleTheme: () => void
+}
+
+export function AuthScreen({ isDark, onToggleTheme }: AuthScreenProps) {
   const [mode, setMode] = useState<AuthMode>('login')
   const [email, setEmail] = useState('')
   const [password, setPassword] = useState('')
@@ -35,7 +43,7 @@ export function AuthScreen() {
           password,
         })
         if (signInError) {
-          setError(signInError.message)
+          setError(formatFriendlyError(signInError, 'Unable to log in right now.'))
         }
       } else {
         const { data, error: signUpError } = await supabase.auth.signUp({
@@ -43,10 +51,12 @@ export function AuthScreen() {
           password,
         })
         if (signUpError) {
-          setError(signUpError.message)
+          setError(
+            formatFriendlyError(signUpError, 'Unable to create your account right now.'),
+          )
         } else if (!data.session) {
           setNotice(
-            'Account created. Check your inbox to confirm your email address, then log in.',
+            'Account created. Check your inbox to confirm your email, then log in.',
           )
           setMode('login')
           setPassword('')
@@ -58,46 +68,55 @@ export function AuthScreen() {
   }
 
   return (
-    <div className="flex min-h-dvh flex-col items-center justify-center bg-slate-50 px-4 py-10">
+    <div className="relative flex min-h-dvh flex-col items-center justify-center bg-bg px-4 py-12 text-text">
+      <div className="absolute top-4 right-4">
+        <ThemeToggle isDark={isDark} onToggle={onToggleTheme} />
+      </div>
+
       <div className="w-full max-w-sm">
-        <div className="mb-8 text-center">
-          <div className="mx-auto mb-3 flex h-12 w-12 items-center justify-center rounded-2xl bg-indigo-600 text-lg font-semibold text-white shadow-sm">
-            記
-          </div>
-          <h1 className="text-2xl font-bold tracking-tight text-slate-900">Kioku</h1>
-          <p className="mt-1 text-sm text-slate-500">
-            Personal spaced repetition powered by FSRS
+        <div className="mb-8 flex flex-col items-center text-center">
+          <HankoMark size="md" />
+          <p className="mt-2.5 text-xs tracking-wide text-text-muted">
+            記憶 · Spaced repetition notebook
           </p>
         </div>
 
-        <div className="rounded-2xl border border-slate-200 bg-white p-6 shadow-sm">
-          <div className="mb-5 grid grid-cols-2 rounded-xl bg-slate-100 p-1 text-sm font-medium">
+        <div className="rounded-md border border-border bg-surface p-6">
+          <div
+            role="tablist"
+            aria-label="Authentication mode"
+            className="mb-6 grid grid-cols-2 border-b border-border"
+          >
             <button
               type="button"
+              role="tab"
+              aria-selected={mode === 'login'}
               onClick={() => {
                 setMode('login')
                 setError(null)
                 setNotice(null)
               }}
-              className={`rounded-lg py-2 transition ${
+              className={`min-h-[44px] border-b-2 text-sm font-medium transition-colors ${
                 mode === 'login'
-                  ? 'bg-white text-slate-900 shadow-xs'
-                  : 'text-slate-600 hover:text-slate-900'
+                  ? 'border-accent text-text'
+                  : 'border-transparent text-text-muted hover:text-text'
               }`}
             >
               Log In
             </button>
             <button
               type="button"
+              role="tab"
+              aria-selected={mode === 'signup'}
               onClick={() => {
                 setMode('signup')
                 setError(null)
                 setNotice(null)
               }}
-              className={`rounded-lg py-2 transition ${
+              className={`min-h-[44px] border-b-2 text-sm font-medium transition-colors ${
                 mode === 'signup'
-                  ? 'bg-white text-slate-900 shadow-xs'
-                  : 'text-slate-600 hover:text-slate-900'
+                  ? 'border-accent text-text'
+                  : 'border-transparent text-text-muted hover:text-text'
               }`}
             >
               Sign Up
@@ -108,7 +127,7 @@ export function AuthScreen() {
             <div>
               <label
                 htmlFor="auth-email"
-                className="mb-1.5 block text-sm font-medium text-slate-700"
+                className="mb-1.5 block text-xs font-medium text-text-muted"
               >
                 Email
               </label>
@@ -120,14 +139,14 @@ export function AuthScreen() {
                 value={email}
                 onChange={(e) => setEmail(e.target.value)}
                 placeholder="you@example.com"
-                className="w-full rounded-xl border border-slate-300 bg-white px-3.5 py-2.5 text-sm text-slate-900 placeholder:text-slate-400 focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/20 focus:outline-none"
+                className="min-h-[44px] w-full rounded-md border border-border bg-bg px-3 py-2 text-sm text-text placeholder:text-text-muted/60 focus:border-accent focus:outline-none"
               />
             </div>
 
             <div>
               <label
                 htmlFor="auth-password"
-                className="mb-1.5 block text-sm font-medium text-slate-700"
+                className="mb-1.5 block text-xs font-medium text-text-muted"
               >
                 Password
               </label>
@@ -140,14 +159,14 @@ export function AuthScreen() {
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
                 placeholder="At least 6 characters"
-                className="w-full rounded-xl border border-slate-300 bg-white px-3.5 py-2.5 text-sm text-slate-900 placeholder:text-slate-400 focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/20 focus:outline-none"
+                className="min-h-[44px] w-full rounded-md border border-border bg-bg px-3 py-2 text-sm text-text placeholder:text-text-muted/60 focus:border-accent focus:outline-none"
               />
             </div>
 
             {error && (
               <div
                 role="alert"
-                className="rounded-xl border border-red-200 bg-red-50 px-3.5 py-2.5 text-sm text-red-700"
+                className="rounded-md border border-stamp/40 bg-stamp/5 px-3 py-2.5 text-sm text-stamp"
               >
                 {error}
               </div>
@@ -156,7 +175,7 @@ export function AuthScreen() {
             {notice && (
               <div
                 role="status"
-                className="rounded-xl border border-emerald-200 bg-emerald-50 px-3.5 py-2.5 text-sm text-emerald-800"
+                className="rounded-md border border-rating-good/40 bg-rating-good/5 px-3 py-2.5 text-sm text-rating-good"
               >
                 {notice}
               </div>
@@ -165,7 +184,7 @@ export function AuthScreen() {
             <button
               type="submit"
               disabled={submitting}
-              className="w-full rounded-xl bg-indigo-600 px-4 py-2.5 text-sm font-semibold text-white shadow-xs transition hover:bg-indigo-700 disabled:cursor-not-allowed disabled:opacity-60"
+              className="mt-1 min-h-[44px] w-full rounded-md bg-accent px-4 py-2.5 text-sm font-medium text-[#FCFBF8] transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50 dark:text-[#141413]"
             >
               {submitting
                 ? mode === 'login'

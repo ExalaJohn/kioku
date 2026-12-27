@@ -77,14 +77,12 @@ export function FieldEditor({
   }
 
   return (
-    <div className="overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-2xs transition focus-within:border-indigo-400 focus-within:ring-2 focus-within:ring-indigo-500/15">
-      <div className="flex items-center justify-between border-b border-slate-100 bg-slate-50/80 px-3.5 py-2">
+    <div className="overflow-hidden rounded-md border border-border bg-surface transition-colors focus-within:border-accent">
+      <div className="flex items-center justify-between border-b border-border bg-surface-subtle/60 px-3.5 py-1.5">
         <div className="flex items-center gap-2">
-          <span className="text-xs font-semibold tracking-wide text-slate-700 uppercase">
-            {fieldName}
-          </span>
-          <span className="text-[11px] text-slate-400">
-            {rawMode ? 'Raw HTML' : 'Visual'}
+          <span className="text-xs font-medium text-text">{fieldName}</span>
+          <span className="text-[11px] text-text-muted">
+            {rawMode ? 'HTML' : 'Visual'}
           </span>
         </div>
 
@@ -94,10 +92,10 @@ export function FieldEditor({
           aria-pressed={rawMode}
           aria-label={`Toggle Raw HTML mode for ${fieldName}`}
           title={rawMode ? 'Switch to Visual editor' : 'Switch to Raw HTML editor'}
-          className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1 font-mono text-xs font-semibold transition ${
+          className={`inline-flex min-h-[34px] min-w-[38px] items-center justify-center rounded-sm border px-2 font-mono text-xs font-semibold transition-colors ${
             rawMode
-              ? 'bg-indigo-600 text-white shadow-2xs hover:bg-indigo-700'
-              : 'border border-slate-200 bg-white text-slate-600 hover:bg-slate-100 hover:text-slate-900'
+              ? 'border-accent bg-accent text-[#FCFBF8] dark:text-[#141413]'
+              : 'border-border bg-surface text-text-muted hover:bg-surface-subtle hover:text-text'
           }`}
         >
           {'<>'}
@@ -112,7 +110,7 @@ export function FieldEditor({
           spellCheck={false}
           aria-label={`${fieldName} Raw HTML`}
           placeholder={`Enter raw HTML for ${fieldName}…`}
-          className="block w-full resize-y bg-slate-950 px-3.5 py-3 font-mono text-xs leading-relaxed text-slate-100 placeholder:text-slate-500 focus:outline-none"
+          className="block w-full resize-y bg-surface-subtle px-3.5 py-3 font-mono text-xs leading-relaxed text-text placeholder:text-text-muted/60 focus:outline-none"
         />
       ) : (
         <div
@@ -125,7 +123,7 @@ export function FieldEditor({
           data-placeholder={`Write ${fieldName}…`}
           onInput={handleVisualInput}
           onPaste={handleVisualPaste}
-          className="kioku-visual-editor min-h-[104px] w-full px-3.5 py-3 text-sm leading-relaxed text-slate-900 focus:outline-none"
+          className="kioku-visual-editor min-h-[108px] w-full bg-surface px-3.5 py-3 text-sm leading-relaxed text-text focus:outline-none"
         />
       )}
     </div>

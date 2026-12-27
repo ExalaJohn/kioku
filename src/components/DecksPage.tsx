@@ -1,11 +1,12 @@
 import DOMPurify from 'dompurify'
-import { useEffect, useState, type FormEvent } from 'react'
+import { useEffect, useRef, useState, type FormEvent } from 'react'
 import {
   createDeck,
   deleteCardAndOrphanNote,
   deleteDeck,
   fetchDeckCardsWithNotes,
 } from '../lib/db'
+import { formatFriendlyError } from '../lib/errors'
 import type {
   CardWithNote,
   DeckWithCounts,
@@ -21,6 +22,7 @@ interface DecksPageProps {
   onRefreshDecks: () => Promise<void>
   onAddNoteInDeck: (deckId: string) => void
   onEditNote: (target: EditingNoteTarget) => void
+  onNotify: (text: string, tone?: 'success' | 'info') => void
 }
 
 function stripHtmlToPlainText(html: string): string {
@@ -35,12 +37,34 @@ function formatDueLabel(dueIso: string): { text: string; isDue: boolean } {
     return { text: 'Scheduled', isDue: false }
   }
   if (dueDate.getTime() <= Date.now()) {
-    return { text: 'Due now', isDue: true }
+    return { text: 'Due', isDue: true }
   }
   return {
-    text: `Due ${dueDate.toLocaleDateString(undefined, { month: 'short', day: 'numeric' })}`,
+    text: dueDate.toLocaleDateString(undefined, { month: 'short', day: 'numeric' }),
     isDue: false,
   }
+}
+
+function TrashIcon() {
+  return (
+    <svg
+      width="16"
+      height="16"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.75"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <path d="M3 6h18" />
+      <path d="M8 6V4h8v2" />
+      <path d="M19 6l-1 14H6L5 6" />
+      <path d="M10 11v6" />
+      <path d="M14 11v6" />
+    </svg>
+  )
 }
 
 export function DecksPage({
@@ -51,12 +75,16 @@ export function DecksPage({
   onRefreshDecks,
   onAddNoteInDeck,
   onEditNote,
+  onNotify,
 }: DecksPageProps) {
+  const [showNewDeckForm, setShowNewDeckForm] = useState(false)
   const [newDeckName, setNewDeckName] = useState('')
   const [creating, setCreating] = useState(false)
   const [deletingDeckId, setDeletingDeckId] = useState<string | null>(null)
   const [confirmDeleteDeckId, setConfirmDeleteDeckId] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
+
+  const newDeckInputRef = useRef<HTMLInputElement>(null)
 
   const [selectedDeckId, setSelectedDeckId] = useState<string | null>(null)
   const [loadedDeck, setLoadedDeck] = useState<{
@@ -64,6 +92,7 @@ export function DecksPage({
     cards: CardWithNote[]
     error: string | null
   } | null>(null)
+  const [confirmDeleteCardId, setConfirmDeleteCardId] = useState<string | null>(null)
   const [deletingCardId, setDeletingCardId] = useState<string | null>(null)
 
   const selectedDeck = decks.find((deck) => deck.id === selectedDeckId) ?? null
@@ -77,6 +106,12 @@ export function DecksPage({
     selectedDeckId !== null && loadedDeck?.deckId === selectedDeckId
       ? loadedDeck.error
       : null
+
+  useEffect(() => {
+    if (showNewDeckForm) {
+      newDeckInputRef.current?.focus()
+    }
+  }, [showNewDeckForm])
 
   useEffect(() => {
     if (!selectedDeckId) {
@@ -96,7 +131,7 @@ export function DecksPage({
           setLoadedDeck({
             deckId: selectedDeckId,
             cards: [],
-            error: err instanceof Error ? err.message : 'Failed to load deck cards.',
+            error: formatFriendlyError(err, 'Unable to load cards for this deck.'),
           })
         }
       })
@@ -112,7 +147,7 @@ export function DecksPage({
 
     const trimmed = newDeckName.trim()
     if (!trimmed) {
-      setError('Enter a deck name first.')
+      setError('Enter a name for the new deck.')
       return
     }
 
@@ -120,26 +155,29 @@ export function DecksPage({
     try {
       await createDeck(userId, trimmed)
       setNewDeckName('')
+      setShowNewDeckForm(false)
       await onRefreshDecks()
+      onNotify(`Deck "${trimmed}" created`)
     } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : 'Failed to create deck.')
+      setError(formatFriendlyError(err, 'Unable to create deck.'))
     } finally {
       setCreating(false)
     }
   }
 
-  async function handleDeleteDeck(deckId: string) {
+  async function handleDeleteDeck(deck: DeckWithCounts) {
     setError(null)
-    setDeletingDeckId(deckId)
+    setDeletingDeckId(deck.id)
     try {
-      await deleteDeck(userId, deckId)
-      if (selectedDeckId === deckId) {
+      await deleteDeck(userId, deck.id)
+      if (selectedDeckId === deck.id) {
         setSelectedDeckId(null)
       }
       setConfirmDeleteDeckId(null)
       await onRefreshDecks()
+      onNotify(`Deleted "${deck.name}"`, 'info')
     } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : 'Failed to delete deck.')
+      setError(formatFriendlyError(err, 'Unable to delete deck.'))
     } finally {
       setDeletingDeckId(null)
     }
@@ -150,34 +188,51 @@ export function DecksPage({
     setDeletingCardId(card.id)
     try {
       await deleteCardAndOrphanNote(userId, card.id, card.note_id)
+      setConfirmDeleteCardId(null)
       setLoadedDeck((prev) =>
         prev && prev.deckId === selectedDeckId
           ? { ...prev, cards: prev.cards.filter((item) => item.id !== card.id) }
           : prev,
       )
       await onRefreshDecks()
+      onNotify('Card deleted', 'info')
     } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : 'Failed to delete card.')
+      setError(formatFriendlyError(err, 'Unable to delete card.'))
     } finally {
       setDeletingCardId(null)
     }
   }
 
+  function handleStudyClick(deck: DeckWithCounts) {
+    if (deck.dueCount === 0) {
+      onNotify(`No cards due in "${deck.name}" right now`, 'info')
+      return
+    }
+    onNotify('Study screen coming in Step 2 — tap a deck name to browse cards', 'info')
+  }
+
+  // Selected Deck Card Browser View
   if (selectedDeck) {
     return (
-      <section className="space-y-4">
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="flex items-center gap-2.5">
+      <section className="space-y-5">
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border pb-4">
+          <div className="flex items-center gap-3">
             <button
               type="button"
-              onClick={() => setSelectedDeckId(null)}
-              className="inline-flex items-center gap-1 rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-sm font-medium text-slate-700 transition hover:bg-slate-50"
+              onClick={() => {
+                setSelectedDeckId(null)
+                setConfirmDeleteCardId(null)
+                setError(null)
+              }}
+              className="inline-flex min-h-[44px] items-center rounded-md border border-border bg-surface px-3 text-xs font-medium text-text-muted transition-colors hover:bg-surface-subtle hover:text-text sm:min-h-[36px]"
             >
               ← Decks
             </button>
             <div>
-              <h2 className="text-lg font-bold text-slate-900">{selectedDeck.name}</h2>
-              <p className="text-xs text-slate-500">
+              <h1 className="font-serif text-xl font-semibold tracking-tight text-text">
+                {selectedDeck.name}
+              </h1>
+              <p className="text-xs text-text-muted">
                 {selectedDeck.dueCount} due · {selectedDeck.totalCount}{' '}
                 {selectedDeck.totalCount === 1 ? 'card' : 'cards'}
               </p>
@@ -187,7 +242,7 @@ export function DecksPage({
           <button
             type="button"
             onClick={() => onAddNoteInDeck(selectedDeck.id)}
-            className="rounded-xl bg-indigo-600 px-3.5 py-2 text-sm font-semibold text-white shadow-xs transition hover:bg-indigo-700"
+            className="min-h-[44px] rounded-md bg-accent px-3.5 text-sm font-medium text-[#FCFBF8] transition-opacity hover:opacity-90 sm:min-h-[38px] dark:text-[#141413]"
           >
             + Add Note
           </button>
@@ -196,32 +251,34 @@ export function DecksPage({
         {(error || cardsError) && (
           <div
             role="alert"
-            className="rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700"
+            className="rounded-md border border-stamp/40 bg-stamp/5 px-4 py-3 text-sm text-stamp"
           >
             {error ?? cardsError}
           </div>
         )}
 
         {loadingCards ? (
-          <div className="rounded-2xl border border-slate-200 bg-white p-8 text-center text-sm text-slate-500">
+          <div className="rounded-md border border-border bg-surface p-8 text-center text-sm text-text-muted">
             Loading cards…
           </div>
         ) : deckCards.length === 0 ? (
-          <div className="rounded-2xl border border-dashed border-slate-300 bg-white p-8 text-center">
-            <p className="text-sm font-medium text-slate-700">No cards in this deck yet</p>
-            <p className="mt-1 text-xs text-slate-500">
-              Add your first note to generate a card scheduled with FSRS.
+          <div className="rounded-md border border-border bg-surface p-8 text-center">
+            <p className="font-serif text-base font-medium text-text">
+              This deck is empty
+            </p>
+            <p className="mt-1.5 text-sm text-text-muted">
+              Add your first note to schedule a card with FSRS.
             </p>
             <button
               type="button"
               onClick={() => onAddNoteInDeck(selectedDeck.id)}
-              className="mt-4 rounded-xl bg-indigo-600 px-4 py-2 text-sm font-semibold text-white transition hover:bg-indigo-700"
+              className="mt-4 min-h-[44px] rounded-md bg-accent px-4 text-sm font-medium text-[#FCFBF8] transition-opacity hover:opacity-90 sm:min-h-[38px] dark:text-[#141413]"
             >
-              Add Note
+              + Add Note
             </button>
           </div>
         ) : (
-          <ul className="space-y-2.5">
+          <ul className="divide-y divide-border overflow-hidden rounded-md border border-border bg-surface">
             {deckCards.map((card) => {
               const primaryFieldName = card.noteTypeFields[0]
               const secondaryFieldName = card.noteTypeFields[1]
@@ -232,44 +289,42 @@ export function DecksPage({
                 ? stripHtmlToPlainText(card.note.fields[secondaryFieldName] ?? '')
                 : ''
               const due = formatDueLabel(card.due)
+              const isConfirmingCard = confirmDeleteCardId === card.id
 
               return (
-                <li
-                  key={card.id}
-                  className="rounded-2xl border border-slate-200 bg-white p-4 shadow-2xs"
-                >
+                <li key={card.id} className="px-4 py-3.5">
                   <div className="flex items-start justify-between gap-3">
                     <div className="min-w-0 flex-1">
-                      <div className="mb-1.5 flex flex-wrap items-center gap-2">
-                        <span className="rounded-md bg-slate-100 px-2 py-0.5 text-xs font-medium text-slate-600">
+                      <div className="mb-1 flex flex-wrap items-center gap-2 text-[11px]">
+                        <span className="rounded-xs border border-border bg-surface-subtle px-1.5 py-0.5 font-medium text-text-muted">
                           {card.noteTypeName}
                         </span>
                         <span
-                          className={`rounded-md px-2 py-0.5 text-xs font-medium ${
+                          className={
                             due.isDue
-                              ? 'bg-indigo-50 text-indigo-700'
-                              : 'bg-slate-100 text-slate-600'
-                          }`}
+                              ? 'font-medium text-accent'
+                              : 'text-text-muted'
+                          }
                         >
                           {due.text}
                         </span>
                       </div>
 
-                      <p className="truncate text-sm font-semibold text-slate-900">
+                      <p className="truncate text-sm font-medium text-text">
                         {primaryPreview || (
-                          <span className="font-normal italic text-slate-400">
+                          <span className="font-normal italic text-text-muted">
                             (Empty {primaryFieldName ?? 'field'})
                           </span>
                         )}
                       </p>
                       {secondaryFieldName && (
-                        <p className="mt-0.5 truncate text-xs text-slate-500">
+                        <p className="mt-0.5 truncate text-xs text-text-muted">
                           {secondaryPreview || '(Empty)'}
                         </p>
                       )}
                     </div>
 
-                    <div className="flex shrink-0 items-center gap-1.5">
+                    <div className="flex shrink-0 items-center gap-1">
                       <button
                         type="button"
                         onClick={() =>
@@ -281,20 +336,45 @@ export function DecksPage({
                             fields: card.note.fields,
                           })
                         }
-                        className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 transition hover:bg-slate-50"
+                        className="min-h-[44px] rounded-md border border-border bg-surface px-3 text-xs font-medium text-text transition-colors hover:bg-surface-subtle sm:min-h-[34px]"
                       >
                         Edit
                       </button>
                       <button
                         type="button"
-                        disabled={deletingCardId === card.id}
-                        onClick={() => handleDeleteCard(card)}
-                        className="rounded-lg border border-red-200 bg-white px-2.5 py-1.5 text-xs font-medium text-red-600 transition hover:bg-red-50 disabled:opacity-50"
+                        aria-label="Delete card"
+                        onClick={() =>
+                          setConfirmDeleteCardId(isConfirmingCard ? null : card.id)
+                        }
+                        className="inline-flex min-h-[44px] min-w-[44px] items-center justify-center rounded-md text-text-muted transition-colors hover:bg-surface-subtle hover:text-stamp sm:min-h-[34px] sm:min-w-[34px]"
                       >
-                        {deletingCardId === card.id ? '…' : 'Delete'}
+                        <TrashIcon />
                       </button>
                     </div>
                   </div>
+
+                  {isConfirmingCard && (
+                    <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-md border border-stamp/35 bg-stamp/5 px-3 py-2 text-xs">
+                      <span className="text-text">Delete this card permanently?</span>
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => setConfirmDeleteCardId(null)}
+                          className="min-h-[36px] rounded-md border border-border bg-surface px-2.5 font-medium text-text-muted hover:text-text"
+                        >
+                          Cancel
+                        </button>
+                        <button
+                          type="button"
+                          disabled={deletingCardId === card.id}
+                          onClick={() => handleDeleteCard(card)}
+                          className="min-h-[36px] rounded-md bg-stamp px-2.5 font-medium text-[#FCFBF8] transition-opacity hover:opacity-90 disabled:opacity-50"
+                        >
+                          {deletingCardId === card.id ? 'Deleting…' : 'Delete'}
+                        </button>
+                      </div>
+                    </div>
+                  )}
                 </li>
               )
             })}
@@ -304,138 +384,187 @@ export function DecksPage({
     )
   }
 
+  // Main Decks Ledger View (Home — Study First)
   return (
     <section className="space-y-5">
-      <div>
-        <h2 className="text-xl font-bold tracking-tight text-slate-900">Decks</h2>
-        <p className="mt-0.5 text-sm text-slate-500">
-          Organize your flashcards and track due reviews.
-        </p>
+      <div className="flex items-end justify-between gap-3">
+        <div>
+          <div className="flex items-baseline gap-2.5">
+            <h1 className="font-serif text-2xl font-semibold tracking-tight text-text">
+              Decks
+            </h1>
+            <span className="text-xs tracking-wider text-text-muted">デッキ</span>
+          </div>
+        </div>
+
+        <button
+          type="button"
+          onClick={() => {
+            setError(null)
+            setShowNewDeckForm((prev) => !prev)
+          }}
+          aria-expanded={showNewDeckForm}
+          className="min-h-[44px] shrink-0 rounded-md border border-border bg-surface px-3.5 text-sm font-medium text-text transition-colors hover:bg-surface-subtle sm:min-h-[38px]"
+        >
+          {showNewDeckForm ? 'Close' : '+ New Deck'}
+        </button>
       </div>
 
-      <form
-        onSubmit={handleCreateDeck}
-        className="flex gap-2 rounded-2xl border border-slate-200 bg-white p-3 shadow-2xs"
-      >
-        <input
-          type="text"
-          value={newDeckName}
-          onChange={(e) => setNewDeckName(e.target.value)}
-          placeholder="New deck name (e.g. Japanese Core)"
-          aria-label="New deck name"
-          className="min-w-0 flex-1 rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2 text-sm text-slate-900 placeholder:text-slate-400 focus:border-indigo-500 focus:bg-white focus:ring-2 focus:ring-indigo-500/20 focus:outline-none"
-        />
-        <button
-          type="submit"
-          disabled={creating}
-          className="shrink-0 rounded-xl bg-indigo-600 px-4 py-2 text-sm font-semibold text-white shadow-xs transition hover:bg-indigo-700 disabled:cursor-not-allowed disabled:opacity-60"
+      {showNewDeckForm && (
+        <form
+          onSubmit={handleCreateDeck}
+          onKeyDown={(e) => {
+            if (e.key === 'Escape') {
+              setShowNewDeckForm(false)
+              setError(null)
+            }
+          }}
+          className="flex flex-col gap-2 rounded-md border border-border bg-surface p-3 sm:flex-row sm:items-center"
         >
-          {creating ? 'Adding…' : 'Create'}
-        </button>
-      </form>
+          <input
+            ref={newDeckInputRef}
+            type="text"
+            value={newDeckName}
+            onChange={(e) => setNewDeckName(e.target.value)}
+            placeholder="Deck name (e.g. Japanese Core 2k)"
+            aria-label="New deck name"
+            className="min-h-[44px] min-w-0 flex-1 rounded-md border border-border bg-bg px-3 text-sm text-text placeholder:text-text-muted/60 focus:border-accent focus:outline-none sm:min-h-[38px]"
+          />
+          <div className="flex items-center justify-end gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                setShowNewDeckForm(false)
+                setNewDeckName('')
+                setError(null)
+              }}
+              className="min-h-[44px] rounded-md border border-border bg-surface px-3 text-sm font-medium text-text-muted transition-colors hover:bg-surface-subtle hover:text-text sm:min-h-[38px]"
+            >
+              Cancel
+            </button>
+            <button
+              type="submit"
+              disabled={creating}
+              className="min-h-[44px] rounded-md bg-accent px-4 text-sm font-medium text-[#FCFBF8] transition-opacity hover:opacity-90 disabled:opacity-50 sm:min-h-[38px] dark:text-[#141413]"
+            >
+              {creating ? 'Creating…' : 'Create'}
+            </button>
+          </div>
+        </form>
+      )}
 
       {error && (
         <div
           role="alert"
-          className="rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700"
+          className="rounded-md border border-stamp/40 bg-stamp/5 px-4 py-3 text-sm text-stamp"
         >
           {error}
         </div>
       )}
 
       {loading ? (
-        <div className="rounded-2xl border border-slate-200 bg-white p-8 text-center text-sm text-slate-500">
+        <div className="rounded-md border border-border bg-surface p-10 text-center text-sm text-text-muted">
           Loading decks…
         </div>
       ) : decks.length === 0 ? (
-        <div className="rounded-2xl border border-dashed border-slate-300 bg-white p-8 text-center">
-          <p className="text-sm font-medium text-slate-700">No decks yet</p>
-          <p className="mt-1 text-xs text-slate-500">
-            Create your first deck above to start adding notes.
+        <div className="rounded-md border border-border bg-surface px-6 py-10 text-center">
+          <p className="font-serif text-base font-medium text-text">No decks yet</p>
+          <p className="mx-auto mt-1.5 max-w-xs text-sm text-text-muted">
+            Create your first deck to organize cards and begin daily spaced repetition.
           </p>
+          <button
+            type="button"
+            onClick={() => setShowNewDeckForm(true)}
+            className="mt-5 min-h-[44px] rounded-md bg-accent px-4 text-sm font-medium text-[#FCFBF8] transition-opacity hover:opacity-90 sm:min-h-[38px] dark:text-[#141413]"
+          >
+            + New Deck
+          </button>
         </div>
       ) : (
-        <ul className="space-y-3">
+        <ul className="divide-y divide-border overflow-hidden rounded-md border border-border bg-surface">
           {decks.map((deck) => {
             const isConfirming = confirmDeleteDeckId === deck.id
             return (
-              <li
-                key={deck.id}
-                className="rounded-2xl border border-slate-200 bg-white p-4 shadow-2xs transition hover:border-slate-300"
-              >
+              <li key={deck.id} className="px-4 py-3.5">
                 <div className="flex items-center justify-between gap-3">
                   <button
                     type="button"
-                    onClick={() => setSelectedDeckId(deck.id)}
-                    className="min-w-0 flex-1 text-left"
+                    onClick={() => {
+                      setConfirmDeleteDeckId(null)
+                      setSelectedDeckId(deck.id)
+                    }}
+                    className="group min-w-0 flex-1 py-1 text-left focus:outline-none"
                   >
-                    <h3 className="truncate text-base font-semibold text-slate-900">
+                    <div className="truncate text-base font-medium text-text group-hover:text-accent">
                       {deck.name}
-                    </h3>
-                    <p className="mt-0.5 text-xs text-slate-500">
-                      {deck.totalCount} {deck.totalCount === 1 ? 'card' : 'cards'} total
-                    </p>
+                    </div>
+                    <div className="mt-0.5 text-xs text-text-muted">
+                      {deck.totalCount} {deck.totalCount === 1 ? 'card' : 'cards'} · Tap to browse
+                    </div>
                   </button>
 
                   <div className="flex shrink-0 items-center gap-2">
                     <span
-                      className={`inline-flex items-center rounded-full px-2.5 py-1 text-xs font-semibold ${
+                      className={`inline-flex min-w-[60px] items-center justify-center rounded-xs border px-2 py-1 text-xs font-medium tabular-nums ${
                         deck.dueCount > 0
-                          ? 'bg-indigo-100 text-indigo-700'
-                          : 'bg-slate-100 text-slate-500'
+                          ? 'border-accent/30 bg-surface-subtle text-accent'
+                          : 'border-border bg-bg text-text-muted'
                       }`}
                     >
                       {deck.dueCount} due
                     </span>
+
+                    <button
+                      type="button"
+                      onClick={() => handleStudyClick(deck)}
+                      className={`min-h-[44px] rounded-md px-3.5 text-sm font-medium transition-opacity sm:min-h-[36px] ${
+                        deck.dueCount > 0
+                          ? 'bg-accent text-[#FCFBF8] hover:opacity-90 dark:text-[#141413]'
+                          : 'border border-border bg-surface-subtle text-text-muted hover:text-text'
+                      }`}
+                    >
+                      Study
+                    </button>
+
+                    <button
+                      type="button"
+                      aria-label={`Delete deck ${deck.name}`}
+                      title={`Delete ${deck.name}`}
+                      onClick={() =>
+                        setConfirmDeleteDeckId(isConfirming ? null : deck.id)
+                      }
+                      className="inline-flex min-h-[44px] min-w-[44px] items-center justify-center rounded-md text-text-muted transition-colors hover:bg-surface-subtle hover:text-stamp sm:min-h-[36px] sm:min-w-[36px]"
+                    >
+                      <TrashIcon />
+                    </button>
                   </div>
                 </div>
 
-                <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-slate-100 pt-3">
-                  <div className="flex items-center gap-2">
-                    <button
-                      type="button"
-                      onClick={() => setSelectedDeckId(deck.id)}
-                      className="rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 transition hover:bg-slate-50"
-                    >
-                      Browse Cards
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => onAddNoteInDeck(deck.id)}
-                      className="rounded-lg bg-indigo-50 px-3 py-1.5 text-xs font-semibold text-indigo-700 transition hover:bg-indigo-100"
-                    >
-                      + Add Note
-                    </button>
-                  </div>
-
-                  {isConfirming ? (
-                    <div className="flex items-center gap-1.5">
-                      <button
-                        type="button"
-                        disabled={deletingDeckId === deck.id}
-                        onClick={() => handleDeleteDeck(deck.id)}
-                        className="rounded-lg bg-red-600 px-2.5 py-1.5 text-xs font-semibold text-white transition hover:bg-red-700 disabled:opacity-50"
-                      >
-                        {deletingDeckId === deck.id ? 'Deleting…' : 'Confirm Delete'}
-                      </button>
+                {isConfirming && (
+                  <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-md border border-stamp/35 bg-stamp/5 px-3 py-2.5 text-xs">
+                    <span className="text-text">
+                      Delete <strong className="font-semibold">{deck.name}</strong> and its{' '}
+                      {deck.totalCount} {deck.totalCount === 1 ? 'card' : 'cards'}?
+                    </span>
+                    <div className="flex items-center gap-2">
                       <button
                         type="button"
                         onClick={() => setConfirmDeleteDeckId(null)}
-                        className="rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs font-medium text-slate-600 hover:bg-slate-50"
+                        className="min-h-[36px] rounded-md border border-border bg-surface px-3 font-medium text-text-muted hover:text-text"
                       >
                         Cancel
                       </button>
+                      <button
+                        type="button"
+                        disabled={deletingDeckId === deck.id}
+                        onClick={() => handleDeleteDeck(deck)}
+                        className="min-h-[36px] rounded-md bg-stamp px-3 font-medium text-[#FCFBF8] transition-opacity hover:opacity-90 disabled:opacity-50"
+                      >
+                        {deletingDeckId === deck.id ? 'Deleting…' : 'Delete Deck'}
+                      </button>
                     </div>
-                  ) : (
-                    <button
-                      type="button"
-                      onClick={() => setConfirmDeleteDeckId(deck.id)}
-                      className="rounded-lg px-2.5 py-1.5 text-xs font-medium text-slate-500 transition hover:bg-red-50 hover:text-red-600"
-                    >
-                      Delete
-                    </button>
-                  )}
-                </div>
+                  </div>
+                )}
               </li>
             )
           })}
