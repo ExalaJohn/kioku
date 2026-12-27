@@ -1,4 +1,9 @@
 import { DriveReauthError } from './driveBackup'
+import {
+  findFileInLinkedFolders,
+  isLocalFolderSupported,
+  listLinkedFolders,
+} from './localFolders'
 import { supabase } from './supabase'
 
 export type MediaKind = 'image' | 'audio' | 'font'
@@ -519,6 +524,151 @@ export interface ResolvedCardMedia {
   html: string
   imageFilenames: string[]
   soundFilenames: string[]
+}
+
+export interface MediaReference {
+  filename: string
+  kind: 'image' | 'audio'
+}
+
+export interface AutoIngestResult {
+  uploaded: string[]
+  missing: string[]
+  needsReconnect: boolean
+}
+
+/**
+ * Extracts all Anki-compatible `[sound:filename]` and relative `<img src="filename">`
+ * media references from a field string (ignoring external/inline URLs).
+ */
+export function extractMediaReferences(text: string): MediaReference[] {
+  if (!text) return []
+
+  const results: MediaReference[] = []
+  const seen = new Set<string>()
+
+  SOUND_TOKEN_REGEX.lastIndex = 0
+  let soundMatch = SOUND_TOKEN_REGEX.exec(text)
+  while (soundMatch !== null) {
+    const filename = decodeBasicHtmlEntities(soundMatch[1]).trim()
+    if (filename) {
+      const key = `audio:${filename}`
+      if (!seen.has(key)) {
+        seen.add(key)
+        results.push({ filename, kind: 'audio' })
+      }
+    }
+    soundMatch = SOUND_TOKEN_REGEX.exec(text)
+  }
+
+  IMG_SRC_ATTR_REGEX.lastIndex = 0
+  let imgMatch = IMG_SRC_ATTR_REGEX.exec(text)
+  while (imgMatch !== null) {
+    const rawSrc = imgMatch[2] ?? imgMatch[3] ?? imgMatch[4] ?? ''
+    const filename = decodeBasicHtmlEntities(rawSrc).trim()
+    if (filename && !EXTERNAL_OR_INLINE_URL.test(filename)) {
+      const key = `image:${filename}`
+      if (!seen.has(key)) {
+        seen.add(key)
+        results.push({ filename, kind: 'image' })
+      }
+    }
+    imgMatch = IMG_SRC_ATTR_REGEX.exec(text)
+  }
+
+  return results
+}
+
+/**
+ * Finds referenced `[sound:...]` / relative `<img src="...">` files missing from
+ * `user_media`, looks them up in granted linked local folders via direct O(1) lookup,
+ * and uploads any found files to Google Drive (caching in IndexedDB).
+ */
+export async function autoIngestMissingMedia(
+  userId: string,
+  texts: readonly string[],
+): Promise<AutoIngestResult> {
+  const uniqueRefs: MediaReference[] = []
+  const seen = new Set<string>()
+
+  for (const text of texts) {
+    for (const ref of extractMediaReferences(text)) {
+      const key = `${ref.kind}:${ref.filename}`
+      if (!seen.has(key)) {
+        seen.add(key)
+        uniqueRefs.push(ref)
+      }
+    }
+  }
+
+  if (uniqueRefs.length === 0) {
+    return { uploaded: [], missing: [], needsReconnect: false }
+  }
+
+  const mediaMap = await loadUserMediaMap(userId)
+  const missingRefs = uniqueRefs.filter(
+    (ref) => !findMediaRecordInMap(mediaMap, ref.filename),
+  )
+
+  if (missingRefs.length === 0) {
+    return { uploaded: [], missing: [], needsReconnect: false }
+  }
+
+  if (!isLocalFolderSupported()) {
+    return {
+      uploaded: [],
+      missing: missingRefs.map((r) => r.filename),
+      needsReconnect: false,
+    }
+  }
+
+  const folders = await listLinkedFolders()
+  if (folders.length === 0) {
+    return {
+      uploaded: [],
+      missing: missingRefs.map((r) => r.filename),
+      needsReconnect: false,
+    }
+  }
+
+  const hasGranted = folders.some((f) => f.permission === 'granted')
+  const hasPrompt = folders.some((f) => f.permission === 'prompt')
+
+  if (!hasGranted) {
+    return {
+      uploaded: [],
+      missing: missingRefs.map((r) => r.filename),
+      needsReconnect: hasPrompt,
+    }
+  }
+
+  const uploaded: string[] = []
+  const stillMissing: string[] = []
+
+  for (const ref of missingRefs) {
+    const localFile = await findFileInLinkedFolders(ref.filename)
+    if (!localFile) {
+      stillMissing.push(ref.filename)
+      continue
+    }
+
+    const fileToUpload =
+      localFile.name === ref.filename
+        ? localFile
+        : new File([localFile], ref.filename, {
+            type: localFile.type,
+            lastModified: localFile.lastModified,
+          })
+
+    const record = await uploadMediaFile(userId, fileToUpload, ref.kind)
+    uploaded.push(record.filename)
+  }
+
+  return {
+    uploaded,
+    missing: stillMissing,
+    needsReconnect: stillMissing.length > 0 && hasPrompt,
+  }
 }
 
 /**

@@ -7,27 +7,43 @@ import {
   useState,
   type ChangeEvent,
   type ClipboardEvent,
+  type DragEvent,
 } from 'react'
 import { DriveReauthError } from '../lib/driveBackup'
 import { formatFriendlyError } from '../lib/errors'
+import { classifySupportedMediaFile } from '../lib/localFolders'
 import {
   DriveNotConnectedError,
   escapeHtmlAttribute,
+  extractMediaReferences,
   findMediaRecordInMap,
   getMediaDataUrl,
   loadUserMediaMap,
   uploadMediaFile,
-  type MediaKind,
 } from '../lib/mediaStore'
 import { CodeEditor } from './CodeEditor'
+
+export type FieldSnippetInserter = (snippet: string, isImage: boolean) => void
 
 interface FieldEditorProps {
   userId: string
   fieldName: string
   value: string
   resetKey: number
+  mediaRevision?: number
   onChange: (nextHtml: string) => void
   onNotify: (text: string, tone?: 'success' | 'info') => void
+  onFocusField?: () => void
+  onPastedMediaTags?: (pastedText: string) => void
+  onRegisterInserter?: (
+    fieldName: string,
+    inserter: FieldSnippetInserter | null,
+  ) => void
+}
+
+interface PendingUploadFile {
+  file: File
+  kind: 'image' | 'audio'
 }
 
 const EXTERNAL_OR_INLINE_URL = /^(?:https?:|data:|blob:|\/\/|#)/i
@@ -45,51 +61,91 @@ function serializeVisualDom(element: HTMLElement): string {
   return clone.innerHTML
 }
 
-function normalizePastedImageFile(file: File): File {
+function normalizeClipboardMediaFile(
+  file: File,
+  kind: 'image' | 'audio',
+  index: number,
+): File {
   const existingName = file.name?.trim() ?? ''
-  if (existingName && existingName.toLowerCase() !== 'image.png') {
+  if (
+    existingName &&
+    !(kind === 'image' && existingName.toLowerCase() === 'image.png')
+  ) {
     return file
   }
-  const mime = file.type.toLowerCase()
+
+  const mime = (file.type || '').toLowerCase()
   const ext =
-    mime === 'image/jpeg'
-      ? 'jpg'
-      : mime === 'image/webp'
-        ? 'webp'
-        : mime === 'image/gif'
-          ? 'gif'
-          : 'png'
+    kind === 'image'
+      ? mime === 'image/jpeg'
+        ? 'jpg'
+        : mime === 'image/webp'
+          ? 'webp'
+          : mime === 'image/gif'
+            ? 'gif'
+            : mime === 'image/avif'
+              ? 'avif'
+              : 'png'
+      : mime.includes('wav')
+        ? 'wav'
+        : mime.includes('ogg')
+          ? 'ogg'
+          : mime.includes('mp4') || mime.includes('m4a')
+            ? 'm4a'
+            : mime.includes('webm')
+              ? 'webm'
+              : 'mp3'
+
   const stamp = new Date().toISOString().replace(/[-:TZ.]/g, '').slice(0, 14)
-  return new File([file], `paste-${stamp}.${ext}`, {
-    type: file.type || `image/${ext === 'jpg' ? 'jpeg' : ext}`,
+  const suffix = index > 0 ? `-${index + 1}` : ''
+  return new File([file], `paste-${stamp}${suffix}.${ext}`, {
+    type: file.type || (kind === 'image' ? `image/${ext === 'jpg' ? 'jpeg' : ext}` : `audio/${ext}`),
   })
 }
 
-function extractPastedImageFile(
-  clipboardData: DataTransfer | null,
-): File | null {
-  if (!clipboardData) return null
+function extractMediaFilesFromDataTransfer(
+  dataTransfer: DataTransfer | null,
+  fromClipboard: boolean,
+): PendingUploadFile[] {
+  if (!dataTransfer) return []
 
-  if (clipboardData.items) {
-    for (let i = 0; i < clipboardData.items.length; i += 1) {
-      const item = clipboardData.items[i]
-      if (item.kind === 'file' && item.type.startsWith('image/')) {
-        const file = item.getAsFile()
-        if (file) return normalizePastedImageFile(file)
+  const results: PendingUploadFile[] = []
+  const seenKeys = new Set<string>()
+
+  const pushIfSupported = (rawFile: File | null) => {
+    if (!rawFile) return
+    const kind = classifySupportedMediaFile(rawFile)
+    if (!kind) return
+    const dedupeKey = `${rawFile.name}:${rawFile.size}:${rawFile.lastModified}:${rawFile.type}`
+    if (seenKeys.has(dedupeKey)) return
+    seenKeys.add(dedupeKey)
+    const normalized = fromClipboard
+      ? normalizeClipboardMediaFile(rawFile, kind, results.length)
+      : rawFile
+    results.push({ file: normalized, kind })
+  }
+
+  if (dataTransfer.items && dataTransfer.items.length > 0) {
+    for (let i = 0; i < dataTransfer.items.length; i += 1) {
+      const item = dataTransfer.items[i]
+      if (item.kind === 'file') {
+        pushIfSupported(item.getAsFile())
       }
     }
   }
 
-  if (clipboardData.files) {
-    for (let i = 0; i < clipboardData.files.length; i += 1) {
-      const file = clipboardData.files[i]
-      if (file && file.type.startsWith('image/')) {
-        return normalizePastedImageFile(file)
-      }
+  if (dataTransfer.files && dataTransfer.files.length > 0) {
+    for (let i = 0; i < dataTransfer.files.length; i += 1) {
+      pushIfSupported(dataTransfer.files[i])
     }
   }
 
-  return null
+  return results
+}
+
+function hasDraggedFiles(dataTransfer: DataTransfer | null): boolean {
+  if (!dataTransfer) return false
+  return Array.from(dataTransfer.types ?? []).includes('Files')
 }
 
 export function FieldEditor({
@@ -97,13 +153,16 @@ export function FieldEditor({
   fieldName,
   value,
   resetKey,
+  mediaRevision = 0,
   onChange,
   onNotify,
+  onFocusField,
+  onPastedMediaTags,
+  onRegisterInserter,
 }: FieldEditorProps) {
   const [rawMode, setRawMode] = useState(false)
-  const [uploadingKind, setUploadingKind] = useState<'image' | 'audio' | null>(
-    null,
-  )
+  const [uploadStatus, setUploadStatus] = useState<string | null>(null)
+  const [isDragOver, setIsDragOver] = useState(false)
 
   const visualRef = useRef<HTMLDivElement>(null)
   const cmViewRef = useRef<EditorView | null>(null)
@@ -112,6 +171,7 @@ export function FieldEditor({
   const lastEmittedRef = useRef<string | null>(null)
   const savedRangeRef = useRef<Range | null>(null)
   const latestValueRef = useRef(value)
+  const dragDepthRef = useRef(0)
 
   useEffect(() => {
     latestValueRef.current = value
@@ -162,19 +222,18 @@ export function FieldEditor({
     if (!element) return
 
     const currentCanonical = serializeVisualDom(element)
-    if (lastEmittedRef.current === value && currentCanonical === value) {
-      return
+    if (lastEmittedRef.current !== value || currentCanonical !== value) {
+      const sanitized = DOMPurify.sanitize(value)
+      if (currentCanonical !== sanitized) {
+        element.innerHTML = sanitized
+      }
+      lastEmittedRef.current = sanitized
     }
 
-    const sanitized = DOMPurify.sanitize(value)
-    if (currentCanonical !== sanitized) {
-      element.innerHTML = sanitized
-    }
-    lastEmittedRef.current = sanitized
     void hydrateVisualImages(element)
-  }, [rawMode, value, resetKey, hydrateVisualImages])
+  }, [rawMode, value, resetKey, mediaRevision, hydrateVisualImages])
 
-  function saveCurrentSelection() {
+  const saveCurrentSelection = useCallback(() => {
     const element = visualRef.current
     if (!element) return
     const selection = window.getSelection()
@@ -183,97 +242,126 @@ export function FieldEditor({
     if (element.contains(range.commonAncestorContainer)) {
       savedRangeRef.current = range.cloneRange()
     }
-  }
+  }, [])
 
-  function emitVisualChange() {
+  const emitVisualChange = useCallback(() => {
     const element = visualRef.current
     if (!element) return
     const nextHtml = serializeVisualDom(element)
     lastEmittedRef.current = nextHtml
     onChange(nextHtml)
-  }
+  }, [onChange])
 
-  function insertSnippet(snippet: string, isImage: boolean) {
-    if (rawMode) {
-      const view = cmViewRef.current
-      if (view) {
-        const { from, to } = view.state.selection.main
-        view.dispatch({
-          changes: { from, to, insert: snippet },
-          selection: { anchor: from + snippet.length },
-        })
-        view.focus()
+  const insertSnippet = useCallback(
+    (snippet: string, isImage: boolean) => {
+      if (rawMode) {
+        const view = cmViewRef.current
+        if (view) {
+          const { from, to } = view.state.selection.main
+          view.dispatch({
+            changes: { from, to, insert: snippet },
+            selection: { anchor: from + snippet.length },
+          })
+          view.focus()
+          return
+        }
+        const prev = latestValueRef.current
+        const separator = prev.length > 0 && !prev.endsWith('\n') ? '\n' : ''
+        onChange(`${prev}${separator}${snippet}`)
         return
       }
-      const prev = latestValueRef.current
-      const separator = prev.length > 0 && !prev.endsWith('\n') ? '\n' : ''
-      onChange(`${prev}${separator}${snippet}`)
-      return
-    }
 
-    const element = visualRef.current
-    if (!element) {
-      onChange(`${latestValueRef.current}${snippet}`)
-      return
-    }
-
-    element.focus()
-    const selection = window.getSelection()
-    let range: Range | null = null
-
-    if (
-      savedRangeRef.current &&
-      element.contains(savedRangeRef.current.commonAncestorContainer)
-    ) {
-      range = savedRangeRef.current
-    } else if (selection && selection.rangeCount > 0) {
-      const current = selection.getRangeAt(0)
-      if (element.contains(current.commonAncestorContainer)) {
-        range = current
+      const element = visualRef.current
+      if (!element) {
+        onChange(`${latestValueRef.current}${snippet}`)
+        return
       }
-    }
 
-    const node: Node = isImage
-      ? (() => {
-          const temp = document.createElement('div')
-          temp.innerHTML = DOMPurify.sanitize(snippet)
-          return temp.firstChild ?? document.createTextNode(snippet)
-        })()
-      : document.createTextNode(snippet)
+      element.focus()
+      const selection = window.getSelection()
+      let range: Range | null = null
 
-    if (range) {
-      range.deleteContents()
-      range.insertNode(node)
-      const nextRange = document.createRange()
-      nextRange.setStartAfter(node)
-      nextRange.collapse(true)
-      selection?.removeAllRanges()
-      selection?.addRange(nextRange)
-      savedRangeRef.current = nextRange.cloneRange()
-    } else {
-      element.appendChild(node)
-    }
+      if (
+        savedRangeRef.current &&
+        element.contains(savedRangeRef.current.commonAncestorContainer)
+      ) {
+        range = savedRangeRef.current
+      } else if (selection && selection.rangeCount > 0) {
+        const current = selection.getRangeAt(0)
+        if (element.contains(current.commonAncestorContainer)) {
+          range = current
+        }
+      }
 
-    emitVisualChange()
-    if (isImage) {
-      void hydrateVisualImages(element)
-    }
-  }
+      const node: Node = isImage
+        ? (() => {
+            const temp = document.createElement('div')
+            temp.innerHTML = DOMPurify.sanitize(snippet)
+            return temp.firstChild ?? document.createTextNode(snippet)
+          })()
+        : document.createTextNode(snippet)
 
-  async function handleAttachMedia(file: File, kind: Exclude<MediaKind, 'font'>) {
-    if (uploadingKind) return
-    setUploadingKind(kind)
-    try {
-      const uploaded = await uploadMediaFile(userId, file, kind)
-      if (kind === 'image') {
-        insertSnippet(
-          `<img src="${escapeHtmlAttribute(uploaded.filename)}">`,
-          true,
-        )
-        onNotify(`Attached image ${uploaded.filename}`)
+      if (range) {
+        range.deleteContents()
+        range.insertNode(node)
+        const nextRange = document.createRange()
+        nextRange.setStartAfter(node)
+        nextRange.collapse(true)
+        selection?.removeAllRanges()
+        selection?.addRange(nextRange)
+        savedRangeRef.current = nextRange.cloneRange()
       } else {
-        insertSnippet(`[sound:${uploaded.filename}]`, false)
-        onNotify(`Attached audio ${uploaded.filename}`)
+        element.appendChild(node)
+      }
+
+      emitVisualChange()
+      if (isImage) {
+        void hydrateVisualImages(element)
+      }
+    },
+    [rawMode, onChange, emitVisualChange, hydrateVisualImages],
+  )
+
+  useEffect(() => {
+    if (!onRegisterInserter) return
+    onRegisterInserter(fieldName, insertSnippet)
+    return () => {
+      onRegisterInserter(fieldName, null)
+    }
+  }, [fieldName, insertSnippet, onRegisterInserter])
+
+  async function handleAttachMediaBatch(items: readonly PendingUploadFile[]) {
+    if (items.length === 0 || uploadStatus !== null) return
+
+    let uploadedCount = 0
+    let lastUploadedLabel = ''
+
+    try {
+      for (let i = 0; i < items.length; i += 1) {
+        const { file, kind } = items[i]
+        setUploadStatus(
+          items.length > 1
+            ? `Uploading ${i + 1}/${items.length}…`
+            : 'Uploading…',
+        )
+
+        const uploaded = await uploadMediaFile(userId, file, kind)
+        if (kind === 'image') {
+          insertSnippet(
+            `<img src="${escapeHtmlAttribute(uploaded.filename)}">`,
+            true,
+          )
+        } else {
+          insertSnippet(`[sound:${uploaded.filename}]`, false)
+        }
+        uploadedCount += 1
+        lastUploadedLabel = uploaded.filename
+      }
+
+      if (uploadedCount === 1) {
+        onNotify(`Attached ${lastUploadedLabel}`)
+      } else if (uploadedCount > 1) {
+        onNotify(`Attached ${uploadedCount} media files`)
       }
     } catch (err: unknown) {
       if (err instanceof DriveNotConnectedError) {
@@ -288,12 +376,12 @@ export function FieldEditor({
         )
       } else {
         onNotify(
-          formatFriendlyError(err, `Unable to upload ${kind} file.`),
+          formatFriendlyError(err, 'Unable to upload media file.'),
           'info',
         )
       }
     } finally {
-      setUploadingKind(null)
+      setUploadStatus(null)
     }
   }
 
@@ -301,22 +389,41 @@ export function FieldEditor({
     event: ChangeEvent<HTMLInputElement>,
     kind: 'image' | 'audio',
   ) {
-    const file = event.target.files?.[0]
+    const fileList = event.target.files
+    if (!fileList || fileList.length === 0) return
+    const items: PendingUploadFile[] = Array.from(fileList).map((file) => ({
+      file,
+      kind,
+    }))
     event.target.value = ''
-    if (!file) return
-    void handleAttachMedia(file, kind)
+    void handleAttachMediaBatch(items)
+  }
+
+  function checkPastedTextForMediaTags(clipboardData: DataTransfer | null) {
+    if (!clipboardData || !onPastedMediaTags) return
+    const htmlData = clipboardData.getData('text/html')
+    const plainData = clipboardData.getData('text/plain')
+    const combined = [htmlData, plainData].filter(Boolean).join('\n')
+    if (combined && extractMediaReferences(combined).length > 0) {
+      onPastedMediaTags(combined)
+    }
   }
 
   function handleVisualPaste(event: ClipboardEvent<HTMLDivElement>) {
-    const pastedImage = extractPastedImageFile(event.clipboardData)
-    if (pastedImage) {
+    const mediaFiles = extractMediaFilesFromDataTransfer(
+      event.clipboardData,
+      true,
+    )
+    if (mediaFiles.length > 0) {
       event.preventDefault()
       saveCurrentSelection()
-      void handleAttachMedia(pastedImage, 'image')
+      void handleAttachMediaBatch(mediaFiles)
       return
     }
 
     const htmlData = event.clipboardData.getData('text/html')
+    checkPastedTextForMediaTags(event.clipboardData)
+
     if (!htmlData) {
       return
     }
@@ -345,12 +452,63 @@ export function FieldEditor({
   }
 
   function handleRawContainerPaste(event: ClipboardEvent<HTMLDivElement>) {
-    const pastedImage = extractPastedImageFile(event.clipboardData)
-    if (pastedImage) {
+    const mediaFiles = extractMediaFilesFromDataTransfer(
+      event.clipboardData,
+      true,
+    )
+    if (mediaFiles.length > 0) {
       event.preventDefault()
       event.stopPropagation()
-      void handleAttachMedia(pastedImage, 'image')
+      void handleAttachMediaBatch(mediaFiles)
+      return
     }
+
+    checkPastedTextForMediaTags(event.clipboardData)
+  }
+
+  function handleDragEnter(event: DragEvent<HTMLDivElement>) {
+    if (!hasDraggedFiles(event.dataTransfer)) return
+    event.preventDefault()
+    dragDepthRef.current += 1
+    setIsDragOver(true)
+  }
+
+  function handleDragOver(event: DragEvent<HTMLDivElement>) {
+    if (!hasDraggedFiles(event.dataTransfer)) return
+    event.preventDefault()
+    event.dataTransfer.dropEffect = 'copy'
+  }
+
+  function handleDragLeave(event: DragEvent<HTMLDivElement>) {
+    if (!hasDraggedFiles(event.dataTransfer)) return
+    event.preventDefault()
+    dragDepthRef.current = Math.max(0, dragDepthRef.current - 1)
+    if (dragDepthRef.current === 0) {
+      setIsDragOver(false)
+    }
+  }
+
+  function handleDrop(event: DragEvent<HTMLDivElement>) {
+    if (!hasDraggedFiles(event.dataTransfer)) return
+    event.preventDefault()
+    event.stopPropagation()
+    dragDepthRef.current = 0
+    setIsDragOver(false)
+    onFocusField?.()
+
+    const mediaFiles = extractMediaFilesFromDataTransfer(
+      event.dataTransfer,
+      false,
+    )
+    if (mediaFiles.length === 0) {
+      onNotify(
+        'Only image and audio files can be dropped into a field.',
+        'info',
+      )
+      return
+    }
+
+    void handleAttachMediaBatch(mediaFiles)
   }
 
   function handleToggleMode() {
@@ -359,12 +517,15 @@ export function FieldEditor({
     setRawMode((prev) => !prev)
   }
 
+  const isUploading = uploadStatus !== null
+
   const toolbarActions = (
     <div className="flex shrink-0 items-center gap-1">
       <input
         ref={imageInputRef}
         type="file"
         accept="image/*"
+        multiple
         onChange={(e) => handleFileInputChange(e, 'image')}
         className="sr-only"
         aria-label={`Attach image to ${fieldName}`}
@@ -373,40 +534,53 @@ export function FieldEditor({
         ref={audioInputRef}
         type="file"
         accept="audio/*"
+        multiple
         onChange={(e) => handleFileInputChange(e, 'audio')}
         className="sr-only"
         aria-label={`Attach audio to ${fieldName}`}
       />
 
+      {uploadStatus && (
+        <span className="px-1.5 text-[11px] font-medium text-accent">
+          {uploadStatus}
+        </span>
+      )}
+
       <button
         type="button"
-        disabled={uploadingKind !== null}
+        disabled={isUploading}
         onMouseDown={(e) => {
           // Keep current visual selection intact before opening the file picker
           e.preventDefault()
           saveCurrentSelection()
         }}
-        onClick={() => imageInputRef.current?.click()}
+        onClick={() => {
+          onFocusField?.()
+          imageInputRef.current?.click()
+        }}
         aria-label={`Attach image to ${fieldName}`}
-        title="Attach image (or paste image from clipboard)"
+        title="Attach image (or paste / drag-and-drop)"
         className="inline-flex min-h-[30px] items-center justify-center rounded-sm border border-border bg-surface px-2 text-[11px] font-medium text-text-muted transition-colors hover:bg-surface-subtle hover:text-text disabled:cursor-not-allowed disabled:opacity-45"
       >
-        {uploadingKind === 'image' ? 'Uploading…' : 'Image'}
+        Image
       </button>
 
       <button
         type="button"
-        disabled={uploadingKind !== null}
+        disabled={isUploading}
         onMouseDown={(e) => {
           e.preventDefault()
           saveCurrentSelection()
         }}
-        onClick={() => audioInputRef.current?.click()}
+        onClick={() => {
+          onFocusField?.()
+          audioInputRef.current?.click()
+        }}
         aria-label={`Attach audio to ${fieldName}`}
-        title="Attach audio clip ([sound:filename])"
+        title="Attach audio clip (or paste / drag-and-drop)"
         className="inline-flex min-h-[30px] items-center justify-center rounded-sm border border-border bg-surface px-2 text-[11px] font-medium text-text-muted transition-colors hover:bg-surface-subtle hover:text-text disabled:cursor-not-allowed disabled:opacity-45"
       >
-        {uploadingKind === 'audio' ? 'Uploading…' : 'Audio'}
+        Audio
       </button>
 
       <button
@@ -426,9 +600,25 @@ export function FieldEditor({
     </div>
   )
 
+  const dropOverlay = isDragOver && (
+    <div className="pointer-events-none absolute inset-0 z-10 flex items-center justify-center rounded-md border-2 border-accent bg-surface/85">
+      <span className="rounded-md border border-accent bg-surface px-3 py-1.5 text-xs font-medium text-accent">
+        Drop image or audio into {fieldName}
+      </span>
+    </div>
+  )
+
   if (rawMode) {
     return (
-      <div onPasteCapture={handleRawContainerPaste}>
+      <div
+        onFocusCapture={onFocusField}
+        onPasteCapture={handleRawContainerPaste}
+        onDragEnter={handleDragEnter}
+        onDragOver={handleDragOver}
+        onDragLeave={handleDragLeave}
+        onDrop={handleDrop}
+        className="relative"
+      >
         <CodeEditor
           label={fieldName}
           language="html"
@@ -442,12 +632,22 @@ export function FieldEditor({
             cmViewRef.current = view
           }}
         />
+        {dropOverlay}
       </div>
     )
   }
 
   return (
-    <div className="overflow-hidden rounded-md border border-border bg-surface transition-colors focus-within:border-accent">
+    <div
+      onFocusCapture={onFocusField}
+      onDragEnter={handleDragEnter}
+      onDragOver={handleDragOver}
+      onDragLeave={handleDragLeave}
+      onDrop={handleDrop}
+      className={`relative overflow-hidden rounded-md border bg-surface transition-colors focus-within:border-accent ${
+        isDragOver ? 'border-accent' : 'border-border'
+      }`}
+    >
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border bg-surface-subtle/60 px-3 py-1.5">
         <div className="flex min-w-0 items-center gap-2">
           <span className="truncate text-xs font-medium text-text">
@@ -474,6 +674,8 @@ export function FieldEditor({
         onBlur={saveCurrentSelection}
         className="kioku-visual-editor min-h-[108px] w-full bg-surface px-3.5 py-3 text-sm leading-relaxed text-text focus:outline-none"
       />
+
+      {dropOverlay}
     </div>
   )
 }
