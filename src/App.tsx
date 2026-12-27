@@ -1,5 +1,6 @@
 import type { Session } from '@supabase/supabase-js'
 import { useCallback, useEffect, useRef, useState } from 'react'
+import { AccountMenu } from './components/AccountMenu'
 import { AuthScreen } from './components/AuthScreen'
 import { DecksPage } from './components/DecksPage'
 import { HankoMark } from './components/HankoMark'
@@ -301,20 +302,14 @@ function AuthenticatedApp({
             })}
           </nav>
 
-          {/* Right controls: Theme toggle + subtle account/log out */}
+          {/* Right controls: Theme toggle + Account menu */}
           <div className="flex items-center gap-1.5 sm:gap-2">
             <ThemeToggle isDark={isDark} onToggle={onToggleTheme} />
-            <span className="hidden max-w-[150px] truncate text-xs text-text-muted md:inline">
-              {session.user.email}
-            </span>
-            <button
-              type="button"
-              disabled={signingOut}
-              onClick={handleSignOut}
-              className="min-h-[44px] rounded-md border border-border bg-surface px-3 text-xs font-medium text-text-muted transition-colors hover:bg-surface-subtle hover:text-text disabled:opacity-50 sm:min-h-[36px]"
-            >
-              {signingOut ? '…' : 'Log Out'}
-            </button>
+            <AccountMenu
+              email={session.user.email}
+              signingOut={signingOut}
+              onSignOut={handleSignOut}
+            />
           </div>
         </div>
       </header>
