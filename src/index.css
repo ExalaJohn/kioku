@@ -1,111 +1,245 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
 :root {
-  --text: #6b6375;
-  --text-h: #08060d;
-  --bg: #fff;
-  --border: #e5e4e7;
-  --code-bg: #f4f3ec;
-  --accent: #aa3bff;
-  --accent-bg: rgba(170, 59, 255, 0.1);
-  --accent-border: rgba(170, 59, 255, 0.5);
-  --social-bg: rgba(244, 243, 236, 0.5);
-  --shadow:
-    rgba(0, 0, 0, 0.1) 0 10px 15px -3px, rgba(0, 0, 0, 0.05) 0 4px 6px -2px;
+  color-scheme: light;
+  --bg: #F5F2EB;
+  --surface: #FCFBF8;
+  --surface-subtle: #EDE9DF;
+  --border: #DFD9CD;
+  --text: #1C1B18;
+  --text-muted: #6E6A61;
+  --accent: #C83E2B;
+  --stamp: #C83E2B;
+  --queue-new: #2B4C7E;
+  --queue-learn: #C83E2B;
+  --queue-review: #467355;
+  --rating-again: #C83E2B;
+  --rating-hard: #B8862D;
+  --rating-good: #467355;
+  --rating-easy: #2B4C7E;
+}
 
-  --sans: system-ui, 'Segoe UI', Roboto, sans-serif;
-  --heading: system-ui, 'Segoe UI', Roboto, sans-serif;
-  --mono: ui-monospace, Consolas, monospace;
+.dark {
+  color-scheme: dark;
+  --bg: #141413;
+  --surface: #1E1D1B;
+  --surface-subtle: #262522;
+  --border: #2F2D2A;
+  --text: #EDE9E0;
+  --text-muted: #9A9488;
+  --accent: #D94E3B;
+  --stamp: #DF5A47;
+  --queue-new: #749AD1;
+  --queue-learn: #DF5A47;
+  --queue-review: #669977;
+  --rating-again: #DF5A47;
+  --rating-hard: #D4A44A;
+  --rating-good: #669977;
+  --rating-easy: #749AD1;
+}
 
-  font: 18px/145% var(--sans);
-  letter-spacing: 0.18px;
-  color-scheme: light dark;
+@theme inline {
+  --color-bg: var(--bg);
+  --color-surface: var(--surface);
+  --color-surface-subtle: var(--surface-subtle);
+  --color-border: var(--border);
+  --color-text: var(--text);
+  --color-text-muted: var(--text-muted);
+  --color-accent: var(--accent);
+  --color-stamp: var(--stamp);
+  --color-queue-new: var(--queue-new);
+  --color-queue-learn: var(--queue-learn);
+  --color-queue-review: var(--queue-review);
+  --color-rating-again: var(--rating-again);
+  --color-rating-hard: var(--rating-hard);
+  --color-rating-good: var(--rating-good);
+  --color-rating-easy: var(--rating-easy);
+
+  --font-sans: 'Noto Sans JP', system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+  --font-serif: 'Noto Serif JP', Georgia, 'Times New Roman', serif;
+}
+
+@layer base {
+  html {
+    -webkit-tap-highlight-color: transparent;
+    background-color: var(--bg);
+    color: var(--text);
+  }
+
+  body {
+    background-color: var(--bg);
+    color: var(--text);
+    font-family: var(--font-sans);
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+}
+
+.kioku-visual-editor:empty::before {
+  content: attr(data-placeholder);
+  color: var(--text-muted);
+  opacity: 0.7;
+  pointer-events: none;
+}
+
+/* CodeMirror 6 — Washi & Sumi stationery styling */
+.kioku-code-editor .cm-theme {
+  height: 100%;
+  max-height: 100%;
+}
+
+.kioku-code-editor .cm-editor {
+  height: 100%;
+  max-height: 100%;
+  background-color: var(--surface);
   color: var(--text);
-  background: var(--bg);
-  font-synthesis: none;
-  text-rendering: optimizeLegibility;
-  -webkit-font-smoothing: antialiased;
-  -moz-osx-font-smoothing: grayscale;
-
-  @media (max-width: 1024px) {
-    font-size: 16px;
-  }
+  font-size: var(--cm-font-size, 13px);
 }
 
-@media (prefers-color-scheme: dark) {
-  :root {
-    --text: #9ca3af;
-    --text-h: #f3f4f6;
-    --bg: #16171d;
-    --border: #2e303a;
-    --code-bg: #1f2028;
-    --accent: #c084fc;
-    --accent-bg: rgba(192, 132, 252, 0.15);
-    --accent-border: rgba(192, 132, 252, 0.5);
-    --social-bg: rgba(47, 48, 58, 0.5);
-    --shadow:
-      rgba(0, 0, 0, 0.4) 0 10px 15px -3px, rgba(0, 0, 0, 0.25) 0 4px 6px -2px;
-  }
-
-  #social .button-icon {
-    filter: invert(1) brightness(2);
-  }
+.kioku-code-editor .cm-editor.cm-focused {
+  outline: none;
 }
 
-#root {
-  width: 1126px;
-  max-width: 100%;
-  margin: 0 auto;
-  text-align: center;
-  border-inline: 1px solid var(--border);
-  min-height: 100svh;
+.kioku-code-editor .cm-scroller {
+  font-family:
+    ui-monospace,
+    SFMono-Regular,
+    Menlo,
+    Monaco,
+    Consolas,
+    'Liberation Mono',
+    monospace;
+  line-height: 1.6;
+  overflow: auto !important;
+}
+
+.kioku-code-editor .cm-gutters {
+  background-color: var(--surface-subtle);
+  color: var(--text-muted);
+  border-right: 1px solid var(--border);
+  user-select: none;
+}
+
+.kioku-code-editor .cm-activeLineGutter {
+  background-color: var(--bg);
+  color: var(--text);
+}
+
+.kioku-code-editor .cm-activeLine {
+  background-color: color-mix(in srgb, var(--surface-subtle) 55%, transparent);
+}
+
+.kioku-code-editor .cm-cursor,
+.kioku-code-editor .cm-dropCursor {
+  border-left-color: var(--accent);
+  border-left-width: 2px;
+}
+
+.kioku-code-editor .cm-selectionBackground,
+.kioku-code-editor .cm-editor.cm-focused .cm-selectionBackground,
+.kioku-code-editor .cm-content ::selection {
+  background-color: color-mix(in srgb, var(--accent) 20%, transparent);
+}
+
+.kioku-code-editor .cm-selectionMatch {
+  background-color: color-mix(in srgb, var(--rating-hard) 22%, transparent);
+}
+
+.kioku-code-editor .cm-searchMatch {
+  background-color: color-mix(in srgb, var(--rating-hard) 28%, transparent);
+  outline: 1px solid color-mix(in srgb, var(--rating-hard) 55%, transparent);
+}
+
+.kioku-code-editor .cm-searchMatch.cm-searchMatch-selected {
+  background-color: color-mix(in srgb, var(--accent) 28%, transparent);
+  outline: 1px solid var(--accent);
+}
+
+.kioku-code-editor .cm-panels {
+  background-color: var(--surface-subtle);
+  color: var(--text);
+  border-color: var(--border);
+}
+
+.kioku-code-editor .cm-panels.cm-panels-top {
+  border-bottom: 1px solid var(--border);
+}
+
+.kioku-code-editor .cm-search {
   display: flex;
-  flex-direction: column;
-  box-sizing: border-box;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 10px;
+  font-family: var(--font-sans);
+  font-size: 12px;
 }
 
-body {
-  margin: 0;
+.kioku-code-editor .cm-search br {
+  display: none;
 }
 
-h1,
-h2 {
-  font-family: var(--heading);
-  font-weight: 500;
-  color: var(--text-h);
-}
-
-h1 {
-  font-size: 56px;
-  letter-spacing: -1.68px;
-  margin: 32px 0;
-  @media (max-width: 1024px) {
-    font-size: 36px;
-    margin: 20px 0;
-  }
-}
-h2 {
-  font-size: 24px;
-  line-height: 118%;
-  letter-spacing: -0.24px;
-  margin: 0 0 8px;
-  @media (max-width: 1024px) {
-    font-size: 20px;
-  }
-}
-p {
-  margin: 0;
-}
-
-code,
-.counter {
-  font-family: var(--mono);
-  display: inline-flex;
+.kioku-code-editor .cm-search input.cm-textfield {
+  background-color: var(--surface);
+  color: var(--text);
+  border: 1px solid var(--border);
   border-radius: 4px;
-  color: var(--text-h);
+  padding: 4px 8px;
+  font-size: 12px;
+  min-width: 120px;
+  outline: none;
 }
 
-code {
-  font-size: 15px;
-  line-height: 135%;
+.kioku-code-editor .cm-search input.cm-textfield:focus {
+  border-color: var(--accent);
+}
+
+.kioku-code-editor .cm-search button.cm-button {
+  background-image: none;
+  background-color: var(--surface);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 4px;
   padding: 4px 8px;
-  background: var(--code-bg);
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+  text-transform: capitalize;
+}
+
+.kioku-code-editor .cm-search button.cm-button:hover {
+  background-color: var(--bg);
+  border-color: var(--accent);
+}
+
+.kioku-code-editor .cm-search label {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--text-muted);
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.kioku-code-editor .cm-search input[type='checkbox'] {
+  accent-color: var(--accent);
+}
+
+.kioku-code-editor .cm-search button[name='close'] {
+  margin-left: auto;
+  background: transparent;
+  color: var(--text-muted);
+  border: 1px solid transparent;
+  border-radius: 4px;
+  padding: 2px 6px;
+  font-size: 14px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.kioku-code-editor .cm-search button[name='close']:hover {
+  color: var(--text);
+  background-color: var(--surface);
+  border-color: var(--border);
 }
