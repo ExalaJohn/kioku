@@ -140,38 +140,108 @@ export function extractAnkiHeaders(rawText: string): {
   }
 }
 
-function countUnquotedOccurrences(line: string, delimiter: string): number {
+const CANDIDATE_DELIMITERS = new Set(['\t', ',', ';', '|'])
+
+function extractFirstLogicalRecord(bodyText: string): string {
+  const len = bodyText.length
+  let start = 0
+
+  // Skip leading blank lines (supports \n, \r\n, and \r)
+  while (start < len) {
+    let lineEnd = start
+    while (
+      lineEnd < len &&
+      bodyText[lineEnd] !== '\n' &&
+      bodyText[lineEnd] !== '\r'
+    ) {
+      lineEnd += 1
+    }
+    if (bodyText.slice(start, lineEnd).trim().length > 0) {
+      break
+    }
+    start = lineEnd
+    if (start < len && bodyText[start] === '\r') start += 1
+    if (start < len && bodyText[start] === '\n') start += 1
+  }
+
+  if (start >= len) return ''
+
   let inQuotes = false
+  const maxEnd = Math.min(len, start + 8192)
+  let i = start
+
+  while (i < maxEnd) {
+    const ch = bodyText[i]
+    if (inQuotes) {
+      if (ch === '"') {
+        if (bodyText[i + 1] === '"') {
+          i += 2
+          continue
+        }
+        inQuotes = false
+      }
+    } else if (
+      ch === '"' &&
+      (i === start || CANDIDATE_DELIMITERS.has(bodyText[i - 1]))
+    ) {
+      inQuotes = true
+    } else if (ch === '\n' || ch === '\r') {
+      break
+    }
+    i += 1
+  }
+
+  return bodyText.slice(start, i)
+}
+
+function countUnquotedOccurrences(record: string, delimiter: string): number {
+  let inQuotes = false
+  let atFieldStart = true
   let count = 0
 
-  for (let i = 0; i < line.length; i += 1) {
-    const ch = line[i]
-    if (ch === '"') {
-      if (inQuotes && line[i + 1] === '"') {
-        i += 1
-      } else {
-        inQuotes = !inQuotes
+  for (let i = 0; i < record.length; i += 1) {
+    const ch = record[i]
+    if (inQuotes) {
+      if (ch === '"') {
+        if (record[i + 1] === '"') {
+          i += 1
+        } else {
+          inQuotes = false
+        }
       }
-    } else if (!inQuotes && ch === delimiter) {
-      count += 1
+      continue
     }
+
+    if (atFieldStart && ch === '"') {
+      inQuotes = true
+      atFieldStart = false
+      continue
+    }
+
+    if (ch === delimiter) {
+      count += 1
+      atFieldStart = true
+      continue
+    }
+
+    atFieldStart = false
   }
 
   return count
 }
 
 /**
- * Auto-detects the field delimiter from the first non-empty body line
- * in priority order: Tab -> Comma -> Semicolon -> Pipe (fallback Tab).
+ * Auto-detects the field delimiter from the first non-empty logical record
+ * (supporting multi-line quoted fields) in priority order:
+ * Tab -> Comma -> Semicolon -> Pipe (fallback Tab).
  */
 export function detectDelimiter(bodyText: string): SeparatorId {
-  const lines = bodyText.split(/\r\n|\n|\r/)
-  const firstLine = lines.find((line) => line.trim().length > 0) ?? ''
+  const firstRecord = extractFirstLogicalRecord(bodyText)
 
-  if (countUnquotedOccurrences(firstLine, '\t') > 0) return 'tab'
-  if (countUnquotedOccurrences(firstLine, ',') > 0) return 'comma'
-  if (countUnquotedOccurrences(firstLine, ';') > 0) return 'semicolon'
-  if (countUnquotedOccurrences(firstLine, '|') > 0) return 'pipe'
+  if (countUnquotedOccurrences(firstRecord, '\t') > 0) return 'tab'
+  if (countUnquotedOccurrences(firstRecord, ',') > 0) return 'comma'
+  if (countUnquotedOccurrences(firstRecord, ';') > 0) return 'semicolon'
+  if (countUnquotedOccurrences(firstRecord, '|') > 0) return 'pipe'
   return 'tab'
 }
 
