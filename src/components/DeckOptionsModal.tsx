@@ -1460,14 +1460,20 @@ export function DeckOptionsModal({
                       onChange={(e) =>
                         updateValue('learning_steps', e.target.value)
                       }
-                      placeholder="e.g. 1m 10m (leave blank for FSRS-managed)"
+                      placeholder="FSRS-7 automatic (blank)"
                       className={`min-h-[40px] w-full rounded-md border bg-bg px-3 font-mono text-sm text-text placeholder:font-sans placeholder:text-text-muted/60 focus:outline-none sm:min-h-[36px] ${
                         learningStepsValidation.ok
                           ? 'border-border focus:border-accent'
                           : 'border-stamp focus:border-stamp'
                       }`}
                     />
-                    {!learningStepsValidation.ok && (
+                    {learningStepsValidation.ok ? (
+                      <p className="text-[11px] leading-relaxed text-text-muted">
+                        Leave blank for FSRS-7 automatic short-term scheduling
+                        (recommended). Enter custom steps like 1m 10m only to
+                        override.
+                      </p>
+                    ) : (
                       <p className="text-xs text-stamp">
                         {learningStepsValidation.error}
                       </p>
@@ -1546,14 +1552,20 @@ export function DeckOptionsModal({
                       onChange={(e) =>
                         updateValue('relearning_steps', e.target.value)
                       }
-                      placeholder="e.g. 10m"
+                      placeholder="FSRS-7 automatic (blank)"
                       className={`min-h-[40px] w-full rounded-md border bg-bg px-3 font-mono text-sm text-text placeholder:font-sans placeholder:text-text-muted/60 focus:outline-none sm:min-h-[36px] ${
                         relearningStepsValidation.ok
                           ? 'border-border focus:border-accent'
                           : 'border-stamp focus:border-stamp'
                       }`}
                     />
-                    {!relearningStepsValidation.ok && (
+                    {relearningStepsValidation.ok ? (
+                      <p className="text-[11px] leading-relaxed text-text-muted">
+                        Leave blank for FSRS-7 automatic short-term scheduling
+                        (recommended). Enter custom steps like 1m 10m only to
+                        override.
+                      </p>
+                    ) : (
                       <p className="text-xs text-stamp">
                         {relearningStepsValidation.error}
                       </p>

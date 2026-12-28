@@ -22,13 +22,13 @@ create table if not exists public.deck_presets (
   new_cards_ignore_review_limit boolean not null default false,
   limits_start_from_top boolean not null default false,
 
-  -- New Cards
-  learning_steps text not null default '1m 10m',
+  -- New Cards (blank = FSRS-7 native short-term scheduling)
+  learning_steps text not null default '',
   insertion_order text not null default 'sequential'
     check (insertion_order in ('sequential', 'random')),
 
-  -- Lapses
-  relearning_steps text not null default '10m',
+  -- Lapses (blank = FSRS-7 native short-term scheduling)
+  relearning_steps text not null default '',
   leech_threshold integer not null default 8
     check (leech_threshold >= 0),
   leech_action text not null default 'tag_only'

@@ -391,13 +391,15 @@ export function formatInterval(now: Date, dueAt: Date): string {
   if (diffMinutes < 1) {
     return '<1m'
   }
-  if (diffMinutes < 60) {
-    return `${Math.round(diffMinutes)}m`
+  const roundedMinutes = Math.round(diffMinutes)
+  if (roundedMinutes < 60) {
+    return `${roundedMinutes}m`
   }
 
   const diffHours = diffMinutes / 60
-  if (diffHours < 24) {
-    return `${Math.round(diffHours)}h`
+  const roundedHours = Math.round(diffHours)
+  if (roundedHours < 24) {
+    return `${roundedHours}h`
   }
 
   const diffDays = diffHours / 24

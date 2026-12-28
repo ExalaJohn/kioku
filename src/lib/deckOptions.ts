@@ -63,12 +63,12 @@ export const DEFAULT_PRESET_VALUES: DeckPresetValues = {
   new_cards_ignore_review_limit: false,
   limits_start_from_top: false,
 
-  // New Cards
-  learning_steps: '1m 10m',
+  // New Cards (blank = FSRS-7 native short-term scheduling)
+  learning_steps: '',
   insertion_order: 'sequential',
 
-  // Lapses
-  relearning_steps: '10m',
+  // Lapses (blank = FSRS-7 native short-term scheduling)
+  relearning_steps: '',
   leech_threshold: 8,
   leech_action: 'tag_only',
 
@@ -1043,6 +1043,9 @@ export async function fetchAllDeckDailyOverridesForDate(
 /**
  * Queries `revlog` for the current local study day (4:00 AM rollover) and splits
  * studied counts into `newStudied` vs `reviewStudied` per `deck_id`.
+ *
+ * Looks up `cards.deck_id` in batched queries rather than relying on a PostgREST
+ * foreign-key join (since `revlog` may intentionally outlive deleted cards).
  */
 export async function fetchStudiedCountsTodayByDeck(
   userId: string,
@@ -1052,14 +1055,15 @@ export async function fetchStudiedCountsTodayByDeck(
   const startIso = start.toISOString()
   const endIso = end.toISOString()
   const pageSize = 1000
+  const cardLookupChunkSize = 150
 
-  const counts = new Map<string, StudiedCountsToday>()
+  const todayLogs: Array<{ cardId: string; fsrsLog: Record<string, unknown> | null }> = []
   let offset = 0
 
   while (true) {
     const { data, error } = await supabase
       .from('revlog')
-      .select('id, card_id, fsrs_log, cards(deck_id)')
+      .select('id, card_id, fsrs_log')
       .eq('user_id', userId)
       .gte('reviewed_at', startIso)
       .lt('reviewed_at', endIso)
@@ -1073,33 +1077,61 @@ export async function fetchStudiedCountsTodayByDeck(
     const batch = data ?? []
     for (const rawRow of batch) {
       const row = rawRow as Record<string, unknown>
-      const cardRel = Array.isArray(row.cards)
-        ? (row.cards[0] as Record<string, unknown> | undefined)
-        : (row.cards as Record<string, unknown> | null)
-      const deckId =
-        cardRel && typeof cardRel.deck_id === 'string'
-          ? cardRel.deck_id
-          : null
-      if (!deckId) continue
-
+      if (typeof row.card_id !== 'string' || !row.card_id) continue
       const fsrsLog =
-        typeof row.fsrs_log === 'object' && row.fsrs_log !== null
+        typeof row.fsrs_log === 'object' &&
+        row.fsrs_log !== null &&
+        !Array.isArray(row.fsrs_log)
           ? (row.fsrs_log as Record<string, unknown>)
           : null
-      const stateVal = fsrsLog?.state
-      const scheduleStatus = fsrsLog?.scheduleStatus
-
-      const entry = counts.get(deckId) ?? { newStudied: 0, reviewStudied: 0 }
-      if (stateVal === State.New || scheduleStatus === 'new') {
-        entry.newStudied += 1
-      } else if (stateVal === State.Review || scheduleStatus === 'review') {
-        entry.reviewStudied += 1
-      }
-      counts.set(deckId, entry)
+      todayLogs.push({ cardId: row.card_id, fsrsLog })
     }
 
     if (batch.length < pageSize) break
     offset += pageSize
+  }
+
+  const counts = new Map<string, StudiedCountsToday>()
+  if (todayLogs.length === 0) {
+    return counts
+  }
+
+  const uniqueCardIds = Array.from(new Set(todayLogs.map((l) => l.cardId)))
+  const deckIdByCardId = new Map<string, string>()
+
+  for (let i = 0; i < uniqueCardIds.length; i += cardLookupChunkSize) {
+    const chunk = uniqueCardIds.slice(i, i + cardLookupChunkSize)
+    const { data: cardRows, error: cardsErr } = await supabase
+      .from('cards')
+      .select('id, deck_id')
+      .eq('user_id', userId)
+      .in('id', chunk)
+
+    if (cardsErr) {
+      throw new Error(cardsErr.message)
+    }
+
+    for (const row of cardRows ?? []) {
+      if (typeof row.id === 'string' && typeof row.deck_id === 'string') {
+        deckIdByCardId.set(row.id, row.deck_id)
+      }
+    }
+  }
+
+  for (const log of todayLogs) {
+    const deckId = deckIdByCardId.get(log.cardId)
+    if (!deckId) continue
+
+    const stateVal = log.fsrsLog?.state
+    const scheduleStatus = log.fsrsLog?.scheduleStatus
+
+    const entry = counts.get(deckId) ?? { newStudied: 0, reviewStudied: 0 }
+    if (stateVal === State.New || scheduleStatus === 'new') {
+      entry.newStudied += 1
+    } else if (stateVal === State.Review || scheduleStatus === 'review') {
+      entry.reviewStudied += 1
+    }
+    counts.set(deckId, entry)
   }
 
   return counts
@@ -1216,8 +1248,12 @@ export async function fetchResolvedDeckContext(
   const [presets, dailyOverridesByDeckId, studiedTodayByDeckId] =
     await Promise.all([
       fetchDeckPresets(userId),
-      fetchAllDeckDailyOverridesForDate(userId, studyDate),
-      fetchStudiedCountsTodayByDeck(userId, now),
+      fetchAllDeckDailyOverridesForDate(userId, studyDate).catch(
+        () => new Map<string, DeckDailyOverride>(),
+      ),
+      fetchStudiedCountsTodayByDeck(userId, now).catch(
+        () => new Map<string, StudiedCountsToday>(),
+      ),
     ])
 
   const presetsById = new Map(presets.map((p) => [p.id, p]))

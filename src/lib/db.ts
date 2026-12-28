@@ -309,7 +309,13 @@ export async function fetchDecksWithCounts(userId: string): Promise<DeckWithCoun
         ctx.allowancesByDeckId,
       )
     } catch {
-      effectiveCountsByDeckId = null
+      // Even if preset context fails transiently, still roll up subdeck counts
+      // cleanly so parent rows never display 0 for subdeck Learning/New/Review counts.
+      effectiveCountsByDeckId = computeEffectiveDeckTreeCounts(
+        normalizedDecks,
+        rawCountsByDeckId,
+        new Map(),
+      )
     }
   }
 
