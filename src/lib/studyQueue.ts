@@ -38,11 +38,26 @@ function shuffleInPlace<T>(items: T[]): T[] {
   return items
 }
 
+function getCardCreatedMs(card: StudyCard): number {
+  const noteMs = Date.parse(card.note?.created_at ?? '')
+  if (Number.isFinite(noteMs)) return noteMs
+  const cardMs = Date.parse(card.created_at)
+  return Number.isFinite(cardMs) ? cardMs : 0
+}
+
 function getCardPositionMs(card: StudyCard): number {
-  const dueMs = new Date(card.due).getTime()
+  const dueMs = Date.parse(card.due)
   if (Number.isFinite(dueMs)) return dueMs
-  const createdMs = new Date(card.created_at).getTime()
-  return Number.isFinite(createdMs) ? createdMs : 0
+  return getCardCreatedMs(card)
+}
+
+function compareNewCardCreationOrder(a: StudyCard, b: StudyCard): number {
+  const posDiff = getCardPositionMs(a) - getCardPositionMs(b)
+  if (posDiff !== 0) return posDiff
+  const createdDiff = getCardCreatedMs(a) - getCardCreatedMs(b)
+  if (createdDiff !== 0) return createdDiff
+  if (a.ord !== b.ord) return a.ord - b.ord
+  return a.id.localeCompare(b.id)
 }
 
 function getDueDayKey(card: StudyCard): number {
@@ -131,16 +146,17 @@ function gatherNewCards(
   }
 
   if (gatherOrder === 'ascending_position') {
-    return list.sort((a, b) => {
-      const diff = getCardPositionMs(a) - getCardPositionMs(b)
-      return diff !== 0 ? diff : a.ord - b.ord
-    })
+    return list.sort(compareNewCardCreationOrder)
   }
 
   if (gatherOrder === 'descending_position') {
     return list.sort((a, b) => {
-      const diff = getCardPositionMs(b) - getCardPositionMs(a)
-      return diff !== 0 ? diff : a.ord - b.ord
+      const posDiff = getCardPositionMs(b) - getCardPositionMs(a)
+      if (posDiff !== 0) return posDiff
+      const createdDiff = getCardCreatedMs(b) - getCardCreatedMs(a)
+      if (createdDiff !== 0) return createdDiff
+      if (a.ord !== b.ord) return a.ord - b.ord
+      return a.id.localeCompare(b.id)
     })
   }
 
@@ -170,13 +186,12 @@ function gatherNewCards(
     })
   }
 
-  // 'deck': hierarchical deck order, then card position
+  // 'deck': hierarchical deck order, then strict creation/due position (created_at ASC, ord ASC, id ASC)
   return list.sort((a, b) => {
     const deckDiff =
       (deckOrderMap.get(a.deck_id) ?? 0) - (deckOrderMap.get(b.deck_id) ?? 0)
     if (deckDiff !== 0) return deckDiff
-    const posDiff = getCardPositionMs(a) - getCardPositionMs(b)
-    return posDiff !== 0 ? posDiff : a.ord - b.ord
+    return compareNewCardCreationOrder(a, b)
   })
 }
 

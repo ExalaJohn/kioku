@@ -739,7 +739,7 @@ export async function generateMissingCardsForNoteType(
   const fallbackDefaultDeckId = allDecks[0].id
   const scheduler = await getFsrsScheduler()
 
-  // Fetch all notes of this note type
+  // Fetch all notes of this note type in creation order
   const notes: Note[] = []
   let offset = 0
   while (true) {
@@ -748,6 +748,7 @@ export async function generateMissingCardsForNoteType(
       .select('id, user_id, note_type_id, fields, tags, created_at')
       .eq('user_id', userId)
       .eq('note_type_id', noteType.id)
+      .order('created_at', { ascending: true })
       .order('id', { ascending: true })
       .range(offset, offset + PAGE_SIZE - 1)
 
@@ -797,8 +798,7 @@ export async function generateMissingCardsForNoteType(
     }
   }
 
-  const now = new Date()
-  const nowIso = now.toISOString()
+  const baseMs = Date.now() - notes.length
   const rowsToInsert: Array<{
     user_id: string
     note_id: string
@@ -806,9 +806,11 @@ export async function generateMissingCardsForNoteType(
     ord: number
     fsrs_state: KiokuFsrsCard
     due: string
+    created_at: string
   }> = []
 
-  for (const note of notes) {
+  for (let noteIdx = 0; noteIdx < notes.length; noteIdx += 1) {
+    const note = notes[noteIdx]
     const existingCards = existingByNote.get(note.id) ?? []
     const existingOrds = new Set(existingCards.map((c) => c.ord))
 
@@ -818,6 +820,12 @@ export async function generateMissingCardsForNoteType(
       existingCards[0]?.deck_id && validDeckIds.has(existingCards[0].deck_id)
         ? existingCards[0].deck_id
         : fallbackDefaultDeckId
+
+    const parsedNoteMs = Date.parse(note.created_at)
+    const cardDate = new Date(
+      Number.isFinite(parsedNoteMs) ? parsedNoteMs : baseMs + noteIdx,
+    )
+    const cardIso = cardDate.toISOString()
 
     const expectedOrds = computeExpectedCardOrds(noteType, note.fields, note.tags)
     for (const ord of expectedOrds) {
@@ -829,8 +837,9 @@ export async function generateMissingCardsForNoteType(
         note_id: note.id,
         deck_id: deckId,
         ord,
-        fsrs_state: scheduler.newCard({ now }),
-        due: nowIso,
+        fsrs_state: scheduler.newCard({ now: cardDate }),
+        due: cardIso,
+        created_at: cardIso,
       })
     }
   }
@@ -1531,6 +1540,8 @@ export async function fetchDueStudyCards(
       .or(`buried_until.is.null,buried_until.lte.${nowIso}`)
       .lt('due', nextRolloverIso)
       .order('due', { ascending: true })
+      .order('created_at', { ascending: true })
+      .order('ord', { ascending: true })
       .order('id', { ascending: true })
       .range(offset, offset + PAGE_SIZE - 1)
 
@@ -2113,18 +2124,26 @@ export async function importNotesBatch(
       ),
     ])
 
+    // Assign strictly increasing timestamps (<= now) in exact file order so
+    // Postgres batch INSERT never gives multiple imported notes identical created_at.
+    const baseMs = Date.now() - toInsert.length
+
     for (let i = 0; i < toInsert.length; i += IMPORT_INSERT_BATCH_SIZE) {
       const batch = toInsert.slice(i, i + IMPORT_INSERT_BATCH_SIZE)
-      const now = new Date()
+      const batchTimestamps = batch.map((_, idx) => {
+        const dt = new Date(baseMs + i + idx)
+        return { date: dt, iso: dt.toISOString() }
+      })
 
       const { data: insertedNotes, error: notesError } = await supabase
         .from('notes')
         .insert(
-          batch.map((item) => ({
+          batch.map((item, idx) => ({
             user_id: input.userId,
             note_type_id: input.noteType.id,
             fields: item.fields,
             tags: [],
+            created_at: batchTimestamps[idx].iso,
           })),
         )
         .select('id')
@@ -2141,21 +2160,29 @@ export async function importNotesBatch(
         ord: number
         fsrs_state: KiokuFsrsCard
         due: string
+        created_at: string
       }> = []
 
       for (let idx = 0; idx < insertedIds.length; idx += 1) {
         const noteId = insertedIds[idx]
         const ords = batch[idx]?.ords ?? [0]
+        const { date: noteDate, iso: noteIso } = batchTimestamps[idx]
         for (const ord of ords) {
           const tpl = getCardTemplateForOrd(input.noteType, ord)
           const { deckId } = resolveCardDeckId(tpl, input.deckId, validDeckIds)
+          const insertionOrder = insertionOrderByDeck.get(deckId)
+          const dueIso =
+            insertionOrder === 'random'
+              ? computeNewCardDueIso(noteDate, 'random')
+              : noteIso
           cardRows.push({
             user_id: input.userId,
             note_id: noteId,
             deck_id: deckId,
             ord,
-            fsrs_state: scheduler.newCard({ now }),
-            due: computeNewCardDueIso(now, insertionOrderByDeck.get(deckId)),
+            fsrs_state: scheduler.newCard({ now: noteDate }),
+            due: dueIso,
+            created_at: noteIso,
           })
         }
       }

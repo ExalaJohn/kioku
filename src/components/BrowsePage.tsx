@@ -447,7 +447,8 @@ export function BrowsePage({
         !isBuried &&
         dueMs !== null &&
         dueMs <= effectiveNowMs
-      const noteCreatedMs = parseTimestampMs(card.note.created_at || card.created_at)
+      const noteCreatedIso = card.note.created_at || card.created_at
+      const noteCreatedMs = parseTimestampMs(noteCreatedIso)
 
       return {
         card,
@@ -458,6 +459,7 @@ export function BrowsePage({
         isBuried,
         isDueNow,
         dueMs,
+        noteCreatedIso,
         noteCreatedMs,
         scheduleBadge,
       }
@@ -621,16 +623,19 @@ export function BrowsePage({
       return true
     })
 
-    // 5. Deterministic sorting (preserving sibling card grouping by `note_id`, `ord`)
-    const compareGroupedNoteAsc = (
+    // 5. Deterministic sorting:
+    //    Added (Oldest first): (note.created_at ?? card.created_at) ASC, card.ord ASC, card.id ASC
+    //    Added (Newest first): (note.created_at ?? card.created_at) DESC, card.ord ASC, card.id ASC
+    const compareCreatedAsc = (
       a: (typeof cardDisplayList)[number],
       b: (typeof cardDisplayList)[number],
     ): number => {
       if (a.noteCreatedMs !== b.noteCreatedMs) {
         return a.noteCreatedMs - b.noteCreatedMs
       }
-      const noteCmp = a.card.note_id.localeCompare(b.card.note_id)
-      if (noteCmp !== 0) return noteCmp
+      if (a.noteCreatedIso !== b.noteCreatedIso) {
+        return a.noteCreatedIso.localeCompare(b.noteCreatedIso)
+      }
       if (a.card.ord !== b.card.ord) return a.card.ord - b.card.ord
       return a.card.id.localeCompare(b.card.id)
     }
@@ -638,15 +643,16 @@ export function BrowsePage({
     const sorted = [...filtered]
     sorted.sort((a, b) => {
       if (sortMode === 'added-asc') {
-        return compareGroupedNoteAsc(a, b)
+        return compareCreatedAsc(a, b)
       }
 
       if (sortMode === 'added-desc') {
         if (a.noteCreatedMs !== b.noteCreatedMs) {
           return b.noteCreatedMs - a.noteCreatedMs
         }
-        const noteCmp = b.card.note_id.localeCompare(a.card.note_id)
-        if (noteCmp !== 0) return noteCmp
+        if (a.noteCreatedIso !== b.noteCreatedIso) {
+          return b.noteCreatedIso.localeCompare(a.noteCreatedIso)
+        }
         if (a.card.ord !== b.card.ord) return a.card.ord - b.card.ord
         return a.card.id.localeCompare(b.card.id)
       }
@@ -658,7 +664,7 @@ export function BrowsePage({
           { sensitivity: 'base' },
         )
         if (ntCmp !== 0) return ntCmp
-        return compareGroupedNoteAsc(a, b)
+        return compareCreatedAsc(a, b)
       }
 
       if (sortMode === 'due-asc') {
@@ -670,7 +676,7 @@ export function BrowsePage({
           const bDue = b.dueMs ?? Number.POSITIVE_INFINITY
           if (aDue !== bDue) return aDue - bDue
         }
-        return compareGroupedNoteAsc(a, b)
+        return compareCreatedAsc(a, b)
       }
 
       // 'state': New -> Learning -> Relearning -> Review
@@ -683,7 +689,7 @@ export function BrowsePage({
         const bDue = b.dueMs ?? Number.POSITIVE_INFINITY
         if (aDue !== bDue) return aDue - bDue
       }
-      return compareGroupedNoteAsc(a, b)
+      return compareCreatedAsc(a, b)
     })
 
     return sorted
@@ -1312,9 +1318,10 @@ export function BrowsePage({
       ) : (
         <>
           <div className="flex items-center justify-between px-0.5 text-[11px] text-text-muted">
-            <span>
-              {visibleEntries.length}{' '}
-              {visibleEntries.length === 1 ? 'card' : 'cards'}
+            <span className="tabular-nums">
+              {visibleEntries.length === allCards.length
+                ? `${visibleEntries.length} ${visibleEntries.length === 1 ? 'card' : 'cards'}`
+                : `${visibleEntries.length} of ${allCards.length} cards`}
             </span>
             <span className="hidden sm:inline">
               Click select · Shift+Click range · Ctrl+Click toggle · Ctrl+A all · Del delete
