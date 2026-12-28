@@ -1333,6 +1333,7 @@ export async function fetchBrowseCards(
         })()
 
   const results: CardWithNote[] = []
+  const seenCardIds = new Set<string>()
   let offset = 0
 
   while (true) {
@@ -1347,7 +1348,9 @@ export async function fetchBrowseCards(
       `,
       )
       .eq('user_id', userId)
-      .order('created_at', { ascending: false })
+      .order('created_at', { ascending: true })
+      .order('ord', { ascending: true })
+      .order('id', { ascending: true })
       .range(offset, offset + PAGE_SIZE - 1)
 
     if (filterDeckIds !== null) {
@@ -1362,6 +1365,10 @@ export async function fetchBrowseCards(
     const batch = data ?? []
     for (const rawRow of batch) {
       const row = rawRow as Record<string, unknown>
+      const cardId = String(row.id)
+      if (seenCardIds.has(cardId)) continue
+      seenCardIds.add(cardId)
+
       const noteRaw = unwrapSingleRelation(
         row.notes as Record<string, unknown> | Record<string, unknown>[] | null,
       )
@@ -1381,7 +1388,7 @@ export async function fetchBrowseCards(
       const ord = typeof row.ord === 'number' ? row.ord : 0
 
       results.push({
-        id: String(row.id),
+        id: cardId,
         user_id: String(row.user_id),
         note_id: String(row.note_id),
         deck_id: cardDeckId,
@@ -1524,6 +1531,7 @@ export async function fetchDueStudyCards(
       .or(`buried_until.is.null,buried_until.lte.${nowIso}`)
       .lt('due', nextRolloverIso)
       .order('due', { ascending: true })
+      .order('id', { ascending: true })
       .range(offset, offset + PAGE_SIZE - 1)
 
     if (error) {

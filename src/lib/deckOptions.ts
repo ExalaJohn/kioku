@@ -1,5 +1,5 @@
 import { State } from 'ts-fsrs'
-import { FSRS7_DEFAULT_WEIGHTS } from 'ts-fsrs/models/fsrs-7'
+import { FSRS6_DEFAULT_WEIGHTS } from 'ts-fsrs/models/fsrs-6'
 import {
   getAncestorDeckNames,
   getSubtreeDeckIds,
@@ -26,7 +26,7 @@ import type {
   ReviewSortOrder,
 } from '../types/kioku'
 
-export const FSRS7_EXPECTED_WEIGHT_COUNT = FSRS7_DEFAULT_WEIGHTS.length
+export const FSRS6_EXPECTED_WEIGHT_COUNT = FSRS6_DEFAULT_WEIGHTS.length
 
 export const EASY_DAY_KEYS: ReadonlyArray<{ key: EasyDayKey; label: string }> = [
   { key: 'mon', label: 'Monday' },
@@ -63,12 +63,12 @@ export const DEFAULT_PRESET_VALUES: DeckPresetValues = {
   new_cards_ignore_review_limit: false,
   limits_start_from_top: false,
 
-  // New Cards (blank = FSRS-7 native short-term scheduling)
-  learning_steps: '',
+  // New Cards
+  learning_steps: '1m 10m',
   insertion_order: 'sequential',
 
-  // Lapses (blank = FSRS-7 native short-term scheduling)
-  relearning_steps: '',
+  // Lapses
+  relearning_steps: '10m',
   leech_threshold: 8,
   leech_action: 'tag_only',
 
@@ -239,8 +239,8 @@ export function validateStepsInput(raw: string):
 }
 
 /**
- * Parses and validates comma- or whitespace-separated FSRS-7 parameters.
- * Empty input means use `ts-fsrs` FSRS-7 defaults (`null`).
+ * Parses and validates comma- or whitespace-separated FSRS-6 parameters (21 weights).
+ * Empty input means use Anki FSRS-6 defaults (`null`).
  */
 export function parseAndValidateFsrsParameters(raw: string):
   | { ok: true; weights: number[] | null }
@@ -264,10 +264,10 @@ export function parseAndValidateFsrsParameters(raw: string):
     parsed.push(num)
   }
 
-  if (parsed.length !== FSRS7_EXPECTED_WEIGHT_COUNT) {
+  if (parsed.length !== FSRS6_EXPECTED_WEIGHT_COUNT) {
     return {
       ok: false,
-      error: `Expected exactly ${FSRS7_EXPECTED_WEIGHT_COUNT} FSRS-7 weights (got ${parsed.length}). Leave empty to use defaults.`,
+      error: `Expected exactly ${FSRS6_EXPECTED_WEIGHT_COUNT} FSRS-6 weights (got ${parsed.length}). Leave empty to use defaults.`,
     }
   }
 
@@ -346,7 +346,10 @@ function normalizeAutoAdvance(raw: unknown): AutoAdvanceConfig {
 }
 
 function normalizeFsrsParamsArray(raw: unknown): number[] | null {
-  if (!Array.isArray(raw) || raw.length === 0) return null
+  if (!Array.isArray(raw) || raw.length !== FSRS6_EXPECTED_WEIGHT_COUNT) {
+    // Safely ignore/reset legacy FSRS-7 (34-weight) or malformed arrays so presets fall back to FSRS-6 defaults
+    return null
+  }
   const nums = raw.map((item) => Number(item))
   if (nums.some((n) => !Number.isFinite(n))) return null
   return nums

@@ -3,8 +3,8 @@ import type { QueueCounts } from '../lib/queueCounts'
 
 export type AppTab = 'decks' | 'browse' | 'add' | 'note-types'
 
-export type KiokuFsrsCard = DefaultSchedulerCard<'FSRS-7'>
-export type KiokuFsrsRevlog = DefaultSchedulerRevlog<'FSRS-7'>
+export type KiokuFsrsCard = DefaultSchedulerCard<'FSRS-6'>
+export type KiokuFsrsRevlog = DefaultSchedulerRevlog<'FSRS-6'>
 
 export type NoteTypeKind = 'standard' | 'cloze'
 

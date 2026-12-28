@@ -8,7 +8,8 @@ import {
   type MouseEvent,
   type TouchEvent,
 } from 'react'
-import { getNextFourAmLocal } from '../lib/cardRenderer'
+import { State } from 'ts-fsrs'
+import { formatInterval, getNextFourAmLocal } from '../lib/cardRenderer'
 import {
   bulkChangeCardsDeck,
   bulkSetCardsBuriedUntil,
@@ -51,17 +52,134 @@ function stripHtmlToPlainText(html: string): string {
   return (doc.body.textContent ?? '').replace(/\s+/g, ' ').trim()
 }
 
-function formatDueLabel(dueIso: string, nowMs: number): { text: string; isDue: boolean } {
-  const dueDate = new Date(dueIso)
-  if (Number.isNaN(dueDate.getTime())) {
-    return { text: 'Scheduled', isDue: false }
+type BrowseFsrsStateKind = 'new' | 'learning' | 'relearning' | 'review'
+
+interface BrowseCardScheduleBadge {
+  stateKind: BrowseFsrsStateKind
+  stateLabel: 'New' | 'Learning' | 'Relearning' | 'Review'
+  scheduleDetail: string | null
+  badgeClass: string
+}
+
+function isSameLocalCalendarDay(a: Date, b: Date): boolean {
+  return (
+    a.getFullYear() === b.getFullYear() &&
+    a.getMonth() === b.getMonth() &&
+    a.getDate() === b.getDate()
+  )
+}
+
+function formatLocalClockTime(date: Date): string {
+  return date.toLocaleTimeString(undefined, {
+    hour: 'numeric',
+    minute: '2-digit',
+  })
+}
+
+function formatShortLocalDate(date: Date, now: Date): string {
+  const daysApart = Math.abs(date.getTime() - now.getTime()) / 86_400_000
+  return date.toLocaleDateString(undefined, {
+    month: 'short',
+    day: 'numeric',
+    ...(daysApart > 300 ? { year: 'numeric' } : {}),
+  })
+}
+
+function resolveCardFsrsStateKind(card: CardWithNote): BrowseFsrsStateKind {
+  const fsrs = card.fsrs_state
+  if (fsrs.state === State.New) return 'new'
+  if (fsrs.state === State.Learning) return 'learning'
+  if (fsrs.state === State.Relearning) return 'relearning'
+  if (fsrs.state === State.Review) return 'review'
+  if (fsrs.scheduleStatus === 'new') return 'new'
+  if (fsrs.scheduleStatus === 'learning') return 'learning'
+  if (fsrs.scheduleStatus === 'review') return 'review'
+  return 'new'
+}
+
+function resolveCardDueDate(card: CardWithNote): Date | null {
+  const fromFsrs = card.fsrs_state.dueAt
+  if (fromFsrs instanceof Date && !Number.isNaN(fromFsrs.getTime())) {
+    return fromFsrs
   }
-  if (dueDate.getTime() <= nowMs) {
-    return { text: 'Due', isDue: true }
+  const parsed = new Date(card.due)
+  return Number.isNaN(parsed.getTime()) ? null : parsed
+}
+
+/**
+ * Formats an Anki-style state + next-show badge from the card's real hydrated
+ * FSRS state and due timestamp in the user's local timezone.
+ */
+function buildCardScheduleBadge(
+  card: CardWithNote,
+  nowMs: number,
+): BrowseCardScheduleBadge {
+  const stateKind = resolveCardFsrsStateKind(card)
+
+  if (stateKind === 'new') {
+    return {
+      stateKind: 'new',
+      stateLabel: 'New',
+      scheduleDetail: null,
+      badgeClass:
+        'border-queue-new/35 bg-queue-new/10 text-queue-new',
+    }
   }
+
+  const now = new Date(nowMs)
+  const dueDate = resolveCardDueDate(card)
+
+  if (stateKind === 'learning' || stateKind === 'relearning') {
+    const stateLabel = stateKind === 'learning' ? 'Learning' : 'Relearning'
+    const badgeClass =
+      'border-queue-learn/35 bg-queue-learn/10 text-queue-learn'
+
+    if (!dueDate) {
+      return { stateKind, stateLabel, scheduleDetail: null, badgeClass }
+    }
+
+    const clockStr = formatLocalClockTime(dueDate)
+    const timestampLabel = isSameLocalCalendarDay(dueDate, now)
+      ? clockStr
+      : `${formatShortLocalDate(dueDate, now)}, ${clockStr}`
+
+    const scheduleDetail =
+      dueDate.getTime() > nowMs
+        ? `in ${formatInterval(now, dueDate)} (${timestampLabel})`
+        : `Due now (${timestampLabel})`
+
+    return { stateKind, stateLabel, scheduleDetail, badgeClass }
+  }
+
+  // Review state
+  const badgeClass =
+    'border-queue-review/35 bg-queue-review/10 text-queue-review'
+
+  if (!dueDate) {
+    return {
+      stateKind: 'review',
+      stateLabel: 'Review',
+      scheduleDetail: null,
+      badgeClass,
+    }
+  }
+
+  const dateStr = formatShortLocalDate(dueDate, now)
+  if (dueDate.getTime() > nowMs) {
+    const clockStr = formatLocalClockTime(dueDate)
+    return {
+      stateKind: 'review',
+      stateLabel: 'Review',
+      scheduleDetail: `${dateStr}, ${clockStr} (in ${formatInterval(now, dueDate)})`,
+      badgeClass,
+    }
+  }
+
   return {
-    text: dueDate.toLocaleDateString(undefined, { month: 'short', day: 'numeric' }),
-    isDue: false,
+    stateKind: 'review',
+    stateLabel: 'Review',
+    scheduleDetail: `Due now (${dateStr})`,
+    badgeClass,
   }
 }
 
@@ -96,6 +214,7 @@ export function BrowsePage({
     loadedAtMs: number
     error: string | null
   } | null>(null)
+  const [clockTickMs, setClockTickMs] = useState<number>(0)
 
   const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set())
   const [anchorId, setAnchorId] = useState<string | null>(null)
@@ -128,8 +247,17 @@ export function BrowsePage({
   )
   const loadedAtMs =
     loadedState?.scopeKey === scopeKey ? loadedState.loadedAtMs : 0
+  const effectiveNowMs = Math.max(loadedAtMs, clockTickMs)
   const loadError =
     loadedState?.scopeKey === scopeKey ? loadedState.error : null
+
+  // Refresh relative countdown labels (`in 27m`, `Due now`) periodically while Browse stays open
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      setClockTickMs(Date.now())
+    }, 30_000)
+    return () => window.clearInterval(timer)
+  }, [])
 
   useEffect(() => {
     let cancelled = false
@@ -171,6 +299,7 @@ export function BrowsePage({
   }, [])
 
   const cardDisplayList = useMemo(() => {
+    const nowDate = new Date(effectiveNowMs)
     return allCards.map((card) => {
       const primaryField = card.noteTypeFields[0]
       const secondaryField = card.noteTypeFields[1]
@@ -180,7 +309,8 @@ export function BrowsePage({
       const secondaryText = secondaryField
         ? stripHtmlToPlainText(card.note.fields[secondaryField] ?? '')
         : ''
-      const isBuried = isCardBuried(card, new Date(loadedAtMs))
+      const isBuried = isCardBuried(card, nowDate)
+      const scheduleBadge = buildCardScheduleBadge(card, effectiveNowMs)
 
       return {
         card,
@@ -189,9 +319,10 @@ export function BrowsePage({
         primaryText,
         secondaryText,
         isBuried,
+        scheduleBadge,
       }
     })
-  }, [allCards, loadedAtMs])
+  }, [allCards, effectiveNowMs])
 
   const visibleEntries = useMemo(() => {
     const query = searchQuery.trim().toLowerCase()
@@ -204,6 +335,7 @@ export function BrowsePage({
         entry.card.deckName.toLowerCase().includes(query) ||
         entry.card.noteTypeName.toLowerCase().includes(query) ||
         entry.card.cardTypeName.toLowerCase().includes(query) ||
+        entry.scheduleBadge.stateKind === query ||
         (query === 'suspended' && entry.card.suspended) ||
         (query === 'buried' && entry.isBuried)
       )
@@ -610,7 +742,7 @@ export function BrowsePage({
           type="search"
           value={searchQuery}
           onChange={(e) => setSearchQuery(e.target.value)}
-          placeholder="Search cards, note types, or status (suspended, buried)…"
+          placeholder="Search cards, note types, or status (new, learning, review, suspended, buried)…"
           aria-label="Search cards"
           className="min-h-[44px] w-full rounded-md border border-border bg-bg px-3 text-sm text-text placeholder:text-text-muted/60 focus:border-accent focus:outline-none sm:min-h-[38px]"
         />
@@ -770,10 +902,16 @@ export function BrowsePage({
 
           <ul className="divide-y divide-border overflow-hidden rounded-md border border-border bg-surface select-none">
             {visibleEntries.map((entry, index) => {
-              const { card, primaryField, secondaryField, primaryText, secondaryText, isBuried } =
-                entry
+              const {
+                card,
+                primaryField,
+                secondaryField,
+                primaryText,
+                secondaryText,
+                isBuried,
+                scheduleBadge,
+              } = entry
               const isSelected = selectedIds.has(card.id)
-              const due = formatDueLabel(card.due, loadedAtMs)
 
               return (
                 <li
@@ -816,19 +954,22 @@ export function BrowsePage({
                           <span className="rounded-xs border border-border bg-surface-subtle px-1.5 py-0.5 font-medium text-text-muted">
                             {card.noteTypeName} · {card.cardTypeName}
                           </span>
-                          {card.suspended ? (
-                            <span className="font-medium text-stamp">Suspended</span>
-                          ) : isBuried ? (
-                            <span className="font-medium text-rating-hard">Buried</span>
-                          ) : (
-                            <span
-                              className={
-                                due.isDue
-                                  ? 'font-medium text-accent'
-                                  : 'text-text-muted'
-                              }
-                            >
-                              {due.text}
+                          <span
+                            className={`rounded-xs border px-1.5 py-0.5 font-medium tabular-nums ${scheduleBadge.badgeClass}`}
+                          >
+                            {scheduleBadge.stateLabel}
+                            {scheduleBadge.scheduleDetail
+                              ? ` · ${scheduleBadge.scheduleDetail}`
+                              : ''}
+                          </span>
+                          {card.suspended && (
+                            <span className="rounded-xs border border-stamp/35 bg-stamp/10 px-1.5 py-0.5 font-medium text-stamp">
+                              Suspended
+                            </span>
+                          )}
+                          {isBuried && (
+                            <span className="rounded-xs border border-rating-hard/40 bg-rating-hard/10 px-1.5 py-0.5 font-medium text-rating-hard">
+                              Buried
                             </span>
                           )}
                         </div>

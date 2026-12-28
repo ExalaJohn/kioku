@@ -19,7 +19,7 @@ import {
   fetchDeckDailyOverride,
   fetchDeckPresets,
   formatFsrsParameters,
-  FSRS7_EXPECTED_WEIGHT_COUNT,
+  FSRS6_EXPECTED_WEIGHT_COUNT,
   getLocalStudyDateString,
   parseAndValidateFsrsParameters,
   renameDeckPreset,
@@ -1460,7 +1460,7 @@ export function DeckOptionsModal({
                       onChange={(e) =>
                         updateValue('learning_steps', e.target.value)
                       }
-                      placeholder="FSRS-7 automatic (blank)"
+                      placeholder="e.g. 1m 10m"
                       className={`min-h-[40px] w-full rounded-md border bg-bg px-3 font-mono text-sm text-text placeholder:font-sans placeholder:text-text-muted/60 focus:outline-none sm:min-h-[36px] ${
                         learningStepsValidation.ok
                           ? 'border-border focus:border-accent'
@@ -1469,9 +1469,7 @@ export function DeckOptionsModal({
                     />
                     {learningStepsValidation.ok ? (
                       <p className="text-[11px] leading-relaxed text-text-muted">
-                        Leave blank for FSRS-7 automatic short-term scheduling
-                        (recommended). Enter custom steps like 1m 10m only to
-                        override.
+                        Space-separated steps under 1 day (e.g. 1m 10m).
                       </p>
                     ) : (
                       <p className="text-xs text-stamp">
@@ -1552,7 +1550,7 @@ export function DeckOptionsModal({
                       onChange={(e) =>
                         updateValue('relearning_steps', e.target.value)
                       }
-                      placeholder="FSRS-7 automatic (blank)"
+                      placeholder="e.g. 10m"
                       className={`min-h-[40px] w-full rounded-md border bg-bg px-3 font-mono text-sm text-text placeholder:font-sans placeholder:text-text-muted/60 focus:outline-none sm:min-h-[36px] ${
                         relearningStepsValidation.ok
                           ? 'border-border focus:border-accent'
@@ -1561,9 +1559,7 @@ export function DeckOptionsModal({
                     />
                     {relearningStepsValidation.ok ? (
                       <p className="text-[11px] leading-relaxed text-text-muted">
-                        Leave blank for FSRS-7 automatic short-term scheduling
-                        (recommended). Enter custom steps like 1m 10m only to
-                        override.
+                        Space-separated steps under 1 day (e.g. 10m).
                       </p>
                     ) : (
                       <p className="text-xs text-stamp">
@@ -1892,7 +1888,7 @@ export function DeckOptionsModal({
                 </SectionCard>
 
                 {/* 5. FSRS */}
-                <SectionCard title="FSRS" subtitle="FSRS-7">
+                <SectionCard title="FSRS" subtitle="FSRS-6">
                   {/* Desired retention (Preset | This deck) */}
                   <div className="space-y-2">
                     <div className="flex flex-wrap items-center justify-between gap-2">
@@ -2054,7 +2050,7 @@ export function DeckOptionsModal({
                         setFsrsText(e.target.value)
                         setSaveError(null)
                       }}
-                      placeholder={`Leave empty to use ts-fsrs FSRS-7 defaults (${FSRS7_EXPECTED_WEIGHT_COUNT} weights)`}
+                      placeholder={`Leave empty to use Anki FSRS-6 defaults (${FSRS6_EXPECTED_WEIGHT_COUNT} weights)`}
                       className={`w-full rounded-md border bg-bg p-2.5 font-mono text-xs leading-relaxed text-text placeholder:font-sans placeholder:text-text-muted/60 focus:outline-none ${
                         fsrsParamsValidation.ok
                           ? 'border-border focus:border-accent'
@@ -2222,7 +2218,7 @@ export function DeckOptionsModal({
                             >
                               <div className="flex flex-wrap items-center justify-between gap-2">
                                 <span className="font-medium text-text">
-                                  Optimized FSRS-7 parameters ready
+                                  Optimized FSRS-6 parameters ready
                                 </span>
                                 <span className="rounded-sm border border-accent/35 bg-accent/10 px-1.5 py-0.5 text-[11px] font-medium text-accent">
                                   Click Save to apply

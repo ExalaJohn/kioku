@@ -6,11 +6,11 @@ import {
   type ComputeParametersOptions,
 } from '@open-spaced-repetition/binding'
 import { createClient } from '@supabase/supabase-js'
-import { FSRS7_DEFAULT_WEIGHTS } from 'ts-fsrs/models/fsrs-7'
+import { FSRS6_DEFAULT_WEIGHTS } from 'ts-fsrs/models/fsrs-6'
 
 export const maxDuration = 60
 
-const FSRS7_WEIGHT_COUNT = FSRS7_DEFAULT_WEIGHTS.length
+const FSRS6_WEIGHT_COUNT = FSRS6_DEFAULT_WEIGHTS.length
 const MIN_TRAINING_ITEMS = 100
 const PAGE_SIZE = 1000
 const CARD_IN_BATCH_THRESHOLD = 150
@@ -586,7 +586,7 @@ export async function POST(request: Request): Promise<Response> {
       revlogOffset += PAGE_SIZE
     }
 
-    // 6. Convert revlog history to FSRS-7 training items via binding CSV converter
+    // 6. Convert revlog history to FSRS-6 training items via binding CSV converter
     const normalizedReviews: Array<{
       cardId: string
       timestampMs: number
@@ -645,7 +645,7 @@ export async function POST(request: Request): Promise<Response> {
         status: 'insufficient_data',
         reviewCount: validReviewCount,
         itemCount: 0,
-        message: `Found ${validReviewCount} valid ${validReviewCount === 1 ? 'review' : 'reviews'}. At least ${MIN_TRAINING_ITEMS} training items are required to optimize FSRS-7 parameters.`,
+        message: `Found ${validReviewCount} valid ${validReviewCount === 1 ? 'review' : 'reviews'}. At least ${MIN_TRAINING_ITEMS} training items are required to optimize FSRS-6 parameters.`,
       }
       return jsonResponse(insufficientResponse, 200)
     }
@@ -655,7 +655,7 @@ export async function POST(request: Request): Promise<Response> {
       csvBytes,
       nextDayStartsAt,
       timezone,
-      'FSRS-7',
+      'FSRS-6',
     )
 
     if (items.length < MIN_TRAINING_ITEMS) {
@@ -663,17 +663,14 @@ export async function POST(request: Request): Promise<Response> {
         status: 'insufficient_data',
         reviewCount: validReviewCount,
         itemCount: items.length,
-        message: `Found ${validReviewCount} reviews (${items.length} training items). At least ${MIN_TRAINING_ITEMS} training items are required to optimize FSRS-7 parameters.`,
+        message: `Found ${validReviewCount} reviews (${items.length} training items). At least ${MIN_TRAINING_ITEMS} training items are required to optimize FSRS-6 parameters.`,
       }
       return jsonResponse(insufficientResponse, 200)
     }
 
-    // 7. Compute optimal FSRS-7 parameters
-    // Note: FSRS-7 always uses its intrinsic short-term trace and ignores `false`,
-    // but @open-spaced-repetition/binding@0.6.3's NAPI struct requires the boolean
-    // property (`Missing field enableShortTerm` at runtime if omitted).
+    // 7. Compute optimal FSRS-6 parameters (21 weights, short-term enabled)
     const trainOptions: ComputeParametersOptions = {
-      modelVersion: 'FSRS-7',
+      modelVersion: 'FSRS-6',
       cardIds,
       enableShortTerm: true,
       ...(numRelearningSteps !== undefined ? { numRelearningSteps } : {}),
@@ -699,12 +696,12 @@ export async function POST(request: Request): Promise<Response> {
 
     if (
       !Array.isArray(parameters) ||
-      parameters.length !== FSRS7_WEIGHT_COUNT ||
+      parameters.length !== FSRS6_WEIGHT_COUNT ||
       !parameters.every((w) => Number.isFinite(w))
     ) {
       return jsonResponse(
         {
-          error: `Optimizer produced invalid FSRS-7 weights (expected ${FSRS7_WEIGHT_COUNT} finite numbers).`,
+          error: `Optimizer produced invalid FSRS-6 weights (expected ${FSRS6_WEIGHT_COUNT} finite numbers).`,
         },
         500,
       )
@@ -719,7 +716,7 @@ export async function POST(request: Request): Promise<Response> {
       const [cvEval, defaultEval, optimizedEval] = await Promise.all([
         evaluateWithTimeSeriesSplits(items, trainOptions),
         Promise.resolve(
-          new FSRSBinding(FSRS7_DEFAULT_WEIGHTS).evaluate(items, cardIds),
+          new FSRSBinding(FSRS6_DEFAULT_WEIGHTS).evaluate(items, cardIds),
         ),
         Promise.resolve(new FSRSBinding(parameters).evaluate(items, cardIds)),
       ])

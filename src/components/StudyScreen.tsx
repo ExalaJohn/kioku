@@ -399,7 +399,7 @@ export function StudyScreen({
     [queue, countsAnchor, studyDate],
   )
 
-  // Initial session load: resolve options, daily limits, per-deck FSRS-7 schedulers, and build ordered queue
+  // Initial session load: resolve options, daily limits, per-deck FSRS-6 schedulers, and build ordered queue
   useEffect(() => {
     let cancelled = false
     const now = new Date()
@@ -421,7 +421,7 @@ export function StudyScreen({
         const resolvedOptsMap =
           resolvedCtx?.optionsByDeckId ?? new Map<string, ResolvedDeckOptions>()
 
-        // Build per-deck FSRS-7 schedulers for every deck in this subtree
+        // Build per-deck FSRS-6 schedulers for every deck in this subtree
         const schedMap = new Map<string, KiokuScheduler>()
         const deckIdsNeeded = new Set<string>([
           deck.id,

@@ -1,9 +1,9 @@
 import { State } from 'ts-fsrs'
 import {
-  FSRS7_DEFAULT_WEIGHTS,
-  FSRS7_MODEL_BOUNDS,
-  FSRS7Algorithm,
-} from 'ts-fsrs/models/fsrs-7'
+  FSRS6_DEFAULT_WEIGHTS,
+  FSRS6_MODEL_BOUNDS,
+  FSRS6Algorithm,
+} from 'ts-fsrs/models/fsrs-6'
 import {
   applyEasyDaysPostPass,
   hydrateFsrsCard,
@@ -30,7 +30,7 @@ export interface FsrsOptimizeHealthMetrics {
 export interface FsrsOptimizeHealthResult {
   /** Out-of-sample cross-validation metrics from `evaluateWithTimeSeriesSplits`. */
   timeSeriesCv: FsrsOptimizeHealthMetrics
-  /** Direct evaluation of Default vs Optimized FSRS-7 weight vectors via `FSRSBinding.evaluate`. */
+  /** Direct evaluation of Default vs Optimized FSRS-6 weight vectors via `FSRSBinding.evaluate`. */
   comparison: {
     defaultMetrics: FsrsOptimizeHealthMetrics
     optimizedMetrics: FsrsOptimizeHealthMetrics
@@ -150,7 +150,7 @@ export async function optimizePresetViaApi(
   if (
     rec.status === 'ok' &&
     Array.isArray(rec.parameters) &&
-    rec.parameters.length === FSRS7_DEFAULT_WEIGHTS.length &&
+    rec.parameters.length === FSRS6_DEFAULT_WEIGHTS.length &&
     rec.parameters.every((v) => typeof v === 'number' && Number.isFinite(v))
   ) {
     const rawHealth =
@@ -272,9 +272,8 @@ export function detectSchedulingChanges(input: {
 /**
  * Recomputes next interval and `due` date from `lastReviewAt` for all
  * Review-state (non-new, non-suspended, non-intraday-learning) cards in the
- * affected deck(s) using their existing FSRS-7 memory state (`stability`,
- * `stabilityFast`, `difficulty`) without altering memory state or inserting
- * any `revlog` rows.
+ * affected deck(s) using their existing FSRS-6 memory state (`stability`,
+ * `difficulty`) without altering memory state or inserting any `revlog` rows.
  */
 export async function rescheduleReviewCardsForDecks(
   input: RescheduleCardsInput,
@@ -289,16 +288,16 @@ export async function rescheduleReviewCardsForDecks(
 
   const weights =
     input.presetValues.fsrs_params &&
-    input.presetValues.fsrs_params.length === FSRS7_DEFAULT_WEIGHTS.length &&
+    input.presetValues.fsrs_params.length === FSRS6_DEFAULT_WEIGHTS.length &&
     input.presetValues.fsrs_params.every((w) => Number.isFinite(w))
       ? [...input.presetValues.fsrs_params]
-      : [...FSRS7_DEFAULT_WEIGHTS]
+      : [...FSRS6_DEFAULT_WEIGHTS]
 
   const maxInterval = Math.max(
     1,
     Math.min(36500, Math.round(input.presetValues.max_interval)),
   )
-  const algorithm = new FSRS7Algorithm(weights, FSRS7_MODEL_BOUNDS)
+  const algorithm = new FSRS6Algorithm(weights, true, FSRS6_MODEL_BOUNDS)
 
   const rawRowsToUpdate: Array<Record<string, unknown>> = []
   let scannedReviewCards = 0
@@ -370,19 +369,8 @@ export async function rescheduleReviewCardsForDecks(
         ),
       )
 
-      const stabilityFast =
-        typeof fsrsCard.stabilityFast === 'number' &&
-        Number.isFinite(fsrsCard.stabilityFast) &&
-        fsrsCard.stabilityFast > 0
-          ? fsrsCard.stabilityFast
-          : fsrsCard.stability
-
       const rawInterval = algorithm.next_interval(
-        {
-          stability: fsrsCard.stability,
-          stabilityFast,
-          difficulty: fsrsCard.difficulty,
-        },
+        fsrsCard.stability,
         effectiveRetention,
       )
 

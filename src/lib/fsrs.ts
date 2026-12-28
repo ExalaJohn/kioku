@@ -8,17 +8,17 @@ import {
   type ScheduleResult,
   type StepUnit,
 } from 'ts-fsrs'
-import { FSRS7_DEFAULT_WEIGHTS } from 'ts-fsrs/models/fsrs-7'
+import { FSRS6_DEFAULT_WEIGHTS } from 'ts-fsrs/models/fsrs-6'
 import type { EasyDayKey, EasyDaysMap } from '../types/kioku'
 
-export type KiokuScheduler = Awaited<ReturnType<typeof DefaultScheduler<'FSRS-7'>>>
+export type KiokuScheduler = Awaited<ReturnType<typeof DefaultScheduler<'FSRS-6'>>>
 export type KiokuPreviewItem = PreviewItem<
-  DefaultSchedulerCard<'FSRS-7'>,
-  DefaultSchedulerRevlog<'FSRS-7'>
+  DefaultSchedulerCard<'FSRS-6'>,
+  DefaultSchedulerRevlog<'FSRS-6'>
 >
 export type KiokuScheduleResult = ScheduleResult<
-  DefaultSchedulerCard<'FSRS-7'>,
-  DefaultSchedulerRevlog<'FSRS-7'>
+  DefaultSchedulerCard<'FSRS-6'>,
+  DefaultSchedulerRevlog<'FSRS-6'>
 >
 
 export interface FsrsSchedulerOptionsInput {
@@ -75,18 +75,19 @@ export function parseStepsForTsFsrs(raw: string): StepUnit[] {
 }
 
 /**
- * Lazily initializes and caches a singleton ts-fsrs v6 DefaultScheduler (FSRS-7)
- * using FSRS-7's native short-term scheduling (blank learning/relearning steps,
- * `desiredRetention: 0.9`, `enableShortTerm: true`).
+ * Lazily initializes and caches a singleton ts-fsrs v6 DefaultScheduler (FSRS-6)
+ * aligned with Anki's exact FSRS-6 defaults (`1m 10m` learning steps, `10m`
+ * relearning step, `desiredRetention: 0.9`, `enableShortTerm: true`,
+ * `allowModelOverride: false`).
  */
 export function getFsrsScheduler(): Promise<KiokuScheduler> {
   if (!schedulerPromise) {
     schedulerPromise = DefaultScheduler({
-      version: 'FSRS-7',
+      version: 'FSRS-6',
       desiredRetention: 0.9,
       maximumInterval: 36500,
-      learningSteps: [],
-      relearningSteps: [],
+      learningSteps: ['1m', '10m'],
+      relearningSteps: ['10m'],
       enableShortTerm: true,
       allowModelOverride: false,
     }).catch((error: unknown) => {
@@ -98,16 +99,12 @@ export function getFsrsScheduler(): Promise<KiokuScheduler> {
 }
 
 /**
- * Builds and caches a `ts-fsrs` FSRS-7 scheduler configured with the card's
+ * Builds and caches a `ts-fsrs` FSRS-6 scheduler configured with the card's
  * resolved deck options (`desiredRetention`, `maximumInterval`, `weights`,
  * `learningSteps`, `relearningSteps`).
  *
- * Always sets `enableShortTerm: true` and `allowModelOverride: false`:
- * - When `learningSteps` / `relearningSteps` are configured (e.g. `['1m', '10m']`),
- *   ts-fsrs strictly follows every step (`New -> Good` advances to `10m`, step 1)
- *   instead of letting FSRS-7 override and skip steps straight to Review.
- * - When `learningSteps` or `relearningSteps` is empty (`[]`), ts-fsrs sees
- *   `hasSteps === false` and delegates directly to FSRS-7's model interval.
+ * Legacy 34-weight FSRS-7 parameter arrays are ignored so the scheduler safely
+ * falls back to FSRS-6's 21 default weights unless a valid 21-weight array is provided.
  */
 export function getSchedulerForOptions(
   options: FsrsSchedulerOptionsInput,
@@ -118,12 +115,13 @@ export function getSchedulerForOptions(
   const relearningSteps = parseStepsForTsFsrs(options.relearning_steps)
   const validWeights =
     options.fsrs_params &&
-    options.fsrs_params.length === FSRS7_DEFAULT_WEIGHTS.length &&
+    options.fsrs_params.length === FSRS6_DEFAULT_WEIGHTS.length &&
     options.fsrs_params.every((w) => Number.isFinite(w))
       ? [...options.fsrs_params]
       : undefined
 
   const cacheKey = JSON.stringify({
+    v: 'FSRS-6',
     r: desiredRetention,
     m: maximumInterval,
     ls: learningSteps,
@@ -135,7 +133,7 @@ export function getSchedulerForOptions(
   if (existing) return existing
 
   const created = DefaultScheduler({
-    version: 'FSRS-7',
+    version: 'FSRS-6',
     desiredRetention,
     maximumInterval,
     learningSteps,
@@ -153,22 +151,22 @@ export function getSchedulerForOptions(
 }
 
 /**
- * Creates a brand-new FSRS card state at `now` using the singleton scheduler.
+ * Creates a brand-new FSRS-6 card state at `now` using the singleton scheduler.
  */
 export async function createNewFsrsCard(
   now: Date = new Date(),
-): Promise<DefaultSchedulerCard<'FSRS-7'>> {
+): Promise<DefaultSchedulerCard<'FSRS-6'>> {
   const scheduler = await getFsrsScheduler()
   return scheduler.newCard({ now })
 }
 
 /**
- * Computes current retrievability (0..1) via `ts-fsrs` FSRS-7 forgetting curve.
+ * Computes current retrievability (0..1) via `ts-fsrs` FSRS-6 forgetting curve.
  * Returns 0 for New cards or cards with no prior review.
  */
 export function computeCardRetrievability(
   scheduler: KiokuScheduler,
-  card: DefaultSchedulerCard<'FSRS-7'>,
+  card: DefaultSchedulerCard<'FSRS-6'>,
   now: Date = new Date(),
 ): number {
   if (card.state === State.New || !card.lastReviewAt) {
@@ -215,12 +213,12 @@ function areEasyDaysAllEqual(easyDays: EasyDaysMap): boolean {
  *   by distance to the original target interval (and lighter existing review load).
  */
 export function applyEasyDaysPostPass(
-  card: DefaultSchedulerCard<'FSRS-7'>,
+  card: DefaultSchedulerCard<'FSRS-6'>,
   now: Date,
   easyDays: EasyDaysMap | undefined,
   maxInterval: number,
   reviewLoadByDate?: ReadonlyMap<string, number>,
-): DefaultSchedulerCard<'FSRS-7'> {
+): DefaultSchedulerCard<'FSRS-6'> {
   if (!easyDays || card.state !== State.Review || areEasyDaysAllEqual(easyDays)) {
     return card
   }
@@ -282,17 +280,16 @@ export function applyEasyDaysPostPass(
 }
 
 /**
- * Enforces a 1-minute (`60s`) minimum floor on FSRS-7 native intraday intervals
- * (when learning/relearning steps are left blank) so repeated `Again` presses or
- * high desired retention never schedule a card in `1s`/`5s`.
+ * Harmless 1-minute (`60s`) fallback floor when a user explicitly clears
+ * learning/relearning steps and an intraday interval would fall below 60s.
  */
 export function applyMinIntradayFloor(
-  card: DefaultSchedulerCard<'FSRS-7'>,
+  card: DefaultSchedulerCard<'FSRS-6'>,
   now: Date,
   options?: Partial<
     Pick<FsrsSchedulerOptionsInput, 'learning_steps' | 'relearning_steps'>
   >,
-): DefaultSchedulerCard<'FSRS-7'> {
+): DefaultSchedulerCard<'FSRS-6'> {
   const diffMs = card.dueAt.getTime() - now.getTime()
   if (diffMs >= MIN_INTRADAY_INTERVAL_MS) {
     return card
@@ -324,13 +321,13 @@ export function applyMinIntradayFloor(
 }
 
 /**
- * Runs `scheduler.preview`, enforces the 1-minute intraday floor for blank-step
- * FSRS-7 native intervals, and applies the Easy Days post-pass so rating button
- * intervals match the exact scheduled intervals.
+ * Runs `scheduler.preview`, applies the blank-step intraday floor if needed,
+ * and applies the Easy Days post-pass so rating button intervals match the
+ * exact scheduled intervals.
  */
 export function previewCardWithOptions(
   scheduler: KiokuScheduler,
-  card: DefaultSchedulerCard<'FSRS-7'>,
+  card: DefaultSchedulerCard<'FSRS-6'>,
   now: Date,
   options: Pick<FsrsSchedulerOptionsInput, 'easy_days' | 'max_interval'> &
     Partial<
@@ -352,12 +349,12 @@ export function previewCardWithOptions(
 }
 
 /**
- * Runs `scheduler.review`, enforces the 1-minute intraday floor for blank-step
- * FSRS-7 native intervals, and applies the Easy Days post-pass to the resulting card.
+ * Runs `scheduler.review`, applies the blank-step intraday floor if needed,
+ * and applies the Easy Days post-pass to the resulting card.
  */
 export function reviewCardWithOptions(
   scheduler: KiokuScheduler,
-  card: DefaultSchedulerCard<'FSRS-7'>,
+  card: DefaultSchedulerCard<'FSRS-6'>,
   grade: Grade,
   now: Date,
   options: Pick<FsrsSchedulerOptionsInput, 'easy_days' | 'max_interval'> &
@@ -412,7 +409,7 @@ function parseOptionalDate(value: unknown, fieldName: string): Date | null {
  * `learningStep` when reading `fsrs_state` from Supabase JSONB before passing
  * the card into `ts-fsrs`.
  */
-export function hydrateFsrsCard(raw: unknown): DefaultSchedulerCard<'FSRS-7'> {
+export function hydrateFsrsCard(raw: unknown): DefaultSchedulerCard<'FSRS-6'> {
   if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
     throw new Error('Invalid fsrs_state payload: expected an object')
   }
@@ -428,7 +425,7 @@ export function hydrateFsrsCard(raw: unknown): DefaultSchedulerCard<'FSRS-7'> {
       : 0
 
   return {
-    ...(record as unknown as DefaultSchedulerCard<'FSRS-7'>),
+    ...(record as unknown as DefaultSchedulerCard<'FSRS-6'>),
     dueAt,
     lastReviewAt,
     learningStep,
@@ -439,7 +436,7 @@ export function hydrateFsrsCard(raw: unknown): DefaultSchedulerCard<'FSRS-7'> {
  * Safely hydrates Date fields (`dueAt`, `lastReviewAt`, `reviewTime`) when reading
  * a serialized FSRS revlog entry back from JSONB (e.g. for `scheduler.rollback`).
  */
-export function hydrateFsrsRevlog(raw: unknown): DefaultSchedulerRevlog<'FSRS-7'> {
+export function hydrateFsrsRevlog(raw: unknown): DefaultSchedulerRevlog<'FSRS-6'> {
   if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
     throw new Error('Invalid fsrs revlog payload: expected an object')
   }
@@ -450,7 +447,7 @@ export function hydrateFsrsRevlog(raw: unknown): DefaultSchedulerRevlog<'FSRS-7'
   const reviewTime = parseRequiredDate(record.reviewTime, 'reviewTime')
 
   return {
-    ...(record as unknown as DefaultSchedulerRevlog<'FSRS-7'>),
+    ...(record as unknown as DefaultSchedulerRevlog<'FSRS-6'>),
     dueAt,
     lastReviewAt,
     reviewTime,
