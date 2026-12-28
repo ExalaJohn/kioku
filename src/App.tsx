@@ -36,6 +36,8 @@ import { useTheme } from './lib/theme'
 import {
   fetchUserSettings,
   readCachedSimpleGradingMode,
+  readTouchGesturesEnabled,
+  writeTouchGesturesEnabled,
 } from './lib/userSettings'
 import type {
   AppTab,
@@ -165,6 +167,17 @@ function AuthenticatedApp({
   const [showSettingsModal, setShowSettingsModal] = useState(false)
   const [simpleGradingMode, setSimpleGradingMode] = useState<boolean>(() =>
     readCachedSimpleGradingMode(userId),
+  )
+  const [touchGesturesEnabled, setTouchGesturesEnabled] = useState<boolean>(
+    () => readTouchGesturesEnabled(userId),
+  )
+
+  const handleTouchGesturesEnabledChange = useCallback(
+    (enabled: boolean) => {
+      setTouchGesturesEnabled(enabled)
+      writeTouchGesturesEnabled(userId, enabled)
+    },
+    [userId],
   )
   const [showBackupsModal, setShowBackupsModal] = useState<boolean>(() =>
     hasPendingDriveCallback(),
@@ -387,6 +400,8 @@ function AuthenticatedApp({
           userFonts={userFonts}
           isDark={isDark}
           simpleGradingMode={simpleGradingMode}
+          touchGesturesEnabled={touchGesturesEnabled}
+          onTouchGesturesEnabledChange={handleTouchGesturesEnabledChange}
           onToggleTheme={onToggleTheme}
           onExit={handleExitStudy}
           onNotify={showToast}
@@ -396,6 +411,8 @@ function AuthenticatedApp({
           userId={userId}
           simpleGradingMode={simpleGradingMode}
           onSimpleGradingModeChange={setSimpleGradingMode}
+          touchGesturesEnabled={touchGesturesEnabled}
+          onTouchGesturesEnabledChange={handleTouchGesturesEnabledChange}
           onClose={() => setShowSettingsModal(false)}
           onNotify={showToast}
         />
@@ -551,6 +568,8 @@ function AuthenticatedApp({
           userId={userId}
           simpleGradingMode={simpleGradingMode}
           onSimpleGradingModeChange={setSimpleGradingMode}
+          touchGesturesEnabled={touchGesturesEnabled}
+          onTouchGesturesEnabledChange={handleTouchGesturesEnabledChange}
           onClose={() => setShowSettingsModal(false)}
           onNotify={showToast}
         />

@@ -4,6 +4,7 @@ import {
   useMemo,
   useRef,
   useState,
+  type MouseEvent as ReactMouseEvent,
   type TouchEvent,
 } from 'react'
 import { Rating, State, type Grade } from 'ts-fsrs'
@@ -57,7 +58,27 @@ import {
   computeQueueCounts,
   getStudyDayWindow,
 } from '../lib/queueCounts'
-import { buildStudyQueue, pickNextReadyCardIndex } from '../lib/studyQueue'
+import {
+  buildStudyQueue,
+  pickNextReadyCardIndex,
+} from '../lib/studyQueue'
+import {
+  computeVisualDragOffset,
+  EDGE_DEADZONE_PX,
+  hasActiveTextSelection,
+  isEditableActiveElement,
+  isEditableTouchTarget,
+  isInteractiveTouchTarget,
+  SWIPE_DIRECTION_RATIO,
+  SWIPE_LOCK_SLOP_PX,
+  SWIPE_THRESHOLD_PX,
+  TAP_MAX_DISTANCE_PX,
+  TAP_MAX_DURATION_MS,
+  TWO_FINGER_MAX_DISTANCE_PX,
+  TWO_FINGER_MAX_DURATION_MS,
+  useIsTouchPrimary,
+  type StudyGesture,
+} from '../lib/touchGestures'
 import type {
   DeckWithCounts,
   StudyCard,
@@ -65,6 +86,7 @@ import type {
   UndoReviewSnapshot,
   UserFont,
 } from '../types/kioku'
+import { ControlsGuideModal } from './ControlsGuideModal'
 import { QueueCounters } from './QueueCounters'
 import { ThemeToggle } from './ThemeToggle'
 
@@ -75,6 +97,8 @@ interface StudyScreenProps {
   userFonts: UserFont[]
   isDark: boolean
   simpleGradingMode: boolean
+  touchGesturesEnabled: boolean
+  onTouchGesturesEnabledChange: (enabled: boolean) => void
   onToggleTheme: () => void
   onExit: () => void
   onNotify: (text: string, tone?: 'success' | 'info') => void
@@ -82,14 +106,40 @@ interface StudyScreenProps {
 
 type PreviewIntervals = Record<Grade, string>
 
-interface SwipeHint {
-  label: string
-  toneClass: string
+interface DragFeedbackState {
+  scope: string
+  dx: number
+  thresholdMet: boolean
+  active: boolean
 }
 
-const SWIPE_THRESHOLD_PX = 56
-const TAP_MAX_DISTANCE_PX = 12
-const TAP_MAX_DURATION_MS = 350
+const IDLE_DRAG_FEEDBACK: DragFeedbackState = {
+  scope: '',
+  dx: 0,
+  thresholdMet: false,
+  active: false,
+}
+
+interface OuterSingleTouchState {
+  id: number
+  startX: number
+  startY: number
+  startTime: number
+  interactive: boolean
+  editable: boolean
+  editableFocusedAtStart: boolean
+  hadSelectionAtStart: boolean
+  inDeadzone: boolean
+  axisLock: 'horizontal' | 'vertical' | null
+  maxDist: number
+}
+
+interface OuterTwoFingerTouchState {
+  startTime: number
+  starts: Map<number, { x: number; y: number }>
+  maxTouches: number
+  invalid: boolean
+}
 
 const ALL_RATING_BUTTONS: ReadonlyArray<{
   command: 'rate-again' | 'rate-hard' | 'rate-good' | 'rate-easy'
@@ -179,60 +229,6 @@ function shouldTriggerLeech(lapses: number, threshold: number): boolean {
   return (lapses - threshold) % step === 0
 }
 
-function computeSwipeCommand(
-  dx: number,
-  dy: number,
-  isFlipped: boolean,
-  canUndo: boolean,
-  simpleGradingMode: boolean,
-): { command: StudyCommand; hint: SwipeHint } | null {
-  const absX = Math.abs(dx)
-  const absY = Math.abs(dy)
-
-  if (absX >= SWIPE_THRESHOLD_PX && absX > absY * 1.25) {
-    if (!isFlipped) return null
-    if (dx < 0) {
-      return {
-        command: 'rate-again',
-        hint: {
-          label: '← Again',
-          toneClass: 'border-rating-again/50 text-rating-again',
-        },
-      }
-    }
-    return {
-      command: 'rate-good',
-      hint: {
-        label: 'Good →',
-        toneClass: 'border-rating-good/50 text-rating-good',
-      },
-    }
-  }
-
-  if (absY >= SWIPE_THRESHOLD_PX && absY > absX * 1.25) {
-    if (dy < 0) {
-      if (!isFlipped || simpleGradingMode) return null
-      return {
-        command: 'rate-easy',
-        hint: {
-          label: '↑ Easy',
-          toneClass: 'border-rating-easy/50 text-rating-easy',
-        },
-      }
-    }
-    if (!canUndo) return null
-    return {
-      command: 'undo',
-      hint: {
-        label: '↓ Undo',
-        toneClass: 'border-border text-text',
-      },
-    }
-  }
-
-  return null
-}
-
 interface ResolvedCardMediaState {
   cardId: string
   frontHtml: string
@@ -299,10 +295,13 @@ export function StudyScreen({
   userFonts,
   isDark,
   simpleGradingMode,
+  touchGesturesEnabled,
+  onTouchGesturesEnabledChange,
   onToggleTheme,
   onExit,
   onNotify,
 }: StudyScreenProps) {
+  const isTouchPrimary = useIsTouchPrimary()
   const [queue, setQueue] = useState<StudyCard[]>([])
   const [countsAnchor, setCountsAnchor] = useState<Date>(() => new Date())
   const [studyDate, setStudyDate] = useState<string>(
@@ -327,7 +326,11 @@ export function StudyScreen({
   const [lastUndo, setLastUndo] = useState<ExtendedUndoSnapshot | null>(null)
   const [reviewedCount, setReviewedCount] = useState(0)
   const [busy, setBusy] = useState(false)
-  const [swipeHint, setSwipeHint] = useState<SwipeHint | null>(null)
+  const [dragFeedback, setDragFeedback] =
+    useState<DragFeedbackState>(IDLE_DRAG_FEEDBACK)
+  const [undoFlashText, setUndoFlashText] = useState<string | null>(null)
+  const [showControlsGuide, setShowControlsGuide] = useState(false)
+  const [showMobileActionsMenu, setShowMobileActionsMenu] = useState(false)
   const [driveFontBuffers, setDriveFontBuffers] = useState<DriveFontBuffer[]>([])
   const [resolvedMedia, setResolvedMedia] =
     useState<ResolvedCardMediaState | null>(null)
@@ -338,10 +341,14 @@ export function StudyScreen({
   const [displayElapsedMs, setDisplayElapsedMs] = useState(0)
   const [autoAdvancePaused, setAutoAdvancePaused] = useState(false)
 
-  const touchStartRef = useRef<{ x: number; y: number; time: number } | null>(
-    null,
-  )
+  const outerSingleTouchRef = useRef<OuterSingleTouchState | null>(null)
+  const outerTwoFingerTouchRef = useRef<OuterTwoFingerTouchState | null>(null)
   const lastTouchEndMsRef = useRef<number>(0)
+  const undoFlashTimerRef = useRef<number | null>(null)
+  const mobileActionsMenuRef = useRef<HTMLDivElement>(null)
+  const touchGesturesEnabledRef = useRef(touchGesturesEnabled)
+  const isFlippedRef = useRef(isFlipped)
+  const showControlsGuideRef = useRef(showControlsGuide)
   const frontIframeRef = useRef<HTMLIFrameElement>(null)
   const backIframeRef = useRef<HTMLIFrameElement>(null)
   const readyFramesRef = useRef<Set<string>>(new Set())
@@ -362,6 +369,74 @@ export function StudyScreen({
 
   const currentCard = queue[0] ?? null
   const canUndoAction = isFlipped || lastUndo !== null
+  const currentDragScope = `${currentCard?.id ?? ''}:${isFlipped ? 'back' : 'front'}`
+  const currentDragScopeRef = useRef(currentDragScope)
+
+  useEffect(() => {
+    touchGesturesEnabledRef.current = touchGesturesEnabled
+  }, [touchGesturesEnabled])
+
+  useEffect(() => {
+    isFlippedRef.current = isFlipped
+  }, [isFlipped])
+
+  useEffect(() => {
+    showControlsGuideRef.current = showControlsGuide
+  }, [showControlsGuide])
+
+  useEffect(() => {
+    currentDragScopeRef.current = currentDragScope
+  }, [currentDragScope])
+
+  useEffect(() => {
+    return () => {
+      if (undoFlashTimerRef.current !== null) {
+        window.clearTimeout(undoFlashTimerRef.current)
+      }
+    }
+  }, [])
+
+  // Close mobile actions dropdown on outside click or Escape
+  useEffect(() => {
+    if (!showMobileActionsMenu) return
+
+    function handlePointerDown(event: MouseEvent | globalThis.TouchEvent) {
+      const target = event.target as Node | null
+      if (
+        mobileActionsMenuRef.current &&
+        target &&
+        !mobileActionsMenuRef.current.contains(target)
+      ) {
+        setShowMobileActionsMenu(false)
+      }
+    }
+
+    function handleEscape(event: KeyboardEvent) {
+      if (event.key === 'Escape') {
+        setShowMobileActionsMenu(false)
+      }
+    }
+
+    document.addEventListener('mousedown', handlePointerDown)
+    document.addEventListener('touchstart', handlePointerDown)
+    window.addEventListener('keydown', handleEscape)
+    return () => {
+      document.removeEventListener('mousedown', handlePointerDown)
+      document.removeEventListener('touchstart', handlePointerDown)
+      window.removeEventListener('keydown', handleEscape)
+    }
+  }, [showMobileActionsMenu])
+
+  const triggerUndoFlash = useCallback((label: string) => {
+    if (undoFlashTimerRef.current !== null) {
+      window.clearTimeout(undoFlashTimerRef.current)
+    }
+    setUndoFlashText(label)
+    undoFlashTimerRef.current = window.setTimeout(() => {
+      setUndoFlashText(null)
+      undoFlashTimerRef.current = null
+    }, 900)
+  }, [])
 
   const currentCardOptions = useMemo<ResolvedDeckOptions>(() => {
     if (currentCard) {
@@ -726,15 +801,67 @@ export function StudyScreen({
     [currentCard, driveFontBuffers, resolvedImages],
   )
 
+  const sendGestureConfigToFrame = useCallback(
+    (side: 'front' | 'back') => {
+      const iframe =
+        side === 'front' ? frontIframeRef.current : backIframeRef.current
+      const targetWindow = iframe?.contentWindow
+      if (!iframe || !targetWindow) return
+
+      const rect = iframe.getBoundingClientRect()
+      const viewportWidth = window.innerWidth || document.documentElement.clientWidth
+      const leftDeadzonePx = Math.max(0, EDGE_DEADZONE_PX - rect.left)
+      const rightDeadzonePx = Math.max(
+        0,
+        EDGE_DEADZONE_PX - (viewportWidth - rect.right),
+      )
+
+      targetWindow.postMessage(
+        {
+          type: 'kioku-gesture-config',
+          enabled: touchGesturesEnabled,
+          leftDeadzonePx,
+          rightDeadzonePx,
+        },
+        '*',
+      )
+    },
+    [touchGesturesEnabled],
+  )
+
   useEffect(() => {
     if (!currentCard) return
     if (readyFramesRef.current.has(frontFrameId)) {
       injectAssetsIntoFrame('front')
+      sendGestureConfigToFrame('front')
     }
     if (readyFramesRef.current.has(backFrameId)) {
       injectAssetsIntoFrame('back')
+      sendGestureConfigToFrame('back')
     }
-  }, [currentCard, frontFrameId, backFrameId, injectAssetsIntoFrame])
+  }, [
+    currentCard,
+    frontFrameId,
+    backFrameId,
+    injectAssetsIntoFrame,
+    sendGestureConfigToFrame,
+  ])
+
+  useEffect(() => {
+    function handleResize() {
+      if (readyFramesRef.current.has(frontFrameId)) {
+        sendGestureConfigToFrame('front')
+      }
+      if (readyFramesRef.current.has(backFrameId)) {
+        sendGestureConfigToFrame('back')
+      }
+    }
+
+    window.addEventListener('resize', handleResize)
+    return () => {
+      window.removeEventListener('resize', handleResize)
+    }
+  }, [frontFrameId, backFrameId, sendGestureConfigToFrame])
 
   useEffect(() => {
     function handleMessage(event: MessageEvent) {
@@ -751,6 +878,11 @@ export function StudyScreen({
         frameId?: unknown
         filename?: unknown
         value?: unknown
+        gesture?: unknown
+        startX?: unknown
+        phase?: unknown
+        dx?: unknown
+        thresholdMet?: unknown
       } | null
       if (!payload) return
 
@@ -761,9 +893,84 @@ export function StudyScreen({
         if (fromFront && payload.frameId === frontFrameId) {
           readyFramesRef.current.add(frontFrameId)
           injectAssetsIntoFrame('front')
+          sendGestureConfigToFrame('front')
         } else if (fromBack && payload.frameId === backFrameId) {
           readyFramesRef.current.add(backFrameId)
           injectAssetsIntoFrame('back')
+          sendGestureConfigToFrame('back')
+        }
+        return
+      }
+
+      if (payload.type === 'kioku:gesture-drag') {
+        if (
+          !fromBack ||
+          !isFlippedRef.current ||
+          !touchGesturesEnabledRef.current ||
+          showControlsGuideRef.current
+        ) {
+          setDragFeedback(IDLE_DRAG_FEEDBACK)
+          return
+        }
+        if (payload.phase === 'move' && typeof payload.dx === 'number') {
+          setDragFeedback({
+            scope: currentDragScopeRef.current,
+            dx: payload.dx,
+            thresholdMet: Boolean(payload.thresholdMet),
+            active: true,
+          })
+        } else {
+          setDragFeedback(IDLE_DRAG_FEEDBACK)
+        }
+        return
+      }
+
+      if (
+        payload.type === 'kioku:gesture' &&
+        typeof payload.gesture === 'string'
+      ) {
+        setDragFeedback(IDLE_DRAG_FEEDBACK)
+        if (!touchGesturesEnabledRef.current || showControlsGuideRef.current) {
+          return
+        }
+        const gesture = payload.gesture as StudyGesture
+
+        if (gesture === 'tap') {
+          if (fromFront && !isFlippedRef.current) {
+            void dispatchCommandRef.current('flip')
+          }
+          return
+        }
+
+        if (gesture === 'swipe-left' || gesture === 'swipe-right') {
+          if (!fromBack || !isFlippedRef.current) return
+          if (typeof payload.startX === 'number') {
+            const rect = backIframeRef.current?.getBoundingClientRect()
+            const viewportWidth =
+              window.innerWidth || document.documentElement.clientWidth
+            if (rect) {
+              const viewportX = rect.left + payload.startX
+              if (
+                viewportX < EDGE_DEADZONE_PX ||
+                viewportX > viewportWidth - EDGE_DEADZONE_PX
+              ) {
+                return
+              }
+            }
+          }
+          void dispatchCommandRef.current(
+            gesture === 'swipe-right' ? 'rate-good' : 'rate-again',
+          )
+          return
+        }
+
+        if (gesture === 'two-finger-tap') {
+          if (
+            (fromFront && !isFlippedRef.current) ||
+            (fromBack && isFlippedRef.current)
+          ) {
+            void dispatchCommandRef.current('undo')
+          }
         }
         return
       }
@@ -811,7 +1018,13 @@ export function StudyScreen({
     return () => {
       window.removeEventListener('message', handleMessage)
     }
-  }, [frontFrameId, backFrameId, injectAssetsIntoFrame, playSoundByFilename])
+  }, [
+    frontFrameId,
+    backFrameId,
+    injectAssetsIntoFrame,
+    sendGestureConfigToFrame,
+    playSoundByFilename,
+  ])
 
   // Replay sounds respecting `skip_question_on_replay`
   const currentSideReplaySounds = useMemo<string[]>(() => {
@@ -927,6 +1140,7 @@ export function StudyScreen({
       frameId: frontFrameId,
       userFonts,
       renderedHtml,
+      enableGestures: true,
     })
   }, [
     currentCard,
@@ -952,6 +1166,7 @@ export function StudyScreen({
       frameId: backFrameId,
       userFonts,
       renderedHtml,
+      enableGestures: true,
     })
   }, [
     currentCard,
@@ -1017,6 +1232,8 @@ export function StudyScreen({
           frozenAnswerElapsedMsRef.current = null
           setIsFlipped(false)
           setPreviewIntervals(null)
+          triggerUndoFlash('Returned to question')
+          onNotify('Returned to question', 'info')
           return
         }
 
@@ -1088,6 +1305,7 @@ export function StudyScreen({
           setPreviewIntervals(null)
           setReviewedCount((prev) => Math.max(0, prev - 1))
           resetCardTimer()
+          triggerUndoFlash('Undid last review')
           onNotify('Undid last review', 'info')
         } catch (err: unknown) {
           setError(formatFriendlyError(err, 'Unable to undo the last review.'))
@@ -1315,6 +1533,7 @@ export function StudyScreen({
       studyDate,
       userId,
       resetCardTimer,
+      triggerUndoFlash,
       onNotify,
     ],
   )
@@ -1323,13 +1542,14 @@ export function StudyScreen({
     dispatchCommandRef.current = dispatchCommand
   }, [dispatchCommand])
 
-  // Auto Advance engine (cleanly cancels on manual actions, pause, flip, card change, or unmount)
+  // Auto Advance engine (cleanly cancels on manual actions, pause, flip, card change, modal open, or unmount)
   useEffect(() => {
     if (
       loading ||
       busy ||
       !currentCard ||
       autoAdvancePaused ||
+      showControlsGuide ||
       !autoAdvanceConfigured
     ) {
       return
@@ -1415,6 +1635,7 @@ export function StudyScreen({
     currentCard,
     isFlipped,
     autoAdvancePaused,
+    showControlsGuide,
     autoAdvanceConfigured,
     currentCardOptions.auto_advance,
     simpleGradingMode,
@@ -1424,10 +1645,19 @@ export function StudyScreen({
   // Desktop keyboard shortcuts wired to the central command handler
   useEffect(() => {
     function handleKeyDown(event: KeyboardEvent) {
+      if (showControlsGuide) {
+        return
+      }
       if (event.repeat || event.ctrlKey || event.metaKey || event.altKey) {
         return
       }
       if (typeansFocusedRef.current || isEditableElement(event.target)) {
+        return
+      }
+
+      if (event.key === '?') {
+        event.preventDefault()
+        setShowControlsGuide(true)
         return
       }
 
@@ -1505,6 +1735,7 @@ export function StudyScreen({
       window.removeEventListener('keydown', handleKeyDown)
     }
   }, [
+    showControlsGuide,
     dispatchCommand,
     isFlipped,
     simpleGradingMode,
@@ -1514,81 +1745,297 @@ export function StudyScreen({
     onNotify,
   ])
 
-  // Mobile touch gesture handlers wired to the central command handler
+  // Outer card container touch handlers (mirror iframe gesture rules for fallback & completion screen)
   function handleTouchStart(event: TouchEvent<HTMLDivElement>) {
-    if (event.touches.length !== 1) {
-      touchStartRef.current = null
-      setSwipeHint(null)
+    if (!touchGesturesEnabled || showControlsGuide) {
+      outerSingleTouchRef.current = null
+      outerTwoFingerTouchRef.current = null
+      setDragFeedback(IDLE_DRAG_FEEDBACK)
       return
     }
-    const touch = event.touches[0]
-    touchStartRef.current = {
-      x: touch.clientX,
-      y: touch.clientY,
-      time: Date.now(),
+
+    const count = event.touches.length
+
+    if (count === 1) {
+      const touch = event.touches[0]
+      const viewportWidth =
+        window.innerWidth || document.documentElement.clientWidth
+      const inDeadzone =
+        touch.clientX < EDGE_DEADZONE_PX ||
+        (viewportWidth > 0 &&
+          touch.clientX > viewportWidth - EDGE_DEADZONE_PX)
+
+      outerSingleTouchRef.current = {
+        id: touch.identifier,
+        startX: touch.clientX,
+        startY: touch.clientY,
+        startTime: Date.now(),
+        interactive: isInteractiveTouchTarget(event.target),
+        editable: isEditableTouchTarget(event.target),
+        editableFocusedAtStart: isEditableActiveElement(),
+        hadSelectionAtStart: hasActiveTextSelection(),
+        inDeadzone,
+        axisLock: null,
+        maxDist: 0,
+      }
+      outerTwoFingerTouchRef.current = null
+      setDragFeedback(IDLE_DRAG_FEEDBACK)
+      return
+    }
+
+    if (count === 2) {
+      const prevSingle = outerSingleTouchRef.current
+      const firstTime = prevSingle ? prevSingle.startTime : Date.now()
+      const movedBeforeSecond = Boolean(
+        prevSingle && prevSingle.maxDist > TWO_FINGER_MAX_DISTANCE_PX,
+      )
+      const editableInvolved =
+        Boolean(
+          prevSingle &&
+            (prevSingle.editable || prevSingle.editableFocusedAtStart),
+        ) ||
+        isEditableTouchTarget(event.target) ||
+        isEditableActiveElement()
+      const selectionInvolved =
+        Boolean(prevSingle?.hadSelectionAtStart) || hasActiveTextSelection()
+
+      outerSingleTouchRef.current = null
+      setDragFeedback(IDLE_DRAG_FEEDBACK)
+
+      if (outerTwoFingerTouchRef.current?.invalid) return
+
+      const starts = new Map<number, { x: number; y: number }>()
+      for (let i = 0; i < event.touches.length; i += 1) {
+        const pt = event.touches[i]
+        if (prevSingle && pt.identifier === prevSingle.id) {
+          starts.set(pt.identifier, {
+            x: prevSingle.startX,
+            y: prevSingle.startY,
+          })
+        } else {
+          starts.set(pt.identifier, { x: pt.clientX, y: pt.clientY })
+        }
+      }
+
+      outerTwoFingerTouchRef.current = {
+        startTime: firstTime,
+        starts,
+        maxTouches: 2,
+        invalid: movedBeforeSecond || editableInvolved || selectionInvolved,
+      }
+      return
+    }
+
+    // 3+ fingers: invalidate
+    outerSingleTouchRef.current = null
+    setDragFeedback(IDLE_DRAG_FEEDBACK)
+    outerTwoFingerTouchRef.current = {
+      startTime: Date.now(),
+      starts: new Map(),
+      maxTouches: count,
+      invalid: true,
     }
   }
 
   function handleTouchMove(event: TouchEvent<HTMLDivElement>) {
-    const start = touchStartRef.current
-    if (!start || event.touches.length !== 1) return
+    if (!touchGesturesEnabled || showControlsGuide) return
+
+    const twoFinger = outerTwoFingerTouchRef.current
+    if (twoFinger) {
+      if (!twoFinger.invalid) {
+        for (let i = 0; i < event.touches.length; i += 1) {
+          const pt = event.touches[i]
+          const orig = twoFinger.starts.get(pt.identifier)
+          if (
+            orig &&
+            Math.hypot(pt.clientX - orig.x, pt.clientY - orig.y) >
+              TWO_FINGER_MAX_DISTANCE_PX
+          ) {
+            twoFinger.invalid = true
+            break
+          }
+        }
+      }
+      return
+    }
+
+    const single = outerSingleTouchRef.current
+    if (!single || event.touches.length !== 1) return
 
     const touch = event.touches[0]
-    const dx = touch.clientX - start.x
-    const dy = touch.clientY - start.y
+    if (touch.identifier !== single.id) return
 
-    const detected = computeSwipeCommand(
-      dx,
-      dy,
-      isFlipped,
-      canUndoAction,
-      simpleGradingMode,
-    )
-    setSwipeHint(detected?.hint ?? null)
-  }
+    const dx = touch.clientX - single.startX
+    const dy = touch.clientY - single.startY
+    const absX = Math.abs(dx)
+    const absY = Math.abs(dy)
+    const dist = Math.hypot(dx, dy)
+    if (dist > single.maxDist) {
+      single.maxDist = dist
+    }
 
-  function handleTouchEnd(event: TouchEvent<HTMLDivElement>) {
-    const start = touchStartRef.current
-    touchStartRef.current = null
-    setSwipeHint(null)
-    lastTouchEndMsRef.current = Date.now()
-
-    if (!start || event.changedTouches.length === 0) return
-
-    const touch = event.changedTouches[0]
-    const dx = touch.clientX - start.x
-    const dy = touch.clientY - start.y
-    const duration = Date.now() - start.time
-
-    const detected = computeSwipeCommand(
-      dx,
-      dy,
-      isFlipped,
-      canUndoAction,
-      simpleGradingMode,
-    )
-    if (detected) {
-      void dispatchCommand(detected.command)
+    if (!currentCard || !isFlipped) return
+    if (single.inDeadzone || single.interactive || single.hadSelectionAtStart) {
       return
     }
 
     if (
+      single.axisLock === null &&
+      (absX >= SWIPE_LOCK_SLOP_PX || absY >= SWIPE_LOCK_SLOP_PX)
+    ) {
+      single.axisLock =
+        absX > absY * SWIPE_DIRECTION_RATIO ? 'horizontal' : 'vertical'
+    }
+
+    if (single.axisLock === 'horizontal') {
+      if (hasActiveTextSelection()) {
+        single.axisLock = 'vertical'
+        setDragFeedback(IDLE_DRAG_FEEDBACK)
+        return
+      }
+      const thresholdMet =
+        absX >= SWIPE_THRESHOLD_PX && absX > absY * SWIPE_DIRECTION_RATIO
+      setDragFeedback({
+        scope: currentDragScope,
+        dx,
+        thresholdMet,
+        active: true,
+      })
+    }
+  }
+
+  function handleTouchEnd(event: TouchEvent<HTMLDivElement>) {
+    lastTouchEndMsRef.current = Date.now()
+
+    if (!touchGesturesEnabled || showControlsGuide) {
+      outerSingleTouchRef.current = null
+      outerTwoFingerTouchRef.current = null
+      setDragFeedback(IDLE_DRAG_FEEDBACK)
+      return
+    }
+
+    const twoFinger = outerTwoFingerTouchRef.current
+    if (twoFinger) {
+      if (!twoFinger.invalid) {
+        for (let i = 0; i < event.changedTouches.length; i += 1) {
+          const ct = event.changedTouches[i]
+          const orig = twoFinger.starts.get(ct.identifier)
+          if (
+            orig &&
+            Math.hypot(ct.clientX - orig.x, ct.clientY - orig.y) >
+              TWO_FINGER_MAX_DISTANCE_PX
+          ) {
+            twoFinger.invalid = true
+          }
+        }
+      }
+
+      if (event.touches.length === 0) {
+        const valid =
+          !twoFinger.invalid &&
+          twoFinger.maxTouches === 2 &&
+          Date.now() - twoFinger.startTime <= TWO_FINGER_MAX_DURATION_MS &&
+          !hasActiveTextSelection()
+        outerTwoFingerTouchRef.current = null
+        if (valid) {
+          void dispatchCommand('undo')
+        }
+      }
+      return
+    }
+
+    const state = outerSingleTouchRef.current
+    outerSingleTouchRef.current = null
+    setDragFeedback(IDLE_DRAG_FEEDBACK)
+
+    if (!state) return
+
+    let ended: React.Touch | null = null
+    for (let i = 0; i < event.changedTouches.length; i += 1) {
+      if (event.changedTouches[i].identifier === state.id) {
+        ended = event.changedTouches[i]
+        break
+      }
+    }
+    if (!ended) return
+
+    const dx = ended.clientX - state.startX
+    const dy = ended.clientY - state.startY
+    const absX = Math.abs(dx)
+    const absY = Math.abs(dy)
+    const duration = Date.now() - state.startTime
+
+    if (state.hadSelectionAtStart || hasActiveTextSelection()) return
+    if (!currentCard) return
+
+    if (isFlipped) {
+      if (
+        !state.inDeadzone &&
+        !state.interactive &&
+        state.axisLock !== 'vertical' &&
+        absX >= SWIPE_THRESHOLD_PX &&
+        absX > absY * SWIPE_DIRECTION_RATIO
+      ) {
+        void dispatchCommand(dx > 0 ? 'rate-good' : 'rate-again')
+      }
+      return
+    }
+
+    if (
+      !state.interactive &&
+      !state.editableFocusedAtStart &&
+      state.maxDist <= TAP_MAX_DISTANCE_PX &&
       Math.hypot(dx, dy) <= TAP_MAX_DISTANCE_PX &&
-      duration <= TAP_MAX_DURATION_MS &&
-      !isFlipped
+      duration <= TAP_MAX_DURATION_MS
     ) {
       void dispatchCommand('flip')
     }
   }
 
-  function handleCanvasClick() {
+  function handleTouchCancel() {
+    outerSingleTouchRef.current = null
+    outerTwoFingerTouchRef.current = null
+    setDragFeedback(IDLE_DRAG_FEEDBACK)
+  }
+
+  function handleCanvasClick(event: ReactMouseEvent<HTMLDivElement>) {
     if (Date.now() - lastTouchEndMsRef.current < 500) {
+      return
+    }
+    if (
+      isInteractiveTouchTarget(event.target) ||
+      isEditableActiveElement() ||
+      hasActiveTextSelection()
+    ) {
       return
     }
     if (!isFlipped && currentCard) {
       void dispatchCommand('flip')
     }
   }
+
+  const activeDragFeedback =
+    touchGesturesEnabled &&
+    !showControlsGuide &&
+    dragFeedback.scope === currentDragScope
+      ? dragFeedback
+      : IDLE_DRAG_FEEDBACK
+
+  const visualDragOffset = computeVisualDragOffset(activeDragFeedback.dx)
+  const dragDirection: 'left' | 'right' | null =
+    activeDragFeedback.active &&
+    Math.abs(activeDragFeedback.dx) >= SWIPE_LOCK_SLOP_PX
+      ? activeDragFeedback.dx < 0
+        ? 'left'
+        : 'right'
+      : null
+  const dragProgressOpacity =
+    dragDirection !== null
+      ? Math.min(
+          1,
+          0.35 + (Math.abs(activeDragFeedback.dx) / SWIPE_THRESHOLD_PX) * 0.65,
+        )
+      : 0
 
   const shortcutLegend = useMemo(() => {
     const parts: string[] = []
@@ -1608,6 +2055,7 @@ export function StudyScreen({
     if (autoAdvanceConfigured) {
       parts.push('Shift+A Auto Advance')
     }
+    parts.push('? Controls')
     return parts.join(' · ')
   }, [
     isFlipped,
@@ -1616,33 +2064,43 @@ export function StudyScreen({
     autoAdvanceConfigured,
   ])
 
+  const cardBorderFeedbackClass =
+    dragDirection === 'left' && activeDragFeedback.thresholdMet
+      ? 'border-rating-again/70'
+      : dragDirection === 'right' && activeDragFeedback.thresholdMet
+        ? 'border-rating-good/70'
+        : 'border-border'
+
   return (
     <div className="flex min-h-dvh flex-col bg-bg text-text">
       {/* Slim zero-distraction top bar */}
       <header className="sticky top-0 z-20 border-b border-border bg-surface">
-        <div className="mx-auto flex h-14 max-w-3xl items-center justify-between gap-2 px-3 sm:px-4">
-          <div className="flex min-w-0 items-center gap-2 sm:gap-3">
+        <div className="mx-auto flex h-14 max-w-3xl items-center justify-between gap-1.5 px-2.5 sm:gap-2 sm:px-4">
+          <div className="flex min-w-0 items-center gap-1.5 sm:gap-3">
             <button
               type="button"
               onClick={onExit}
-              className="inline-flex min-h-[44px] shrink-0 items-center rounded-md border border-border bg-surface px-2.5 text-xs font-medium text-text-muted transition-colors hover:bg-surface-subtle hover:text-text sm:min-h-[36px] sm:px-3"
+              aria-label="Back to Decks"
+              title="Back to Decks"
+              className="inline-flex min-h-[44px] min-w-[44px] shrink-0 items-center justify-center rounded-md border border-border bg-surface px-2 text-xs font-medium text-text-muted transition-colors hover:bg-surface-subtle hover:text-text sm:min-h-[36px] sm:min-w-0 sm:px-3"
             >
-              ← Decks
+              <span aria-hidden="true">←</span>
+              <span className="ml-1 hidden sm:inline">Decks</span>
             </button>
 
             <div className="flex min-w-0 items-center gap-2">
-              <span className="truncate font-serif text-sm font-semibold text-text sm:text-base">
+              <span className="hidden truncate font-serif text-sm font-semibold text-text sm:inline sm:text-base">
                 {deck.name}
               </span>
               <QueueCounters counts={queueCounts} compact />
             </div>
           </div>
 
-          <div className="flex shrink-0 items-center gap-1">
+          <div className="flex shrink-0 items-center gap-0.5 sm:gap-1">
             {currentCard && currentCardOptions.show_timer && (
               <span
                 aria-label="Elapsed answer time"
-                className="mr-1 rounded-sm border border-border bg-bg px-2 py-1 font-mono text-[11px] tabular-nums text-text-muted"
+                className="mr-1 hidden rounded-sm border border-border bg-bg px-2 py-1 font-mono text-[11px] tabular-nums text-text-muted sm:inline-block"
               >
                 {formatTimerMmSs(displayElapsedMs)}
               </span>
@@ -1653,7 +2111,7 @@ export function StudyScreen({
                 type="button"
                 onClick={() => setAutoAdvancePaused((prev) => !prev)}
                 title="Toggle Auto Advance (Shift+A)"
-                className={`mr-0.5 inline-flex min-h-[34px] items-center gap-1 rounded-sm border px-2 text-[11px] font-medium transition-colors ${
+                className={`mr-0.5 hidden min-h-[34px] items-center gap-1 rounded-sm border px-2 text-[11px] font-medium transition-colors sm:inline-flex ${
                   autoAdvancePaused
                     ? 'border-border bg-bg text-text-muted hover:text-text'
                     : 'border-accent/45 bg-accent/10 text-accent hover:bg-accent/15'
@@ -1665,29 +2123,48 @@ export function StudyScreen({
                     autoAdvancePaused ? 'bg-text-muted' : 'bg-accent'
                   }`}
                 />
-                <span className="hidden sm:inline">
-                  {autoAdvancePaused ? 'Auto Paused' : 'Auto'}
-                </span>
+                <span>{autoAdvancePaused ? 'Auto Paused' : 'Auto'}</span>
               </button>
             )}
 
+            {/* Undo: compact 44x44 icon button on phone, text button on tablet/desktop */}
             <button
               type="button"
               disabled={!canUndoAction || busy}
               onClick={() => void dispatchCommand('undo')}
+              aria-label={
+                isFlipped ? 'Flip back to question' : 'Undo last review'
+              }
               title={
                 isFlipped ? 'Flip back to question (Z)' : 'Undo last review (Z)'
               }
-              className="min-h-[44px] rounded-md px-2 text-xs font-medium text-text-muted transition-colors hover:bg-surface-subtle hover:text-text disabled:cursor-not-allowed disabled:opacity-35 sm:min-h-[36px] sm:px-2.5"
+              className="inline-flex min-h-[44px] min-w-[44px] items-center justify-center rounded-md text-xs font-medium text-text-muted transition-colors hover:bg-surface-subtle hover:text-text disabled:cursor-not-allowed disabled:opacity-35 sm:min-h-[36px] sm:min-w-0 sm:px-2.5"
             >
-              Undo
+              <svg
+                width="17"
+                height="17"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="1.75"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                aria-hidden="true"
+                className="sm:hidden"
+              >
+                <path d="M9 14 4 9l5-5" />
+                <path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11" />
+              </svg>
+              <span className="hidden sm:inline">Undo</span>
             </button>
+
+            {/* Tablet/Desktop inline Bury & Suspend */}
             <button
               type="button"
               disabled={!currentCard || busy}
               onClick={() => void dispatchCommand('bury')}
               title="Bury until 4:00 AM (B)"
-              className="min-h-[44px] rounded-md px-2 text-xs font-medium text-text-muted transition-colors hover:bg-surface-subtle hover:text-text disabled:cursor-not-allowed disabled:opacity-35 sm:min-h-[36px] sm:px-2.5"
+              className="hidden min-h-[36px] rounded-md px-2.5 text-xs font-medium text-text-muted transition-colors hover:bg-surface-subtle hover:text-text disabled:cursor-not-allowed disabled:opacity-35 sm:inline-flex sm:items-center"
             >
               Bury
             </button>
@@ -1696,10 +2173,85 @@ export function StudyScreen({
               disabled={!currentCard || busy}
               onClick={() => void dispatchCommand('suspend')}
               title="Suspend card (S)"
-              className="min-h-[44px] rounded-md px-2 text-xs font-medium text-text-muted transition-colors hover:bg-surface-subtle hover:text-stamp disabled:cursor-not-allowed disabled:opacity-35 sm:min-h-[36px] sm:px-2.5"
+              className="hidden min-h-[36px] rounded-md px-2.5 text-xs font-medium text-text-muted transition-colors hover:bg-surface-subtle hover:text-stamp disabled:cursor-not-allowed disabled:opacity-35 sm:inline-flex sm:items-center"
             >
               Suspend
             </button>
+
+            {/* Phone-only compact card actions menu (Bury / Suspend) to prevent 360px overlap */}
+            <div ref={mobileActionsMenuRef} className="relative sm:hidden">
+              <button
+                type="button"
+                disabled={!currentCard || busy}
+                onClick={() => setShowMobileActionsMenu((prev) => !prev)}
+                aria-label="More card actions"
+                aria-haspopup="menu"
+                aria-expanded={showMobileActionsMenu}
+                className="inline-flex min-h-[44px] min-w-[44px] items-center justify-center rounded-md border border-transparent text-text-muted transition-colors hover:border-border hover:bg-surface-subtle hover:text-text disabled:cursor-not-allowed disabled:opacity-35"
+              >
+                <svg
+                  width="18"
+                  height="18"
+                  viewBox="0 0 24 24"
+                  fill="currentColor"
+                  aria-hidden="true"
+                >
+                  <circle cx="5" cy="12" r="1.75" />
+                  <circle cx="12" cy="12" r="1.75" />
+                  <circle cx="19" cy="12" r="1.75" />
+                </svg>
+              </button>
+
+              {showMobileActionsMenu && (
+                <div
+                  role="menu"
+                  className="absolute right-0 mt-1.5 w-44 overflow-hidden rounded-md border border-border bg-surface py-1"
+                >
+                  <button
+                    type="button"
+                    role="menuitem"
+                    disabled={!currentCard || busy}
+                    onClick={() => {
+                      setShowMobileActionsMenu(false)
+                      void dispatchCommand('bury')
+                    }}
+                    className="flex min-h-[44px] w-full items-center justify-between px-3 text-left text-sm text-text transition-colors hover:bg-surface-subtle disabled:opacity-40"
+                  >
+                    <span>Bury card</span>
+                    <span className="text-[11px] text-text-muted">4 AM</span>
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    disabled={!currentCard || busy}
+                    onClick={() => {
+                      setShowMobileActionsMenu(false)
+                      void dispatchCommand('suspend')
+                    }}
+                    className="flex min-h-[44px] w-full items-center justify-between px-3 text-left text-sm text-stamp transition-colors hover:bg-surface-subtle disabled:opacity-40"
+                  >
+                    <span>Suspend card</span>
+                  </button>
+                </div>
+              )}
+            </div>
+
+            {/* Always-visible 44x44 Controls Guide button (phone, tablet, and desktop) */}
+            <button
+              type="button"
+              onClick={() => setShowControlsGuide(true)}
+              aria-label="Open Controls Guide"
+              title="Controls Guide (?)"
+              className="inline-flex min-h-[44px] min-w-[44px] items-center justify-center rounded-md border border-transparent text-text-muted transition-colors hover:border-border hover:bg-surface-subtle hover:text-text"
+            >
+              <span
+                aria-hidden="true"
+                className="inline-flex h-5 w-5 items-center justify-center rounded-full border border-current text-[11px] font-semibold leading-none"
+              >
+                ?
+              </span>
+            </button>
+
             <ThemeToggle isDark={isDark} onToggle={onToggleTheme} />
           </div>
         </div>
@@ -1725,7 +2277,8 @@ export function StudyScreen({
             onTouchStart={handleTouchStart}
             onTouchMove={handleTouchMove}
             onTouchEnd={handleTouchEnd}
-            className="flex flex-1 flex-col items-center justify-center rounded-md border border-border bg-surface px-6 py-12 text-center touch-none"
+            onTouchCancel={handleTouchCancel}
+            className="flex flex-1 flex-col items-center justify-center rounded-md border border-border bg-surface px-6 py-12 text-center touch-pan-y"
           >
             <span className="inline-flex h-10 w-10 items-center justify-center rounded-[2px] bg-rating-good font-serif text-base font-semibold text-[#FCFBF8]">
               完
@@ -1762,74 +2315,162 @@ export function StudyScreen({
           <div className="flex flex-1 flex-col">
             {/* Quiet metadata outside the iframe border so card background stays uninterrupted */}
             <div className="mb-1.5 flex items-center justify-between gap-2 px-0.5 text-[11px] text-text-muted">
-              <span className="truncate">
+              <span className="min-w-0 truncate">
+                <span className="font-serif font-medium text-text sm:hidden">
+                  {deck.name} ·{' '}
+                </span>
                 {currentCard.noteType.name} ·{' '}
                 {getCardTypeName(currentCard.noteType, currentCard.ord)}
                 {currentCard.deck_id !== deck.id
                   ? ` · ${currentCard.deckName}`
                   : ''}
               </span>
-              <span className="shrink-0">
-                {isFlipped ? 'Answer' : 'Question'}
-              </span>
+              <div className="flex shrink-0 items-center gap-1.5">
+                {currentCardOptions.show_timer && (
+                  <span
+                    aria-label="Elapsed answer time"
+                    className="rounded-sm border border-border bg-surface px-1.5 py-0.5 font-mono text-[10px] tabular-nums text-text-muted sm:hidden"
+                  >
+                    {formatTimerMmSs(displayElapsedMs)}
+                  </span>
+                )}
+                {autoAdvanceConfigured && (
+                  <button
+                    type="button"
+                    onClick={() => setAutoAdvancePaused((prev) => !prev)}
+                    aria-label="Toggle Auto Advance"
+                    className={`inline-flex items-center gap-1 rounded-sm border px-1.5 py-0.5 text-[10px] font-medium sm:hidden ${
+                      autoAdvancePaused
+                        ? 'border-border bg-surface text-text-muted'
+                        : 'border-accent/45 bg-accent/10 text-accent'
+                    }`}
+                  >
+                    <span
+                      aria-hidden="true"
+                      className={`h-1.5 w-1.5 rounded-full ${
+                        autoAdvancePaused ? 'bg-text-muted' : 'bg-accent'
+                      }`}
+                    />
+                    <span>{autoAdvancePaused ? 'Paused' : 'Auto'}</span>
+                  </button>
+                )}
+                <span>{isFlipped ? 'Answer' : 'Question'}</span>
+              </div>
             </div>
 
-            <div
-              onClick={handleCanvasClick}
-              onTouchStart={handleTouchStart}
-              onTouchMove={handleTouchMove}
-              onTouchEnd={handleTouchEnd}
-              className={`relative min-h-[320px] flex-1 overflow-hidden rounded-md border border-border bg-surface select-none touch-none ${
-                !isFlipped ? 'cursor-pointer' : ''
-              }`}
-            >
-              {/* Stacked sandboxed iframes — Back is pre-mounted behind Front so flip/unflip never reloads */}
-              {frontSrcDoc && (
-                <iframe
-                  ref={frontIframeRef}
-                  key={`front-${currentCard.id}-${isDark ? 'dark' : 'light'}-${legacyFontsKey}`}
-                  sandbox="allow-scripts"
-                  srcDoc={frontSrcDoc}
-                  onLoad={() => {
-                    readyFramesRef.current.add(frontFrameId)
-                    injectAssetsIntoFrame('front')
-                  }}
-                  title="Flashcard question"
-                  aria-hidden={isFlipped}
-                  className={`absolute inset-0 h-full w-full border-0 bg-transparent ${
-                    isFlipped
-                      ? 'z-0 opacity-0 pointer-events-none'
-                      : 'z-10 opacity-100 pointer-events-auto'
-                  }`}
-                />
-              )}
-              {backSrcDoc && (
-                <iframe
-                  ref={backIframeRef}
-                  key={`back-${currentCard.id}-${isDark ? 'dark' : 'light'}-${legacyFontsKey}`}
-                  sandbox="allow-scripts"
-                  srcDoc={backSrcDoc}
-                  onLoad={() => {
-                    readyFramesRef.current.add(backFrameId)
-                    injectAssetsIntoFrame('back')
-                  }}
-                  title="Flashcard answer"
-                  aria-hidden={!isFlipped}
-                  className={`absolute inset-0 h-full w-full border-0 bg-transparent ${
-                    isFlipped
-                      ? 'z-10 opacity-100 pointer-events-auto'
-                      : 'z-0 opacity-0 pointer-events-none'
-                  }`}
-                />
+            {/* Stationary clip container holding swipe edge pills and the movable card */}
+            <div className="relative flex min-h-[320px] flex-1 overflow-x-clip">
+              <div
+                onClick={handleCanvasClick}
+                onTouchStart={handleTouchStart}
+                onTouchMove={handleTouchMove}
+                onTouchEnd={handleTouchEnd}
+                onTouchCancel={handleTouchCancel}
+                style={{
+                  transform: `translateX(${visualDragOffset}px)`,
+                  transition: activeDragFeedback.active
+                    ? 'none'
+                    : 'transform 200ms cubic-bezier(0.22, 1, 0.36, 1)',
+                }}
+                className={`relative min-h-[320px] flex-1 overflow-hidden rounded-md border bg-surface touch-pan-y transition-colors ${cardBorderFeedbackClass} ${
+                  !isFlipped ? 'cursor-pointer' : ''
+                }`}
+              >
+                {/* Stacked sandboxed iframes — Back is pre-mounted behind Front so flip/unflip never reloads */}
+                {frontSrcDoc && (
+                  <iframe
+                    ref={frontIframeRef}
+                    key={`front-${currentCard.id}-${isDark ? 'dark' : 'light'}-${legacyFontsKey}`}
+                    sandbox="allow-scripts"
+                    srcDoc={frontSrcDoc}
+                    onLoad={() => {
+                      readyFramesRef.current.add(frontFrameId)
+                      injectAssetsIntoFrame('front')
+                      sendGestureConfigToFrame('front')
+                    }}
+                    title="Flashcard question"
+                    aria-hidden={isFlipped}
+                    className={`absolute inset-0 h-full w-full border-0 bg-transparent ${
+                      isFlipped
+                        ? 'z-0 opacity-0 pointer-events-none'
+                        : 'z-10 opacity-100 pointer-events-auto'
+                    }`}
+                  />
+                )}
+                {backSrcDoc && (
+                  <iframe
+                    ref={backIframeRef}
+                    key={`back-${currentCard.id}-${isDark ? 'dark' : 'light'}-${legacyFontsKey}`}
+                    sandbox="allow-scripts"
+                    srcDoc={backSrcDoc}
+                    onLoad={() => {
+                      readyFramesRef.current.add(backFrameId)
+                      injectAssetsIntoFrame('back')
+                      sendGestureConfigToFrame('back')
+                    }}
+                    title="Flashcard answer"
+                    aria-hidden={!isFlipped}
+                    className={`absolute inset-0 h-full w-full border-0 bg-transparent ${
+                      isFlipped
+                        ? 'z-10 opacity-100 pointer-events-auto'
+                        : 'z-0 opacity-0 pointer-events-none'
+                    }`}
+                  />
+                )}
+              </div>
+
+              {/* Clean directional edge pills during horizontal swipe on Back side */}
+              {dragDirection === 'left' && (
+                <div
+                  aria-live="polite"
+                  style={{ opacity: dragProgressOpacity }}
+                  className="pointer-events-none absolute top-1/2 left-3 z-20 -translate-y-1/2"
+                >
+                  <span
+                    className={`inline-flex items-center gap-1 rounded-md border px-2.5 py-1.5 text-xs font-semibold transition-colors ${
+                      activeDragFeedback.thresholdMet
+                        ? 'border-rating-again bg-rating-again text-[#FCFBF8]'
+                        : 'border-rating-again/60 bg-surface text-rating-again'
+                    }`}
+                  >
+                    <span aria-hidden="true">←</span>
+                    <span>Again</span>
+                  </span>
+                </div>
               )}
 
-              {/* Live touch swipe feedback indicator */}
-              {swipeHint && (
-                <div className="pointer-events-none absolute inset-x-0 top-4 z-20 flex justify-center">
+              {dragDirection === 'right' && (
+                <div
+                  aria-live="polite"
+                  style={{ opacity: dragProgressOpacity }}
+                  className="pointer-events-none absolute top-1/2 right-3 z-20 -translate-y-1/2"
+                >
                   <span
-                    className={`rounded-md border bg-surface px-3 py-1 text-xs font-semibold ${swipeHint.toneClass}`}
+                    className={`inline-flex items-center gap-1 rounded-md border px-2.5 py-1.5 text-xs font-semibold transition-colors ${
+                      activeDragFeedback.thresholdMet
+                        ? 'border-rating-good bg-rating-good text-[#FCFBF8]'
+                        : 'border-rating-good/60 bg-surface text-rating-good'
+                    }`}
                   >
-                    {swipeHint.label}
+                    <span>Good</span>
+                    <span aria-hidden="true">→</span>
+                  </span>
+                </div>
+              )}
+
+              {/* Brief Undo flash indicator */}
+              {undoFlashText && (
+                <div
+                  role="status"
+                  aria-live="polite"
+                  className="pointer-events-none absolute inset-x-0 top-3 z-20 flex justify-center"
+                >
+                  <span className="inline-flex items-center gap-1.5 rounded-md border border-border bg-surface px-3 py-1 text-xs font-medium text-text">
+                    <span
+                      aria-hidden="true"
+                      className="h-1.5 w-1.5 rounded-full bg-accent"
+                    />
+                    <span>{undoFlashText}</span>
                   </span>
                 </div>
               )}
@@ -1837,11 +2478,17 @@ export function StudyScreen({
           </div>
         )}
 
-        {/* Quiet desktop shortcut legend */}
-        {currentCard && (
-          <p className="mt-2.5 hidden text-center text-[11px] text-text-muted sm:block">
-            {shortcutLegend}
-          </p>
+        {/* Quiet desktop shortcut legend — hidden on touch-primary devices (phones & tablets) */}
+        {currentCard && !isTouchPrimary && (
+          <div className="mt-2.5 flex justify-center">
+            <button
+              type="button"
+              onClick={() => setShowControlsGuide(true)}
+              className="rounded-sm px-2 py-0.5 text-center text-[11px] text-text-muted transition-colors hover:bg-surface-subtle hover:text-text"
+            >
+              {shortcutLegend}
+            </button>
+          </div>
         )}
       </main>
 
@@ -1888,6 +2535,17 @@ export function StudyScreen({
             )}
           </div>
         </footer>
+      )}
+
+      {showControlsGuide && (
+        <ControlsGuideModal
+          isTouchPrimary={isTouchPrimary}
+          touchGesturesEnabled={touchGesturesEnabled}
+          simpleGradingMode={simpleGradingMode}
+          autoAdvanceConfigured={autoAdvanceConfigured}
+          onToggleTouchGestures={onTouchGesturesEnabledChange}
+          onClose={() => setShowControlsGuide(false)}
+        />
       )}
     </div>
   )

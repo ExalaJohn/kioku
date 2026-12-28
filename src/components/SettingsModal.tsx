@@ -6,6 +6,8 @@ interface SettingsModalProps {
   userId: string
   simpleGradingMode: boolean
   onSimpleGradingModeChange: (enabled: boolean) => void
+  touchGesturesEnabled: boolean
+  onTouchGesturesEnabledChange: (enabled: boolean) => void
   onClose: () => void
   onNotify: (text: string, tone?: 'success' | 'info') => void
 }
@@ -14,6 +16,8 @@ export function SettingsModal({
   userId,
   simpleGradingMode,
   onSimpleGradingModeChange,
+  touchGesturesEnabled,
+  onTouchGesturesEnabledChange,
   onClose,
   onNotify,
 }: SettingsModalProps) {
@@ -136,6 +140,51 @@ export function SettingsModal({
                     aria-hidden="true"
                     className={`inline-block h-4 w-4 rounded-full bg-[#FCFBF8] transition-transform ${
                       simpleGradingMode ? 'translate-x-[22px]' : 'translate-x-[3px]'
+                    }`}
+                  />
+                </button>
+              </div>
+            </div>
+
+            <div className="rounded-md border border-border bg-bg p-3.5">
+              <div className="flex items-start justify-between gap-3">
+                <div className="min-w-0 flex-1">
+                  <label
+                    htmlFor="setting-touch-gestures"
+                    className="cursor-pointer text-sm font-medium text-text"
+                  >
+                    Touch Gestures
+                  </label>
+                  <p className="mt-1 text-xs leading-relaxed text-text-muted">
+                    Tap card to show answer, swipe right for Good, swipe left
+                    for Again, and two-finger tap to Undo.
+                  </p>
+                </div>
+
+                <button
+                  id="setting-touch-gestures"
+                  type="button"
+                  role="switch"
+                  aria-checked={touchGesturesEnabled}
+                  disabled={saving}
+                  onClick={() => {
+                    const next = !touchGesturesEnabled
+                    onTouchGesturesEnabledChange(next)
+                    onNotify(
+                      next ? 'Touch gestures enabled' : 'Touch gestures disabled',
+                      'info',
+                    )
+                  }}
+                  className={`relative mt-0.5 inline-flex h-6 w-11 shrink-0 cursor-pointer items-center rounded-full border transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-accent/50 disabled:opacity-50 ${
+                    touchGesturesEnabled
+                      ? 'border-accent bg-accent'
+                      : 'border-border bg-surface-subtle'
+                  }`}
+                >
+                  <span
+                    aria-hidden="true"
+                    className={`inline-block h-4 w-4 rounded-full bg-[#FCFBF8] transition-transform ${
+                      touchGesturesEnabled ? 'translate-x-[22px]' : 'translate-x-[3px]'
                     }`}
                   />
                 </button>

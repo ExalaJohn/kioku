@@ -1,6 +1,7 @@
 import type { CardTemplate, NoteType, UserFont } from '../types/kioku'
 import { renderAnkiCardSides } from './ankiTemplates.ts'
 import { buildFontFaceCss, rewriteRelativeFontUrls } from './fontCss.ts'
+import { buildIframeGestureScript } from './touchGestures.ts'
 
 const THEME_PALETTES = {
   light: {
@@ -80,6 +81,7 @@ export interface BuildCardDocumentParams {
   userFonts?: readonly UserFont[]
   renderedHtml?: string
   renderOptions?: RenderCardTemplateOptions
+  enableGestures?: boolean
 }
 
 /**
@@ -119,6 +121,16 @@ export function buildCardSrcDoc(params: BuildCardDocumentParams): string {
   const fontFaceStyleTag = fontFaceCss
     ? `\n<style>\n${fontFaceCss}\n</style>`
     : ''
+  const gestureCss = params.enableGestures
+    ? `
+  html, body {
+    touch-action: pan-y;
+    overscroll-behavior-x: contain;
+  }`
+    : ''
+  const gestureScript = params.enableGestures
+    ? buildIframeGestureScript(params.side).replace(/<\/script/gi, '<\\/script')
+    : ''
 
   return `<!doctype html>
 <html class="${nightClasses}">
@@ -151,7 +163,7 @@ export function buildCardSrcDoc(params: BuildCardDocumentParams): string {
     background: ${palette.surface};
     color: ${palette.text};
     font-family: "Noto Sans JP", sans-serif;
-  }
+  }${gestureCss}
   img {
     max-width: 100%;
     height: auto;
@@ -372,7 +384,7 @@ ${rewrittenCustomCss}
   notifyReady();
   if (document.readyState === 'loading') {
     document.addEventListener('DOMContentLoaded', notifyReady, { once: true });
-  }
+  }${gestureScript}
 })();
 </script>
 </body>
