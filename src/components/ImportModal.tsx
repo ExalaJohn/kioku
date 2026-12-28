@@ -7,6 +7,7 @@ import {
   useState,
   type ChangeEvent,
 } from 'react'
+import { useUndo } from '../contexts/UndoContext'
 import {
   parseAnkiText,
   prepareImportedFieldValue,
@@ -211,6 +212,7 @@ export function ImportModal({
   onImported,
   onNotify,
 }: ImportModalProps) {
+  const { clearUndo } = useUndo()
   const fileInputRef = useRef<HTMLInputElement>(null)
   const textareaRef = useRef<HTMLTextAreaElement>(null)
 
@@ -645,6 +647,7 @@ export function ImportModal({
         allDecks: decks,
       })
 
+      clearUndo()
       onNotify(formatImportToast(summary))
       onClose()
       void onImported()

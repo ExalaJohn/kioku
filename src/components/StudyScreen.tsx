@@ -8,6 +8,7 @@ import {
   type TouchEvent,
 } from 'react'
 import { Rating, State, type Grade } from 'ts-fsrs'
+import { useUndo } from '../contexts/UndoContext'
 import {
   getCardTypeName,
   renderAnkiCardSides,
@@ -19,15 +20,19 @@ import {
 } from '../lib/cardRenderer'
 import {
   addTagToNote,
-  bulkSetCardsBuriedUntil,
   buryCard,
   burySiblingCards,
+  countCardsForNote,
   fetchDueStudyCards,
   fetchUpcomingReviewLoadByDate,
-  removeTagFromNote,
+  restoreCardReviewSnapshot,
+  restoreCardsBuriedSnapshots,
+  restoreCardsSuspendedSnapshots,
+  restoreDeletedNotesSnapshot,
+  restoreNoteEditSnapshot,
   saveCardReview,
+  snapshotNotesForDeletion,
   suspendCard,
-  undoCardReview,
 } from '../lib/db'
 import {
   DEFAULT_AUTO_ADVANCE,
@@ -37,6 +42,7 @@ import {
   type ResolvedDeckOptions,
 } from '../lib/deckOptions'
 import { getSubtreeDeckIds } from '../lib/deckTree'
+import { deleteNotes } from '../lib/deleteService'
 import { formatFriendlyError } from '../lib/errors'
 import { loadDriveFontBuffers, type DriveFontBuffer } from '../lib/fontCss'
 import {
@@ -68,8 +74,10 @@ import {
   hasActiveTextSelection,
   isEditableActiveElement,
   isEditableTouchTarget,
+  isHorizontalSwipeTriggered,
   isInteractiveTouchTarget,
   SWIPE_DIRECTION_RATIO,
+  SWIPE_FEEDBACK_START_PX,
   SWIPE_LOCK_SLOP_PX,
   SWIPE_THRESHOLD_PX,
   TAP_MAX_DISTANCE_PX,
@@ -83,12 +91,12 @@ import type {
   DeckWithCounts,
   StudyCard,
   StudyCommand,
-  UndoReviewSnapshot,
   UserFont,
 } from '../types/kioku'
 import { ControlsGuideModal } from './ControlsGuideModal'
+import { DeckOptionsModal } from './DeckOptionsModal'
+import { EditNoteModal, type EditNoteSavedPayload } from './EditNoteModal'
 import { QueueCounters } from './QueueCounters'
-import { ThemeToggle } from './ThemeToggle'
 
 interface StudyScreenProps {
   userId: string
@@ -100,8 +108,14 @@ interface StudyScreenProps {
   touchGesturesEnabled: boolean
   onTouchGesturesEnabledChange: (enabled: boolean) => void
   onToggleTheme: () => void
+  onRefreshDecks: () => Promise<void>
+  onBrowseDeck: (deckId: string) => void
   onExit: () => void
-  onNotify: (text: string, tone?: 'success' | 'info') => void
+  onNotify: (
+    text: string,
+    tone?: 'success' | 'info',
+    options?: { canUndo?: boolean },
+  ) => void
 }
 
 type PreviewIntervals = Record<Grade, string>
@@ -245,10 +259,6 @@ interface ResolvedCardImagesState {
   back: Record<string, string>
 }
 
-interface ExtendedUndoSnapshot extends UndoReviewSnapshot {
-  removedSiblingCards?: StudyCard[]
-}
-
 function getNewBackSounds(
   frontSounds: readonly string[],
   backSounds: readonly string[],
@@ -298,10 +308,21 @@ export function StudyScreen({
   touchGesturesEnabled,
   onTouchGesturesEnabledChange,
   onToggleTheme,
+  onRefreshDecks,
+  onBrowseDeck,
   onExit,
   onNotify,
 }: StudyScreenProps) {
   const isTouchPrimary = useIsTouchPrimary()
+  const {
+    pushUndo,
+    performUndo,
+    canUndo: canGlobalUndo,
+    topUndoLabel,
+    isUndoing,
+    registerLocalUndoHandler,
+  } = useUndo()
+
   const [queue, setQueue] = useState<StudyCard[]>([])
   const [countsAnchor, setCountsAnchor] = useState<Date>(() => new Date())
   const [studyDate, setStudyDate] = useState<string>(
@@ -316,6 +337,8 @@ export function StudyScreen({
   const [schedulersByDeckId, setSchedulersByDeckId] = useState<
     Map<string, KiokuScheduler>
   >(() => new Map())
+  const [sessionReloadTick, setSessionReloadTick] = useState(0)
+  const [noteEditRev, setNoteEditRev] = useState(0)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
 
@@ -323,14 +346,20 @@ export function StudyScreen({
   const [submittedTypedAnswer, setSubmittedTypedAnswer] = useState('')
   const [previewIntervals, setPreviewIntervals] =
     useState<PreviewIntervals | null>(null)
-  const [lastUndo, setLastUndo] = useState<ExtendedUndoSnapshot | null>(null)
   const [reviewedCount, setReviewedCount] = useState(0)
   const [busy, setBusy] = useState(false)
   const [dragFeedback, setDragFeedback] =
     useState<DragFeedbackState>(IDLE_DRAG_FEEDBACK)
   const [undoFlashText, setUndoFlashText] = useState<string | null>(null)
   const [showControlsGuide, setShowControlsGuide] = useState(false)
-  const [showMobileActionsMenu, setShowMobileActionsMenu] = useState(false)
+  const [showMoreMenu, setShowMoreMenu] = useState(false)
+  const [showEditNoteModal, setShowEditNoteModal] = useState(false)
+  const [showDeckOptionsModal, setShowDeckOptionsModal] = useState(false)
+  const [deleteConfirmTarget, setDeleteConfirmTarget] = useState<{
+    card: StudyCard
+    cardCount: number
+  } | null>(null)
+  const [deletingNote, setDeletingNote] = useState(false)
   const [driveFontBuffers, setDriveFontBuffers] = useState<DriveFontBuffer[]>([])
   const [resolvedMedia, setResolvedMedia] =
     useState<ResolvedCardMediaState | null>(null)
@@ -341,14 +370,23 @@ export function StudyScreen({
   const [displayElapsedMs, setDisplayElapsedMs] = useState(0)
   const [autoAdvancePaused, setAutoAdvancePaused] = useState(false)
 
+  const isMountedRef = useRef(true)
+  const deckRef = useRef(deck)
+  const allDecksRef = useRef(allDecks)
+  const queueRef = useRef(queue)
   const outerSingleTouchRef = useRef<OuterSingleTouchState | null>(null)
   const outerTwoFingerTouchRef = useRef<OuterTwoFingerTouchState | null>(null)
   const lastTouchEndMsRef = useRef<number>(0)
   const undoFlashTimerRef = useRef<number | null>(null)
-  const mobileActionsMenuRef = useRef<HTMLDivElement>(null)
+  const moreMenuRef = useRef<HTMLDivElement>(null)
   const touchGesturesEnabledRef = useRef(touchGesturesEnabled)
   const isFlippedRef = useRef(isFlipped)
-  const showControlsGuideRef = useRef(showControlsGuide)
+  const anyModalOpen =
+    showControlsGuide ||
+    showEditNoteModal ||
+    showDeckOptionsModal ||
+    deleteConfirmTarget !== null
+  const anyModalOpenRef = useRef(anyModalOpen)
   const frontIframeRef = useRef<HTMLIFrameElement>(null)
   const backIframeRef = useRef<HTMLIFrameElement>(null)
   const readyFramesRef = useRef<Set<string>>(new Set())
@@ -368,9 +406,28 @@ export function StudyScreen({
   )
 
   const currentCard = queue[0] ?? null
-  const canUndoAction = isFlipped || lastUndo !== null
+  const canUndoAction = isFlipped || canGlobalUndo
   const currentDragScope = `${currentCard?.id ?? ''}:${isFlipped ? 'back' : 'front'}`
   const currentDragScopeRef = useRef(currentDragScope)
+
+  useEffect(() => {
+    isMountedRef.current = true
+    return () => {
+      isMountedRef.current = false
+    }
+  }, [])
+
+  useEffect(() => {
+    deckRef.current = deck
+  }, [deck])
+
+  useEffect(() => {
+    allDecksRef.current = allDecks
+  }, [allDecks])
+
+  useEffect(() => {
+    queueRef.current = queue
+  }, [queue])
 
   useEffect(() => {
     touchGesturesEnabledRef.current = touchGesturesEnabled
@@ -381,8 +438,8 @@ export function StudyScreen({
   }, [isFlipped])
 
   useEffect(() => {
-    showControlsGuideRef.current = showControlsGuide
-  }, [showControlsGuide])
+    anyModalOpenRef.current = anyModalOpen
+  }, [anyModalOpen])
 
   useEffect(() => {
     currentDragScopeRef.current = currentDragScope
@@ -396,24 +453,24 @@ export function StudyScreen({
     }
   }, [])
 
-  // Close mobile actions dropdown on outside click or Escape
+  // Close unified ⋮ menu on outside click or Escape
   useEffect(() => {
-    if (!showMobileActionsMenu) return
+    if (!showMoreMenu) return
 
     function handlePointerDown(event: MouseEvent | globalThis.TouchEvent) {
       const target = event.target as Node | null
       if (
-        mobileActionsMenuRef.current &&
+        moreMenuRef.current &&
         target &&
-        !mobileActionsMenuRef.current.contains(target)
+        !moreMenuRef.current.contains(target)
       ) {
-        setShowMobileActionsMenu(false)
+        setShowMoreMenu(false)
       }
     }
 
     function handleEscape(event: KeyboardEvent) {
       if (event.key === 'Escape') {
-        setShowMobileActionsMenu(false)
+        setShowMoreMenu(false)
       }
     }
 
@@ -425,7 +482,7 @@ export function StudyScreen({
       document.removeEventListener('touchstart', handlePointerDown)
       window.removeEventListener('keydown', handleEscape)
     }
-  }, [showMobileActionsMenu])
+  }, [showMoreMenu])
 
   const triggerUndoFlash = useCallback((label: string) => {
     if (undoFlashTimerRef.current !== null) {
@@ -437,6 +494,27 @@ export function StudyScreen({
       undoFlashTimerRef.current = null
     }, 900)
   }, [])
+
+  // Register local Unflip handler so Ctrl+Z unflips Back -> Front before popping global Undo
+  useEffect(() => {
+    registerLocalUndoHandler(() => {
+      if (typeansFocusedRef.current || anyModalOpenRef.current) {
+        return true
+      }
+      if (isFlippedRef.current) {
+        frozenAnswerElapsedMsRef.current = null
+        setIsFlipped(false)
+        setPreviewIntervals(null)
+        triggerUndoFlash('Returned to question')
+        onNotify('Returned to question', 'info')
+        return true
+      }
+      return false
+    })
+    return () => {
+      registerLocalUndoHandler(null)
+    }
+  }, [registerLocalUndoHandler, triggerUndoFlash, onNotify])
 
   const currentCardOptions = useMemo<ResolvedDeckOptions>(() => {
     if (currentCard) {
@@ -474,16 +552,18 @@ export function StudyScreen({
     [queue, countsAnchor, studyDate],
   )
 
-  // Initial session load: resolve options, daily limits, per-deck FSRS-6 schedulers, and build ordered queue
+  // Initial session load (and explicit reload after Deck Options save)
   useEffect(() => {
     let cancelled = false
     const now = new Date()
-    const subtreeIds = getSubtreeDeckIds(deck, allDecks)
+    const activeDeck = deckRef.current
+    const decksSnapshot = allDecksRef.current
+    const subtreeIds = getSubtreeDeckIds(activeDeck, decksSnapshot)
 
     Promise.all([
       getFsrsScheduler(),
-      fetchDueStudyCards(userId, deck, allDecks),
-      fetchResolvedDeckContext(userId, allDecks, now).catch(() => null),
+      fetchDueStudyCards(userId, activeDeck, decksSnapshot),
+      fetchResolvedDeckContext(userId, decksSnapshot, now).catch(() => null),
       fetchUpcomingReviewLoadByDate(userId, subtreeIds, now).catch(
         () => new Map<string, number>(),
       ),
@@ -499,7 +579,7 @@ export function StudyScreen({
         // Build per-deck FSRS-6 schedulers for every deck in this subtree
         const schedMap = new Map<string, KiokuScheduler>()
         const deckIdsNeeded = new Set<string>([
-          deck.id,
+          activeDeck.id,
           ...subtreeIds,
           ...dueCards.map((c) => c.deck_id),
         ])
@@ -521,8 +601,8 @@ export function StudyScreen({
         const orderedQueue = resolvedCtx
           ? buildStudyQueue({
               cards: dueCards,
-              selectedDeck: deck,
-              allDecks,
+              selectedDeck: activeDeck,
+              allDecks: decksSnapshot,
               optionsByDeckId: resolvedOptsMap,
               studiedTodayByDeckId: resolvedCtx.studiedTodayByDeckId,
               schedulersByDeckId: schedMap,
@@ -537,6 +617,8 @@ export function StudyScreen({
         setSchedulersByDeckId(schedMap)
         setQueue(orderedQueue)
         setCountsAnchor(now)
+        setIsFlipped(false)
+        setPreviewIntervals(null)
         questionStartedAtMsRef.current = Date.now()
         frozenAnswerElapsedMsRef.current = null
         setDisplayElapsedMs(0)
@@ -558,7 +640,7 @@ export function StudyScreen({
     return () => {
       cancelled = true
     }
-  }, [userId, deck, allDecks])
+  }, [userId, deck.id, sessionReloadTick])
 
   const notifyAudioIdle = useCallback(() => {
     isAudioPlayingRef.current = false
@@ -764,10 +846,10 @@ export function StudyScreen({
   }, [userId, currentCard, currentCardResolvedMedia])
 
   const frontFrameId = currentCard
-    ? `front:${currentCard.id}:${isDark ? 'dark' : 'light'}`
+    ? `front:${currentCard.id}:${isDark ? 'dark' : 'light'}:${noteEditRev}`
     : 'front'
   const backFrameId = currentCard
-    ? `back:${currentCard.id}:${isDark ? 'dark' : 'light'}`
+    ? `back:${currentCard.id}:${isDark ? 'dark' : 'light'}:${noteEditRev}`
     : 'back'
 
   const injectAssetsIntoFrame = useCallback(
@@ -907,7 +989,7 @@ export function StudyScreen({
           !fromBack ||
           !isFlippedRef.current ||
           !touchGesturesEnabledRef.current ||
-          showControlsGuideRef.current
+          anyModalOpenRef.current
         ) {
           setDragFeedback(IDLE_DRAG_FEEDBACK)
           return
@@ -930,7 +1012,7 @@ export function StudyScreen({
         typeof payload.gesture === 'string'
       ) {
         setDragFeedback(IDLE_DRAG_FEEDBACK)
-        if (!touchGesturesEnabledRef.current || showControlsGuideRef.current) {
+        if (!touchGesturesEnabledRef.current || anyModalOpenRef.current) {
           return
         }
         const gesture = payload.gesture as StudyGesture
@@ -1227,7 +1309,7 @@ export function StudyScreen({
       }
 
       if (command === 'undo') {
-        // Step 1: If Answer is showing, unflip back to Question without touching DB.
+        // Step 1: If Answer is showing, unflip back to Question locally without touching DB.
         if (isFlipped) {
           frozenAnswerElapsedMsRef.current = null
           setIsFlipped(false)
@@ -1237,81 +1319,9 @@ export function StudyScreen({
           return
         }
 
-        // Step 2: On Question side, roll back the last reviewed card if one exists.
-        if (!lastUndo) return
-        setBusy(true)
-        try {
-          const undoScheduler =
-            schedulersByDeckId.get(lastUndo.studyCard.deck_id) ??
-            defaultScheduler ??
-            currentCardScheduler
-
-          const rolledBackCard = undoScheduler.rollback({
-            card: lastUndo.updatedFsrsCard,
-            revlog: lastUndo.revlog,
-          })
-
-          await undoCardReview({
-            userId,
-            cardId: lastUndo.studyCard.id,
-            restoredCard: rolledBackCard,
-            revlogId: lastUndo.revlogId,
-            unsuspend: Boolean(lastUndo.suspendedByLeech),
-          })
-
-          if (lastUndo.addedLeechTag) {
-            await removeTagFromNote(userId, lastUndo.studyCard.note.id, 'leech')
-          }
-
-          if (
-            lastUndo.buriedSiblingIds &&
-            lastUndo.buriedSiblingIds.length > 0
-          ) {
-            await bulkSetCardsBuriedUntil(
-              userId,
-              lastUndo.buriedSiblingIds,
-              null,
-            )
-          }
-
-          const restoredStudyCard: StudyCard = {
-            ...lastUndo.studyCard,
-            fsrs_state: rolledBackCard,
-            due: rolledBackCard.dueAt.toISOString(),
-            suspended: false,
-            note: lastUndo.addedLeechTag
-              ? {
-                  ...lastUndo.studyCard.note,
-                  tags: lastUndo.studyCard.note.tags.filter(
-                    (t) => t.toLowerCase() !== 'leech',
-                  ),
-                }
-              : lastUndo.studyCard.note,
-          }
-
-          setQueue((prev) => {
-            const withoutRequeued = lastUndo.requeued
-              ? prev.filter((item) => item.id !== lastUndo.studyCard.id)
-              : prev
-            const restoredSiblings = lastUndo.removedSiblingCards ?? []
-            return [restoredStudyCard, ...withoutRequeued, ...restoredSiblings]
-          })
-          setCountsAnchor(new Date())
-          setLastUndo(null)
-          typedAnswerRef.current = ''
-          typeansFocusedRef.current = false
-          setSubmittedTypedAnswer('')
-          setIsFlipped(false)
-          setPreviewIntervals(null)
-          setReviewedCount((prev) => Math.max(0, prev - 1))
-          resetCardTimer()
-          triggerUndoFlash('Undid last review')
-          onNotify('Undid last review', 'info')
-        } catch (err: unknown) {
-          setError(formatFriendlyError(err, 'Unable to undo the last review.'))
-        } finally {
-          setBusy(false)
-        }
+        // Step 2: On Question side (or completion screen), pop the global Undo stack.
+        if (!canGlobalUndo || isUndoing) return
+        void performUndo()
         return
       }
 
@@ -1320,9 +1330,21 @@ export function StudyScreen({
         setBusy(true)
         try {
           const now = new Date()
+          const targetCard = currentCard
+          const buriedSnapshot = {
+            id: targetCard.id,
+            buried_until: targetCard.buried_until,
+            buried_until_date: targetCard.buried_until_date ?? null,
+          }
           const buriedUntil = getNextFourAmLocal(now)
-          await buryCard(userId, currentCard.id, buriedUntil, studyDate)
-          setQueue((prev) => promoteReadyCard(prev.slice(1), now))
+          await buryCard(userId, targetCard.id, buriedUntil, studyDate)
+
+          setQueue((prev) =>
+            promoteReadyCard(
+              prev.filter((item) => item.id !== targetCard.id),
+              now,
+            ),
+          )
           setCountsAnchor(now)
           typedAnswerRef.current = ''
           typeansFocusedRef.current = false
@@ -1330,7 +1352,31 @@ export function StudyScreen({
           setIsFlipped(false)
           setPreviewIntervals(null)
           resetCardTimer()
-          onNotify('Card buried until 4:00 AM', 'info')
+
+          pushUndo({
+            label: 'Bury',
+            deckId: targetCard.deck_id,
+            cardId: targetCard.id,
+            undo: async () => {
+              await restoreCardsBuriedSnapshots(userId, [buriedSnapshot])
+              if (isMountedRef.current) {
+                setQueue((prev) => [
+                  targetCard,
+                  ...prev.filter((item) => item.id !== targetCard.id),
+                ])
+                setCountsAnchor(new Date())
+                typedAnswerRef.current = ''
+                typeansFocusedRef.current = false
+                setSubmittedTypedAnswer('')
+                setIsFlipped(false)
+                setPreviewIntervals(null)
+                resetCardTimer()
+                triggerUndoFlash('Undid bury')
+              }
+            },
+          })
+
+          onNotify('Card buried until 4:00 AM', 'info', { canUndo: true })
         } catch (err: unknown) {
           setError(formatFriendlyError(err, 'Unable to bury this card.'))
         } finally {
@@ -1344,8 +1390,19 @@ export function StudyScreen({
         setBusy(true)
         try {
           const now = new Date()
-          await suspendCard(userId, currentCard.id)
-          setQueue((prev) => promoteReadyCard(prev.slice(1), now))
+          const targetCard = currentCard
+          const suspendedSnapshot = {
+            id: targetCard.id,
+            suspended: targetCard.suspended,
+          }
+          await suspendCard(userId, targetCard.id)
+
+          setQueue((prev) =>
+            promoteReadyCard(
+              prev.filter((item) => item.id !== targetCard.id),
+              now,
+            ),
+          )
           setCountsAnchor(now)
           typedAnswerRef.current = ''
           typeansFocusedRef.current = false
@@ -1353,7 +1410,31 @@ export function StudyScreen({
           setIsFlipped(false)
           setPreviewIntervals(null)
           resetCardTimer()
-          onNotify('Card suspended', 'info')
+
+          pushUndo({
+            label: 'Suspend',
+            deckId: targetCard.deck_id,
+            cardId: targetCard.id,
+            undo: async () => {
+              await restoreCardsSuspendedSnapshots(userId, [suspendedSnapshot])
+              if (isMountedRef.current) {
+                setQueue((prev) => [
+                  targetCard,
+                  ...prev.filter((item) => item.id !== targetCard.id),
+                ])
+                setCountsAnchor(new Date())
+                typedAnswerRef.current = ''
+                typeansFocusedRef.current = false
+                setSubmittedTypedAnswer('')
+                setIsFlipped(false)
+                setPreviewIntervals(null)
+                resetCardTimer()
+                triggerUndoFlash('Undid suspend')
+              }
+            },
+          })
+
+          onNotify('Card suspended', 'info', { canUndo: true })
         } catch (err: unknown) {
           setError(formatFriendlyError(err, 'Unable to suspend this card.'))
         } finally {
@@ -1384,7 +1465,8 @@ export function StudyScreen({
       setBusy(true)
       try {
         const now = new Date()
-        const wasReviewCard = currentCard.fsrs_state.state === State.Review
+        const reviewedCard = currentCard
+        const wasReviewCard = reviewedCard.fsrs_state.state === State.Review
 
         const rawElapsedMs =
           frozenAnswerElapsedMsRef.current ??
@@ -1396,7 +1478,7 @@ export function StudyScreen({
 
         const result = reviewCardWithOptions(
           currentCardScheduler,
-          currentCard.fsrs_state,
+          reviewedCard.fsrs_state,
           grade,
           now,
           currentCardOptions,
@@ -1405,7 +1487,7 @@ export function StudyScreen({
 
         const revlogId = await saveCardReview({
           userId,
-          cardId: currentCard.id,
+          cardId: reviewedCard.id,
           updatedCard: result.card,
           revlog: result.revlog,
           durationMs: cappedDurationMs,
@@ -1430,15 +1512,17 @@ export function StudyScreen({
           ) {
             addedLeechTag = await addTagToNote(
               userId,
-              currentCard.note.id,
+              reviewedCard.note.id,
               'leech',
             )
             if (currentCardOptions.leech_action === 'suspend') {
-              await suspendCard(userId, currentCard.id)
+              await suspendCard(userId, reviewedCard.id)
               suspendedByLeech = true
-              onNotify('Card marked as a leech and suspended', 'info')
+              onNotify('Card marked as a leech and suspended', 'info', {
+                canUndo: true,
+              })
             } else {
-              onNotify('Card marked as a leech', 'info')
+              onNotify('Card marked as a leech', 'info', { canUndo: true })
             }
           }
         }
@@ -1446,8 +1530,8 @@ export function StudyScreen({
         // Sibling burying immediately after grading
         const buriedSiblingIds = await burySiblingCards(
           userId,
-          currentCard.note_id,
-          currentCard.id,
+          reviewedCard.note_id,
+          reviewedCard.id,
           studyDate,
           currentCardOptions,
           now,
@@ -1455,18 +1539,18 @@ export function StudyScreen({
         const buriedSiblingIdSet = new Set(buriedSiblingIds)
 
         const updatedTags = addedLeechTag
-          ? [...currentCard.note.tags, 'leech']
-          : currentCard.note.tags
+          ? [...reviewedCard.note.tags, 'leech']
+          : reviewedCard.note.tags
 
         const updatedStudyCard: StudyCard = {
-          ...currentCard,
+          ...reviewedCard,
           fsrs_state: result.card,
           due: result.card.dueAt.toISOString(),
           buried_until: null,
           buried_until_date: null,
           suspended: suspendedByLeech,
           note: {
-            ...currentCard.note,
+            ...reviewedCard.note,
             tags: updatedTags,
           },
         }
@@ -1476,12 +1560,15 @@ export function StudyScreen({
           !suspendedByLeech &&
           classifyCardQueue(updatedStudyCard, now, studyDate) !== null
 
-        let removedSiblings: StudyCard[] = []
+        const removedSiblings =
+          buriedSiblingIdSet.size > 0
+            ? queueRef.current
+                .slice(1)
+                .filter((c) => buriedSiblingIdSet.has(c.id))
+            : []
+
         setQueue((prev) => {
-          const rest = prev.slice(1)
-          if (buriedSiblingIdSet.size > 0) {
-            removedSiblings = rest.filter((c) => buriedSiblingIdSet.has(c.id))
-          }
+          const rest = prev.filter((c) => c.id !== reviewedCard.id)
           const filteredRest =
             buriedSiblingIdSet.size > 0
               ? rest.filter((c) => !buriedSiblingIdSet.has(c.id))
@@ -1492,16 +1579,48 @@ export function StudyScreen({
           return promoteReadyCard(nextQueue, now)
         })
 
-        setLastUndo({
-          studyCard: currentCard,
-          updatedFsrsCard: result.card,
+        // Snapshot exact pre-review row fields so Undo works both in Study and after exiting
+        const reviewRestoreSnapshot = {
+          cardId: reviewedCard.id,
+          fsrs_state: reviewedCard.fsrs_state,
+          due: reviewedCard.due,
+          suspended: reviewedCard.suspended,
+          buried_until: reviewedCard.buried_until,
+          buried_until_date: reviewedCard.buried_until_date ?? null,
           revlogId,
-          revlog: result.revlog,
-          requeued,
-          buriedSiblingIds,
-          removedSiblingCards: removedSiblings,
+          noteId: reviewedCard.note.id,
           addedLeechTag,
-          suspendedByLeech,
+          buriedSiblingIds,
+        }
+
+        pushUndo({
+          label: 'Review',
+          deckId: reviewedCard.deck_id,
+          cardId: reviewedCard.id,
+          undo: async () => {
+            await restoreCardReviewSnapshot(userId, reviewRestoreSnapshot)
+            if (isMountedRef.current) {
+              setQueue((prev) => {
+                const withoutCurrent = prev.filter(
+                  (item) => item.id !== reviewedCard.id,
+                )
+                const existingIds = new Set(withoutCurrent.map((c) => c.id))
+                const siblingsToRestore = removedSiblings.filter(
+                  (s) => !existingIds.has(s.id),
+                )
+                return [reviewedCard, ...withoutCurrent, ...siblingsToRestore]
+              })
+              setCountsAnchor(new Date())
+              typedAnswerRef.current = ''
+              typeansFocusedRef.current = false
+              setSubmittedTypedAnswer('')
+              setIsFlipped(false)
+              setPreviewIntervals(null)
+              setReviewedCount((prev) => Math.max(0, prev - 1))
+              resetCardTimer()
+              triggerUndoFlash('Undid review')
+            }
+          },
         })
 
         setCountsAnchor(now)
@@ -1527,9 +1646,10 @@ export function StudyScreen({
       currentCard,
       currentCardOptions,
       isFlipped,
-      lastUndo,
-      schedulersByDeckId,
-      defaultScheduler,
+      canGlobalUndo,
+      isUndoing,
+      performUndo,
+      pushUndo,
       studyDate,
       userId,
       resetCardTimer,
@@ -1542,6 +1662,166 @@ export function StudyScreen({
     dispatchCommandRef.current = dispatchCommand
   }, [dispatchCommand])
 
+  // In-place Edit Note save handler (preserves study session + pushes global Undo)
+  const handleEditNoteSaved = useCallback(
+    (payload: EditNoteSavedPayload) => {
+      setShowEditNoteModal(false)
+
+      const applyNoteUpdate = (
+        fields: Record<string, string>,
+        tags: string[],
+      ) => {
+        setQueue((prev) =>
+          prev.map((card) =>
+            card.note_id === payload.noteId
+              ? {
+                  ...card,
+                  note: {
+                    ...card.note,
+                    fields,
+                    tags,
+                  },
+                }
+              : card,
+          ),
+        )
+        setResolvedMedia(null)
+        setResolvedImages(null)
+        setNoteEditRev((rev) => rev + 1)
+      }
+
+      applyNoteUpdate(payload.nextFields, payload.nextTags)
+
+      pushUndo({
+        label: 'Edit Note',
+        deckId: deckRef.current.id,
+        cardId: currentCard?.id,
+        undo: async () => {
+          await restoreNoteEditSnapshot(userId, {
+            noteId: payload.noteId,
+            previousFields: payload.previousFields,
+            previousTags: payload.previousTags,
+            addedCardIds: payload.addedCardIds,
+          })
+          if (isMountedRef.current) {
+            applyNoteUpdate(payload.previousFields, payload.previousTags)
+            triggerUndoFlash('Undid note edit')
+          }
+        },
+      })
+
+      if (payload.emptyCardCount > 0) {
+        onNotify(
+          `Note updated · ${payload.emptyCardCount} empty ${payload.emptyCardCount === 1 ? 'card' : 'cards'} left`,
+          'info',
+          { canUndo: true },
+        )
+      } else if (payload.addedCount > 0) {
+        onNotify(
+          `Note updated · +${payload.addedCount} new ${payload.addedCount === 1 ? 'card' : 'cards'}`,
+          'success',
+          { canUndo: true },
+        )
+      } else {
+        onNotify('Note updated', 'success', { canUndo: true })
+      }
+    },
+    [userId, currentCard?.id, pushUndo, triggerUndoFlash, onNotify],
+  )
+
+  // Open Delete Note confirmation modal with exact card count for this note
+  const handleStartDeleteNote = useCallback(async () => {
+    if (!currentCard || busy) return
+    const target = currentCard
+    setShowMoreMenu(false)
+    setError(null)
+    try {
+      const cardCount = await countCardsForNote(userId, target.note_id)
+      setDeleteConfirmTarget({ card: target, cardCount: Math.max(1, cardCount) })
+    } catch {
+      setDeleteConfirmTarget({ card: target, cardCount: 1 })
+    }
+  }, [currentCard, busy, userId])
+
+  // Confirm Delete Note: snapshot notes + cards + revlog BEFORE deleting, push global Undo
+  const handleConfirmDeleteNote = useCallback(async () => {
+    if (!deleteConfirmTarget || deletingNote) return
+    const targetCard = deleteConfirmTarget.card
+    setDeletingNote(true)
+    setError(null)
+
+    try {
+      const snapshot = await snapshotNotesForDeletion(userId, [
+        targetCard.note_id,
+      ])
+      await deleteNotes(userId, [targetCard.note_id])
+
+      const now = new Date()
+      const removedFromQueue = queueRef.current.filter(
+        (c) => c.note_id === targetCard.note_id,
+      )
+      const orderedRestored = [
+        targetCard,
+        ...removedFromQueue.filter((c) => c.id !== targetCard.id),
+      ]
+
+      setQueue((prev) =>
+        promoteReadyCard(
+          prev.filter((c) => c.note_id !== targetCard.note_id),
+          now,
+        ),
+      )
+      setCountsAnchor(now)
+      setDeleteConfirmTarget(null)
+      typedAnswerRef.current = ''
+      typeansFocusedRef.current = false
+      setSubmittedTypedAnswer('')
+      setIsFlipped(false)
+      setPreviewIntervals(null)
+      resetCardTimer()
+
+      pushUndo({
+        label: 'Delete Note',
+        deckId: targetCard.deck_id,
+        cardId: targetCard.id,
+        undo: async () => {
+          await restoreDeletedNotesSnapshot(userId, snapshot)
+          if (isMountedRef.current) {
+            setQueue((prev) => {
+              const existingIds = new Set(prev.map((c) => c.id))
+              const toRestore = orderedRestored.filter(
+                (c) => !existingIds.has(c.id),
+              )
+              return [...toRestore, ...prev]
+            })
+            setCountsAnchor(new Date())
+            typedAnswerRef.current = ''
+            typeansFocusedRef.current = false
+            setSubmittedTypedAnswer('')
+            setIsFlipped(false)
+            setPreviewIntervals(null)
+            resetCardTimer()
+            triggerUndoFlash('Restored note')
+          }
+        },
+      })
+
+      onNotify('Note deleted', 'info', { canUndo: true })
+    } catch (err: unknown) {
+      setError(formatFriendlyError(err, 'Unable to delete this note.'))
+    } finally {
+      setDeletingNote(false)
+    }
+  }, [
+    deleteConfirmTarget,
+    deletingNote,
+    userId,
+    pushUndo,
+    resetCardTimer,
+    triggerUndoFlash,
+    onNotify,
+  ])
+
   // Auto Advance engine (cleanly cancels on manual actions, pause, flip, card change, modal open, or unmount)
   useEffect(() => {
     if (
@@ -1549,7 +1829,7 @@ export function StudyScreen({
       busy ||
       !currentCard ||
       autoAdvancePaused ||
-      showControlsGuide ||
+      anyModalOpen ||
       !autoAdvanceConfigured
     ) {
       return
@@ -1635,7 +1915,7 @@ export function StudyScreen({
     currentCard,
     isFlipped,
     autoAdvancePaused,
-    showControlsGuide,
+    anyModalOpen,
     autoAdvanceConfigured,
     currentCardOptions.auto_advance,
     simpleGradingMode,
@@ -1645,7 +1925,7 @@ export function StudyScreen({
   // Desktop keyboard shortcuts wired to the central command handler
   useEffect(() => {
     function handleKeyDown(event: KeyboardEvent) {
-      if (showControlsGuide) {
+      if (anyModalOpen) {
         return
       }
       if (event.repeat || event.ctrlKey || event.metaKey || event.altKey) {
@@ -1735,7 +2015,7 @@ export function StudyScreen({
       window.removeEventListener('keydown', handleKeyDown)
     }
   }, [
-    showControlsGuide,
+    anyModalOpen,
     dispatchCommand,
     isFlipped,
     simpleGradingMode,
@@ -1747,7 +2027,7 @@ export function StudyScreen({
 
   // Outer card container touch handlers (mirror iframe gesture rules for fallback & completion screen)
   function handleTouchStart(event: TouchEvent<HTMLDivElement>) {
-    if (!touchGesturesEnabled || showControlsGuide) {
+    if (!touchGesturesEnabled || anyModalOpen) {
       outerSingleTouchRef.current = null
       outerTwoFingerTouchRef.current = null
       setDragFeedback(IDLE_DRAG_FEEDBACK)
@@ -1838,7 +2118,7 @@ export function StudyScreen({
   }
 
   function handleTouchMove(event: TouchEvent<HTMLDivElement>) {
-    if (!touchGesturesEnabled || showControlsGuide) return
+    if (!touchGesturesEnabled || anyModalOpen) return
 
     const twoFinger = outerTwoFingerTouchRef.current
     if (twoFinger) {
@@ -1893,21 +2173,25 @@ export function StudyScreen({
         setDragFeedback(IDLE_DRAG_FEEDBACK)
         return
       }
-      const thresholdMet =
-        absX >= SWIPE_THRESHOLD_PX && absX > absY * SWIPE_DIRECTION_RATIO
-      setDragFeedback({
-        scope: currentDragScope,
-        dx,
-        thresholdMet,
-        active: true,
-      })
+      if (absX >= SWIPE_FEEDBACK_START_PX) {
+        const thresholdMet =
+          absX >= SWIPE_THRESHOLD_PX && absX > absY * SWIPE_DIRECTION_RATIO
+        setDragFeedback({
+          scope: currentDragScope,
+          dx,
+          thresholdMet,
+          active: true,
+        })
+      } else {
+        setDragFeedback(IDLE_DRAG_FEEDBACK)
+      }
     }
   }
 
   function handleTouchEnd(event: TouchEvent<HTMLDivElement>) {
     lastTouchEndMsRef.current = Date.now()
 
-    if (!touchGesturesEnabled || showControlsGuide) {
+    if (!touchGesturesEnabled || anyModalOpen) {
       outerSingleTouchRef.current = null
       outerTwoFingerTouchRef.current = null
       setDragFeedback(IDLE_DRAG_FEEDBACK)
@@ -1961,8 +2245,6 @@ export function StudyScreen({
 
     const dx = ended.clientX - state.startX
     const dy = ended.clientY - state.startY
-    const absX = Math.abs(dx)
-    const absY = Math.abs(dy)
     const duration = Date.now() - state.startTime
 
     if (state.hadSelectionAtStart || hasActiveTextSelection()) return
@@ -1973,8 +2255,7 @@ export function StudyScreen({
         !state.inDeadzone &&
         !state.interactive &&
         state.axisLock !== 'vertical' &&
-        absX >= SWIPE_THRESHOLD_PX &&
-        absX > absY * SWIPE_DIRECTION_RATIO
+        isHorizontalSwipeTriggered(dx, dy, duration)
       ) {
         void dispatchCommand(dx > 0 ? 'rate-good' : 'rate-again')
       }
@@ -2016,7 +2297,7 @@ export function StudyScreen({
 
   const activeDragFeedback =
     touchGesturesEnabled &&
-    !showControlsGuide &&
+    !anyModalOpen &&
     dragFeedback.scope === currentDragScope
       ? dragFeedback
       : IDLE_DRAG_FEEDBACK
@@ -2024,7 +2305,7 @@ export function StudyScreen({
   const visualDragOffset = computeVisualDragOffset(activeDragFeedback.dx)
   const dragDirection: 'left' | 'right' | null =
     activeDragFeedback.active &&
-    Math.abs(activeDragFeedback.dx) >= SWIPE_LOCK_SLOP_PX
+    Math.abs(activeDragFeedback.dx) >= SWIPE_FEEDBACK_START_PX
       ? activeDragFeedback.dx < 0
         ? 'left'
         : 'right'
@@ -2033,9 +2314,18 @@ export function StudyScreen({
     dragDirection !== null
       ? Math.min(
           1,
-          0.35 + (Math.abs(activeDragFeedback.dx) / SWIPE_THRESHOLD_PX) * 0.65,
+          0.4 +
+            ((Math.abs(activeDragFeedback.dx) - SWIPE_FEEDBACK_START_PX) /
+              Math.max(1, SWIPE_THRESHOLD_PX - SWIPE_FEEDBACK_START_PX)) *
+              0.6,
         )
       : 0
+
+  const undoTooltip = isFlipped
+    ? 'Unflip (Z)'
+    : canGlobalUndo
+      ? `Undo ${topUndoLabel ?? 'Action'} (Z)`
+      : 'Nothing to undo'
 
   const shortcutLegend = useMemo(() => {
     const parts: string[] = []
@@ -2075,7 +2365,7 @@ export function StudyScreen({
     <div className="flex min-h-dvh flex-col bg-bg text-text">
       {/* Slim zero-distraction top bar */}
       <header className="sticky top-0 z-20 border-b border-border bg-surface">
-        <div className="mx-auto flex h-14 max-w-3xl items-center justify-between gap-1.5 px-2.5 sm:gap-2 sm:px-4">
+        <div className="mx-auto flex h-14 max-w-3xl items-center justify-between gap-2 px-2.5 sm:px-4">
           <div className="flex min-w-0 items-center gap-1.5 sm:gap-3">
             <button
               type="button"
@@ -2089,13 +2379,14 @@ export function StudyScreen({
             </button>
 
             <div className="flex min-w-0 items-center gap-2">
-              <span className="hidden truncate font-serif text-sm font-semibold text-text sm:inline sm:text-base">
+              <span className="truncate font-serif text-sm font-semibold text-text sm:text-base">
                 {deck.name}
               </span>
               <QueueCounters counts={queueCounts} compact />
             </div>
           </div>
 
+          {/* Right side: optional quiet timer/auto pill + 3 clean icon buttons (Undo, Controls ?, More ⋮) */}
           <div className="flex shrink-0 items-center gap-0.5 sm:gap-1">
             {currentCard && currentCardOptions.show_timer && (
               <span
@@ -2127,22 +2418,18 @@ export function StudyScreen({
               </button>
             )}
 
-            {/* Undo: compact 44x44 icon button on phone, text button on tablet/desktop */}
+            {/* 1. Undo (↶) */}
             <button
               type="button"
-              disabled={!canUndoAction || busy}
+              disabled={!canUndoAction || busy || isUndoing}
               onClick={() => void dispatchCommand('undo')}
-              aria-label={
-                isFlipped ? 'Flip back to question' : 'Undo last review'
-              }
-              title={
-                isFlipped ? 'Flip back to question (Z)' : 'Undo last review (Z)'
-              }
-              className="inline-flex min-h-[44px] min-w-[44px] items-center justify-center rounded-md text-xs font-medium text-text-muted transition-colors hover:bg-surface-subtle hover:text-text disabled:cursor-not-allowed disabled:opacity-35 sm:min-h-[36px] sm:min-w-0 sm:px-2.5"
+              aria-label={undoTooltip}
+              title={undoTooltip}
+              className="inline-flex min-h-[44px] min-w-[44px] items-center justify-center rounded-md border border-transparent text-text-muted transition-colors hover:border-border hover:bg-surface-subtle hover:text-text disabled:cursor-not-allowed disabled:opacity-35"
             >
               <svg
-                width="17"
-                height="17"
+                width="18"
+                height="18"
                 viewBox="0 0 24 24"
                 fill="none"
                 stroke="currentColor"
@@ -2150,93 +2437,13 @@ export function StudyScreen({
                 strokeLinecap="round"
                 strokeLinejoin="round"
                 aria-hidden="true"
-                className="sm:hidden"
               >
                 <path d="M9 14 4 9l5-5" />
                 <path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11" />
               </svg>
-              <span className="hidden sm:inline">Undo</span>
             </button>
 
-            {/* Tablet/Desktop inline Bury & Suspend */}
-            <button
-              type="button"
-              disabled={!currentCard || busy}
-              onClick={() => void dispatchCommand('bury')}
-              title="Bury until 4:00 AM (B)"
-              className="hidden min-h-[36px] rounded-md px-2.5 text-xs font-medium text-text-muted transition-colors hover:bg-surface-subtle hover:text-text disabled:cursor-not-allowed disabled:opacity-35 sm:inline-flex sm:items-center"
-            >
-              Bury
-            </button>
-            <button
-              type="button"
-              disabled={!currentCard || busy}
-              onClick={() => void dispatchCommand('suspend')}
-              title="Suspend card (S)"
-              className="hidden min-h-[36px] rounded-md px-2.5 text-xs font-medium text-text-muted transition-colors hover:bg-surface-subtle hover:text-stamp disabled:cursor-not-allowed disabled:opacity-35 sm:inline-flex sm:items-center"
-            >
-              Suspend
-            </button>
-
-            {/* Phone-only compact card actions menu (Bury / Suspend) to prevent 360px overlap */}
-            <div ref={mobileActionsMenuRef} className="relative sm:hidden">
-              <button
-                type="button"
-                disabled={!currentCard || busy}
-                onClick={() => setShowMobileActionsMenu((prev) => !prev)}
-                aria-label="More card actions"
-                aria-haspopup="menu"
-                aria-expanded={showMobileActionsMenu}
-                className="inline-flex min-h-[44px] min-w-[44px] items-center justify-center rounded-md border border-transparent text-text-muted transition-colors hover:border-border hover:bg-surface-subtle hover:text-text disabled:cursor-not-allowed disabled:opacity-35"
-              >
-                <svg
-                  width="18"
-                  height="18"
-                  viewBox="0 0 24 24"
-                  fill="currentColor"
-                  aria-hidden="true"
-                >
-                  <circle cx="5" cy="12" r="1.75" />
-                  <circle cx="12" cy="12" r="1.75" />
-                  <circle cx="19" cy="12" r="1.75" />
-                </svg>
-              </button>
-
-              {showMobileActionsMenu && (
-                <div
-                  role="menu"
-                  className="absolute right-0 mt-1.5 w-44 overflow-hidden rounded-md border border-border bg-surface py-1"
-                >
-                  <button
-                    type="button"
-                    role="menuitem"
-                    disabled={!currentCard || busy}
-                    onClick={() => {
-                      setShowMobileActionsMenu(false)
-                      void dispatchCommand('bury')
-                    }}
-                    className="flex min-h-[44px] w-full items-center justify-between px-3 text-left text-sm text-text transition-colors hover:bg-surface-subtle disabled:opacity-40"
-                  >
-                    <span>Bury card</span>
-                    <span className="text-[11px] text-text-muted">4 AM</span>
-                  </button>
-                  <button
-                    type="button"
-                    role="menuitem"
-                    disabled={!currentCard || busy}
-                    onClick={() => {
-                      setShowMobileActionsMenu(false)
-                      void dispatchCommand('suspend')
-                    }}
-                    className="flex min-h-[44px] w-full items-center justify-between px-3 text-left text-sm text-stamp transition-colors hover:bg-surface-subtle disabled:opacity-40"
-                  >
-                    <span>Suspend card</span>
-                  </button>
-                </div>
-              )}
-            </div>
-
-            {/* Always-visible 44x44 Controls Guide button (phone, tablet, and desktop) */}
+            {/* 2. Controls Guide (?) */}
             <button
               type="button"
               onClick={() => setShowControlsGuide(true)}
@@ -2252,7 +2459,148 @@ export function StudyScreen({
               </span>
             </button>
 
-            <ThemeToggle isDark={isDark} onToggle={onToggleTheme} />
+            {/* 3. Unified More Menu (⋮) */}
+            <div ref={moreMenuRef} className="relative">
+              <button
+                type="button"
+                onClick={() => setShowMoreMenu((prev) => !prev)}
+                aria-label="Study menu"
+                title="More actions"
+                aria-haspopup="menu"
+                aria-expanded={showMoreMenu}
+                className={`inline-flex min-h-[44px] min-w-[44px] items-center justify-center rounded-md border transition-colors ${
+                  showMoreMenu
+                    ? 'border-border bg-surface-subtle text-text'
+                    : 'border-transparent text-text-muted hover:border-border hover:bg-surface-subtle hover:text-text'
+                }`}
+              >
+                <svg
+                  width="18"
+                  height="18"
+                  viewBox="0 0 24 24"
+                  fill="currentColor"
+                  aria-hidden="true"
+                >
+                  <circle cx="12" cy="5" r="1.75" />
+                  <circle cx="12" cy="12" r="1.75" />
+                  <circle cx="12" cy="19" r="1.75" />
+                </svg>
+              </button>
+
+              {showMoreMenu && (
+                <div
+                  role="menu"
+                  aria-label="Study actions"
+                  className="absolute right-0 mt-1.5 w-56 overflow-hidden rounded-md border border-border bg-surface py-1.5 text-text"
+                >
+                  {/* Card Section */}
+                  <div className="px-3 pt-1 pb-1 text-[10px] font-semibold tracking-wider text-text-muted uppercase">
+                    Card
+                  </div>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    disabled={!currentCard || busy}
+                    onClick={() => {
+                      setShowMoreMenu(false)
+                      setShowEditNoteModal(true)
+                    }}
+                    className="flex min-h-[40px] w-full items-center justify-between px-3 text-left text-sm text-text transition-colors hover:bg-surface-subtle disabled:cursor-not-allowed disabled:opacity-40"
+                  >
+                    <span>Edit Card</span>
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    disabled={!currentCard || busy}
+                    onClick={() => {
+                      setShowMoreMenu(false)
+                      void dispatchCommand('bury')
+                    }}
+                    className="flex min-h-[40px] w-full items-center justify-between px-3 text-left text-sm text-text transition-colors hover:bg-surface-subtle disabled:cursor-not-allowed disabled:opacity-40"
+                  >
+                    <span>Bury Card</span>
+                    <span className="font-mono text-[11px] text-text-muted">
+                      B
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    disabled={!currentCard || busy}
+                    onClick={() => {
+                      setShowMoreMenu(false)
+                      void dispatchCommand('suspend')
+                    }}
+                    className="flex min-h-[40px] w-full items-center justify-between px-3 text-left text-sm text-text transition-colors hover:bg-surface-subtle disabled:cursor-not-allowed disabled:opacity-40"
+                  >
+                    <span>Suspend Card</span>
+                    <span className="font-mono text-[11px] text-text-muted">
+                      S
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    disabled={!currentCard || busy}
+                    onClick={() => void handleStartDeleteNote()}
+                    className="flex min-h-[40px] w-full items-center justify-between px-3 text-left text-sm text-stamp transition-colors hover:bg-surface-subtle disabled:cursor-not-allowed disabled:opacity-40"
+                  >
+                    <span>Delete Note</span>
+                  </button>
+
+                  <div className="my-1.5 border-t border-border" />
+
+                  {/* Deck Section */}
+                  <div className="px-3 pt-1 pb-1 text-[10px] font-semibold tracking-wider text-text-muted uppercase">
+                    Deck
+                  </div>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setShowMoreMenu(false)
+                      setShowDeckOptionsModal(true)
+                    }}
+                    className="flex min-h-[40px] w-full items-center justify-between px-3 text-left text-sm text-text transition-colors hover:bg-surface-subtle"
+                  >
+                    <span>Deck Options</span>
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setShowMoreMenu(false)
+                      onBrowseDeck(deck.id)
+                    }}
+                    className="flex min-h-[40px] w-full items-center justify-between px-3 text-left text-sm text-text transition-colors hover:bg-surface-subtle"
+                  >
+                    <span>Browse Cards</span>
+                  </button>
+
+                  <div className="my-1.5 border-t border-border" />
+
+                  {/* Appearance Section */}
+                  <div className="px-3 pt-1 pb-1 text-[10px] font-semibold tracking-wider text-text-muted uppercase">
+                    Appearance
+                  </div>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setShowMoreMenu(false)
+                      onToggleTheme()
+                    }}
+                    className="flex min-h-[40px] w-full items-center justify-between px-3 text-left text-sm text-text transition-colors hover:bg-surface-subtle"
+                  >
+                    <span>{isDark ? 'Light Mode' : 'Dark Mode'}</span>
+                    <span className="text-[11px] text-text-muted">
+                      {isDark ? 'Washi' : 'Sumi'}
+                    </span>
+                  </button>
+                </div>
+              )}
+            </div>
           </div>
         </div>
       </header>
@@ -2292,14 +2640,14 @@ export function StudyScreen({
                 : `No cards are due right now in ${deck.name}.`}
             </p>
             <div className="mt-6 flex flex-wrap items-center justify-center gap-2">
-              {lastUndo && (
+              {canGlobalUndo && (
                 <button
                   type="button"
-                  disabled={busy}
+                  disabled={busy || isUndoing}
                   onClick={() => void dispatchCommand('undo')}
                   className="min-h-[44px] rounded-md border border-border bg-surface px-4 text-sm font-medium text-text transition-colors hover:bg-surface-subtle disabled:opacity-50"
                 >
-                  Undo Last Review
+                  Undo {topUndoLabel ?? 'Last Action'}
                 </button>
               )}
               <button
@@ -2316,9 +2664,6 @@ export function StudyScreen({
             {/* Quiet metadata outside the iframe border so card background stays uninterrupted */}
             <div className="mb-1.5 flex items-center justify-between gap-2 px-0.5 text-[11px] text-text-muted">
               <span className="min-w-0 truncate">
-                <span className="font-serif font-medium text-text sm:hidden">
-                  {deck.name} ·{' '}
-                </span>
                 {currentCard.noteType.name} ·{' '}
                 {getCardTypeName(currentCard.noteType, currentCard.ord)}
                 {currentCard.deck_id !== deck.id
@@ -2380,7 +2725,7 @@ export function StudyScreen({
                 {frontSrcDoc && (
                   <iframe
                     ref={frontIframeRef}
-                    key={`front-${currentCard.id}-${isDark ? 'dark' : 'light'}-${legacyFontsKey}`}
+                    key={`front-${currentCard.id}-${isDark ? 'dark' : 'light'}-${noteEditRev}-${legacyFontsKey}`}
                     sandbox="allow-scripts"
                     srcDoc={frontSrcDoc}
                     onLoad={() => {
@@ -2400,7 +2745,7 @@ export function StudyScreen({
                 {backSrcDoc && (
                   <iframe
                     ref={backIframeRef}
-                    key={`back-${currentCard.id}-${isDark ? 'dark' : 'light'}-${legacyFontsKey}`}
+                    key={`back-${currentCard.id}-${isDark ? 'dark' : 'light'}-${noteEditRev}-${legacyFontsKey}`}
                     sandbox="allow-scripts"
                     srcDoc={backSrcDoc}
                     onLoad={() => {
@@ -2546,6 +2891,78 @@ export function StudyScreen({
           onToggleTouchGestures={onTouchGesturesEnabledChange}
           onClose={() => setShowControlsGuide(false)}
         />
+      )}
+
+      {showEditNoteModal && currentCard && (
+        <EditNoteModal
+          userId={userId}
+          note={currentCard.note}
+          noteType={currentCard.noteType}
+          allDecks={allDecks}
+          onSaved={handleEditNoteSaved}
+          onClose={() => setShowEditNoteModal(false)}
+          onNotify={onNotify}
+        />
+      )}
+
+      {showDeckOptionsModal && (
+        <DeckOptionsModal
+          userId={userId}
+          deck={deck}
+          allDecks={allDecks}
+          onClose={() => setShowDeckOptionsModal(false)}
+          onSaved={async () => {
+            await onRefreshDecks()
+            setSessionReloadTick((t) => t + 1)
+          }}
+          onNotify={(text, tone) => onNotify(text, tone)}
+        />
+      )}
+
+      {deleteConfirmTarget && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="study-delete-note-title"
+          onClick={(e) => {
+            if (e.target === e.currentTarget && !deletingNote) {
+              setDeleteConfirmTarget(null)
+            }
+          }}
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4"
+        >
+          <div className="w-full max-w-sm rounded-md border border-border bg-surface p-5 text-text">
+            <h2
+              id="study-delete-note-title"
+              className="font-serif text-lg font-semibold text-text"
+            >
+              Delete note?
+            </h2>
+            <p className="mt-2 text-sm leading-relaxed text-text-muted">
+              {deleteConfirmTarget.cardCount > 1
+                ? `This will delete this note and all ${deleteConfirmTarget.cardCount} cards generated from it. You can immediately undo this action.`
+                : 'This will delete this note and its card. You can immediately undo this action.'}
+            </p>
+            <div className="mt-5 flex items-center justify-end gap-2">
+              <button
+                type="button"
+                disabled={deletingNote}
+                onClick={() => setDeleteConfirmTarget(null)}
+                className="min-h-[40px] rounded-md border border-border bg-surface px-4 text-sm font-medium text-text-muted transition-colors hover:bg-surface-subtle hover:text-text disabled:opacity-50"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={deletingNote}
+                onClick={() => void handleConfirmDeleteNote()}
+                className="min-h-[40px] rounded-md bg-stamp px-4 text-sm font-medium text-[#FCFBF8] transition-opacity hover:opacity-90 disabled:opacity-50"
+              >
+                {deletingNote ? 'Deleting…' : 'Delete Note'}
+              </button>
+            </div>
+          </div>
+        </div>
       )}
     </div>
   )

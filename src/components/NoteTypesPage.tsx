@@ -8,6 +8,7 @@ import {
   type FormEvent,
 } from 'react'
 import { renderAnkiCardSides } from '../lib/ankiTemplates'
+import { useUndo } from '../contexts/UndoContext'
 import { buildCardSrcDoc } from '../lib/cardRenderer'
 import {
   countCardsForCardType,
@@ -138,6 +139,7 @@ export function NoteTypesPage({
   onRefreshFonts,
   onNotify,
 }: NoteTypesPageProps) {
+  const { clearUndo } = useUndo()
   const [selectedId, setSelectedId] = useState<string | null>(null)
   const [draftOverride, setDraftOverride] = useState<DraftNoteType | null>(null)
   const [editorTab, setEditorTab] = useState<EditorTab>('templates')
@@ -531,6 +533,7 @@ export function NoteTypesPage({
     setReordering(true)
     try {
       await reorderCardTypes(activeNoteType.id, oldToNew)
+      clearUndo()
       await onRefreshNoteTypes()
       setActiveTemplateIndex(toIdx)
       onNotify('Reordered card types and updated cards', 'info')
@@ -583,6 +586,7 @@ export function NoteTypesPage({
         activeNoteType.id,
         pendingDeleteCardType.ord,
       )
+      clearUndo()
       await Promise.all([onRefreshNoteTypes(), onRefreshDecks()])
       setPendingDeleteCardType(null)
       setActiveTemplateIndex((prev) => Math.max(0, prev - 1))
@@ -619,6 +623,9 @@ export function NoteTypesPage({
         activeTemplate.ord,
         targetDeckId,
       )
+      if (movedCount > 0) {
+        clearUndo()
+      }
       await onRefreshDecks()
       if (movedCount === 0) {
         onNotify(`No existing "${activeTemplate.name}" cards to move`, 'info')
@@ -746,6 +753,13 @@ export function NoteTypesPage({
         generatedCount = gen.createdCount
       }
 
+      const fieldsChanged =
+        cleanedFields.length !== activeNoteType.fields.length ||
+        cleanedFields.some((f, idx) => f !== activeNoteType.fields[idx])
+      if (fieldsChanged || hadNewTemplatesOrQfmtChange || generatedCount > 0) {
+        clearUndo()
+      }
+
       await Promise.all([
         onRefreshNoteTypes(),
         generatedCount > 0 ? onRefreshDecks() : Promise.resolve(),
@@ -793,6 +807,7 @@ export function NoteTypesPage({
     try {
       const deletedName = currentDraft.name
       await deleteNoteType(userId, currentDraft.id)
+      clearUndo()
       await Promise.all([onRefreshNoteTypes(), onRefreshDecks()])
       setSelectedId(null)
       setDraftOverride(null)

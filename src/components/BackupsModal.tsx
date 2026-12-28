@@ -6,6 +6,7 @@ import {
   type ChangeEvent,
   type FormEvent,
 } from 'react'
+import { useUndo } from '../contexts/UndoContext'
 import {
   deleteUnusedMedia,
   runMediaCheck,
@@ -98,6 +99,7 @@ export function BackupsModal({
   onRestored,
   onNotify,
 }: BackupsModalProps) {
+  const { clearUndo } = useUndo()
   const localFileInputRef = useRef<HTMLInputElement>(null)
   const confirmInputRef = useRef<HTMLInputElement>(null)
   const confirmPanelRef = useRef<HTMLDivElement>(null)
@@ -514,6 +516,10 @@ export function BackupsModal({
           setDeleteUnusedProgress({ done, total })
         },
       )
+
+      if (result.deletedIds.length > 0) {
+        clearUndo()
+      }
 
       const deletedSet = new Set(result.deletedIds)
       const deletedBytes = targetItems

@@ -5,8 +5,13 @@ import {
   useState,
   type FormEvent,
 } from 'react'
+import { useUndo } from '../contexts/UndoContext'
 import { computeExpectedCardOrds } from '../lib/ankiTemplates'
-import { createNoteWithCards, updateNoteAndSyncCards } from '../lib/db'
+import {
+  createNoteWithCards,
+  restoreNoteEditSnapshot,
+  updateNoteAndSyncCards,
+} from '../lib/db'
 import {
   formatHierarchicalDeckOptionLabel,
   getHierarchicalDeckOptions,
@@ -43,7 +48,11 @@ interface NoteEditorPageProps {
   editingTarget: EditingNoteTarget | null
   onRememberSelection: (noteTypeId: string, deckId: string) => void
   onSaved: () => Promise<void>
-  onNotify: (text: string, tone?: 'success' | 'info') => void
+  onNotify: (
+    text: string,
+    tone?: 'success' | 'info',
+    options?: { canUndo?: boolean },
+  ) => void
   onCancelEdit: () => void
   onGoToDecks: () => void
 }
@@ -90,6 +99,7 @@ export function NoteEditorPage({
   onCancelEdit,
   onGoToDecks,
 }: NoteEditorPageProps) {
+  const { pushUndo } = useUndo()
   const isEditing = editingTarget !== null
   const localFoldersSupported = isLocalFolderSupported()
 
@@ -458,6 +468,8 @@ export function NoteEditorPage({
       await runAutoIngest(Object.values(fieldsPayload))
 
       if (editingTarget) {
+        const previousFields = { ...editingTarget.fields }
+        const previousTags = [...editingTarget.tags]
         const res = await updateNoteAndSyncCards({
           userId,
           noteId: editingTarget.noteId,
@@ -466,16 +478,29 @@ export function NoteEditorPage({
           tags: editingTarget.tags,
           allDecks: decks,
         })
+        pushUndo({
+          label: 'Edit Note',
+          undo: async () => {
+            await restoreNoteEditSnapshot(userId, {
+              noteId: editingTarget.noteId,
+              previousFields,
+              previousTags,
+              addedCardIds: res.addedCardIds,
+            })
+          },
+        })
         await onSaved()
         if (res.emptyCardCount > 0 && res.addedCount > 0) {
           onNotify(
             `Note updated · +${res.addedCount} new ${res.addedCount === 1 ? 'card' : 'cards'} · ${res.emptyCardCount} empty ${res.emptyCardCount === 1 ? 'card' : 'cards'} (open Browse → Empty Cards to clean up)`,
             'info',
+            { canUndo: true },
           )
         } else if (res.emptyCardCount > 0) {
           onNotify(
             `Note updated · ${res.emptyCardCount} empty ${res.emptyCardCount === 1 ? 'card' : 'cards'} left (open Browse → Empty Cards to clean up)`,
             'info',
+            { canUndo: true },
           )
         } else if (res.addedCount > 0) {
           const overrideSuffix =
@@ -484,9 +509,11 @@ export function NoteEditorPage({
               : ''
           onNotify(
             `Note updated · Generated ${res.addedCount} new ${res.addedCount === 1 ? 'card' : 'cards'}${overrideSuffix}`,
+            'success',
+            { canUndo: true },
           )
         } else {
-          onNotify('Note updated')
+          onNotify('Note updated', 'success', { canUndo: true })
         }
         onCancelEdit()
       } else {

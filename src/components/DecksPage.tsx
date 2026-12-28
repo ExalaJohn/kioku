@@ -6,7 +6,14 @@ import {
   type DragEvent,
   type FormEvent,
 } from 'react'
-import { createDeck, renameDeckSubtree, unburyDeckSubtree } from '../lib/db'
+import { useUndo } from '../contexts/UndoContext'
+import {
+  createDeck,
+  fetchBuriedCardsInDecks,
+  renameDeckSubtree,
+  restoreCardsBuriedSnapshots,
+  unburyDeckSubtree,
+} from '../lib/db'
 import {
   fetchDeckPresets,
   snoozePresetOptimizationReminder,
@@ -43,7 +50,11 @@ interface DecksPageProps {
   onStudyDeck: (deckId: string) => void
   onBrowseDeck: (deckId: string) => void
   onOpenBackups: () => void
-  onNotify: (text: string, tone?: 'success' | 'info') => void
+  onNotify: (
+    text: string,
+    tone?: 'success' | 'info',
+    options?: { canUndo?: boolean },
+  ) => void
 }
 
 const COLLAPSED_STORAGE_KEY = 'kioku-collapsed-decks'
@@ -164,6 +175,7 @@ export function DecksPage({
   onOpenBackups,
   onNotify,
 }: DecksPageProps) {
+  const { pushUndo, clearUndo } = useUndo()
   const [showNewDeckForm, setShowNewDeckForm] = useState(false)
   const [showImportModal, setShowImportModal] = useState(false)
   const [showExportModal, setShowExportModal] = useState(false)
@@ -372,6 +384,7 @@ export function DecksPage({
     setRenaming(true)
     try {
       const res = await renameDeckSubtree(renamingNode.id, trimmed)
+      clearUndo()
       setRenamingNode(null)
       await onRefreshDecks()
       onNotify(
@@ -406,6 +419,7 @@ export function DecksPage({
     setMoving(true)
     try {
       const res = await renameDeckSubtree(movingNode.id, nextFullName)
+      clearUndo()
       setMovingNode(null)
       await onRefreshDecks()
       onNotify(
@@ -427,11 +441,22 @@ export function DecksPage({
     setUnburyingDeckId(node.id)
     try {
       const subtreeIds = getSubtreeDeckIds(node.deck, decks)
+      const buriedSnapshots = await fetchBuriedCardsInDecks(userId, subtreeIds)
       const count = await unburyDeckSubtree(userId, subtreeIds)
+      if (buriedSnapshots.length > 0) {
+        pushUndo({
+          label: 'Unbury',
+          deckId: node.id,
+          undo: async () => {
+            await restoreCardsBuriedSnapshots(userId, buriedSnapshots)
+          },
+        })
+      }
       await onRefreshDecks()
       onNotify(
         `Unburied ${count} ${count === 1 ? 'card' : 'cards'} in "${node.leafName}"`,
         'info',
+        buriedSnapshots.length > 0 ? { canUndo: true } : undefined,
       )
     } catch (err: unknown) {
       setError(formatFriendlyError(err, 'Unable to unbury cards.'))
@@ -448,6 +473,7 @@ export function DecksPage({
       const subtreeIds = getSubtreeDeckIds(deletingNode.deck, decks)
       const deletedName = deletingNode.fullName
       await deleteDeckSubtree(userId, subtreeIds)
+      clearUndo()
       setDeletingNode(null)
       await onRefreshDecks()
       onNotify(
@@ -533,6 +559,7 @@ export function DecksPage({
     setDropping(true)
     try {
       await renameDeckSubtree(dragged.id, nextFullName)
+      clearUndo()
       if (collapsedIds.has(targetNode.id)) {
         toggleCollapse(targetNode.id)
       }
@@ -559,6 +586,7 @@ export function DecksPage({
     setDropping(true)
     try {
       await renameDeckSubtree(dragged.id, dragged.leafName)
+      clearUndo()
       await onRefreshDecks()
       onNotify(`Moved "${dragged.leafName}" to top level`)
     } catch (err: unknown) {

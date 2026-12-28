@@ -7,6 +7,7 @@ import {
   type FormEvent,
   type ReactNode,
 } from 'react'
+import { useUndo } from '../contexts/UndoContext'
 import {
   cloneDeckPreset,
   createDeckPreset,
@@ -302,6 +303,7 @@ export function DeckOptionsModal({
   onSaved,
   onNotify,
 }: DeckOptionsModalProps) {
+  const { clearUndo } = useUndo()
   const studyDate = useMemo(() => getLocalStudyDateString(), [])
 
   const [loading, setLoading] = useState(true)
@@ -788,6 +790,7 @@ export function DeckOptionsModal({
           })
 
           updatedCount += 1
+          clearUndo()
           setPresets((prev) =>
             prev.map((p) => (p.id === updatedPreset.id ? updatedPreset : p)),
           )
@@ -990,6 +993,7 @@ export function DeckOptionsModal({
           onProgress: setRescheduleProgress,
         })
         rescheduledCount = rescheduleRes.rescheduledCount
+        clearUndo()
 
         // Reset reschedule_on_change back to false (Anki parity)
         finalPreset = await updateDeckPreset(userId, updatedPreset.id, {
@@ -999,6 +1003,9 @@ export function DeckOptionsModal({
       }
 
       const formattedFsrs = formatFsrsParameters(finalPreset.fsrs_params)
+      if (pendingOptimizedMetaRef.current?.presetId === finalPreset.id) {
+        clearUndo()
+      }
       const finalValues = extractPresetValues(finalPreset)
       setPresets((prev) =>
         prev.map((p) => (p.id === finalPreset.id ? finalPreset : p)),

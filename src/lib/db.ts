@@ -1030,6 +1030,7 @@ export interface UpdateNoteAndSyncCardsInput {
 
 export interface UpdateNoteAndSyncCardsResult {
   addedCount: number
+  addedCardIds: string[]
   emptyCardCount: number
   overriddenDeckNames: string[]
 }
@@ -1087,6 +1088,7 @@ export async function updateNoteAndSyncCards(
   const missingOrds = expectedOrds.filter((ord) => !existingOrdSet.has(ord))
   const overriddenNames = new Set<string>()
   let addedCount = 0
+  let addedCardIds: string[] = []
 
   if (missingOrds.length > 0 && input.allDecks.length > 0) {
     const validDeckIds = new Set(input.allDecks.map((d) => d.id))
@@ -1119,15 +1121,20 @@ export async function updateNoteAndSyncCards(
       }
     })
 
-    const { error: insertErr } = await supabase.from('cards').insert(newRows)
+    const { data: insertedNewCards, error: insertErr } = await supabase
+      .from('cards')
+      .insert(newRows)
+      .select('id')
     if (insertErr) {
       throw new Error(insertErr.message)
     }
+    addedCardIds = (insertedNewCards ?? []).map((row) => String(row.id))
     addedCount = newRows.length
   }
 
   return {
     addedCount,
+    addedCardIds,
     emptyCardCount,
     overriddenDeckNames: Array.from(overriddenNames),
   }
@@ -1970,6 +1977,418 @@ export async function suspendCard(userId: string, cardId: string): Promise<void>
 
   if (error) {
     throw new Error(error.message)
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Global Undo snapshot & restore helpers (NO SQL schema changes)
+// ---------------------------------------------------------------------------
+
+export interface CardBuriedSnapshot {
+  id: string
+  buried_until: string | null
+  buried_until_date: string | null
+}
+
+export interface CardSuspendedSnapshot {
+  id: string
+  suspended: boolean
+}
+
+export interface CardDeckSnapshot {
+  id: string
+  deck_id: string
+}
+
+export interface CardReviewRestoreSnapshot {
+  cardId: string
+  fsrs_state: KiokuFsrsCard
+  due: string
+  suspended: boolean
+  buried_until: string | null
+  buried_until_date: string | null
+  revlogId: string
+  noteId?: string
+  addedLeechTag?: boolean
+  buriedSiblingIds?: string[]
+}
+
+export interface NoteEditRestoreSnapshot {
+  noteId: string
+  previousFields: Record<string, string>
+  previousTags: string[]
+  addedCardIds: string[]
+}
+
+export interface DeletedNotesSnapshot {
+  notes: Record<string, unknown>[]
+  cards: Record<string, unknown>[]
+  revlog: Record<string, unknown>[]
+}
+
+/**
+ * Restores a card's exact pre-review row fields (`fsrs_state`, `due`,
+ * `suspended`, `buried_until`, `buried_until_date`), deletes the inserted
+ * `revlog` row, and reverses any leech tag or sibling burying performed during
+ * the review.
+ */
+export async function restoreCardReviewSnapshot(
+  userId: string,
+  snapshot: CardReviewRestoreSnapshot,
+): Promise<void> {
+  const { error: cardError } = await supabase
+    .from('cards')
+    .update({
+      fsrs_state: snapshot.fsrs_state,
+      due: snapshot.due,
+      suspended: snapshot.suspended,
+      buried_until: snapshot.buried_until,
+      buried_until_date: snapshot.buried_until_date,
+      updated_at: new Date().toISOString(),
+    })
+    .eq('user_id', userId)
+    .eq('id', snapshot.cardId)
+
+  if (cardError) {
+    throw new Error(cardError.message)
+  }
+
+  const { error: revlogError } = await supabase
+    .from('revlog')
+    .delete()
+    .eq('user_id', userId)
+    .eq('id', snapshot.revlogId)
+
+  if (revlogError) {
+    throw new Error(revlogError.message)
+  }
+
+  if (snapshot.addedLeechTag && snapshot.noteId) {
+    await removeTagFromNote(userId, snapshot.noteId, 'leech')
+  }
+
+  if (snapshot.buriedSiblingIds && snapshot.buriedSiblingIds.length > 0) {
+    await bulkSetCardsBuriedUntil(userId, snapshot.buriedSiblingIds, null)
+  }
+}
+
+/**
+ * Fetches currently buried cards across a deck subtree so `unburyDeckSubtree`
+ * can be cleanly undone.
+ */
+export async function fetchBuriedCardsInDecks(
+  userId: string,
+  deckIds: readonly string[],
+): Promise<CardBuriedSnapshot[]> {
+  const uniqueIds = Array.from(new Set(deckIds.filter(Boolean)))
+  if (uniqueIds.length === 0) return []
+
+  const snapshots: CardBuriedSnapshot[] = []
+  for (let i = 0; i < uniqueIds.length; i += BULK_UPDATE_BATCH_SIZE) {
+    const chunk = uniqueIds.slice(i, i + BULK_UPDATE_BATCH_SIZE)
+    const { data, error } = await supabase
+      .from('cards')
+      .select('id, buried_until, buried_until_date')
+      .eq('user_id', userId)
+      .in('deck_id', chunk)
+      .or('buried_until_date.not.is.null,buried_until.not.is.null')
+
+    if (error) {
+      throw new Error(error.message)
+    }
+
+    for (const row of data ?? []) {
+      snapshots.push({
+        id: String(row.id),
+        buried_until:
+          typeof row.buried_until === 'string' ? row.buried_until : null,
+        buried_until_date:
+          typeof row.buried_until_date === 'string'
+            ? row.buried_until_date
+            : null,
+      })
+    }
+  }
+
+  return snapshots
+}
+
+/**
+ * Restores previous `buried_until` and `buried_until_date` fields for cards,
+ * grouping identical values into batched updates.
+ */
+export async function restoreCardsBuriedSnapshots(
+  userId: string,
+  snapshots: readonly CardBuriedSnapshot[],
+): Promise<void> {
+  if (snapshots.length === 0) return
+
+  const groups = new Map<
+    string,
+    { buried_until: string | null; buried_until_date: string | null; ids: string[] }
+  >()
+
+  for (const snap of snapshots) {
+    const key = `${snap.buried_until ?? ''}|${snap.buried_until_date ?? ''}`
+    const existing = groups.get(key)
+    if (existing) {
+      existing.ids.push(snap.id)
+    } else {
+      groups.set(key, {
+        buried_until: snap.buried_until,
+        buried_until_date: snap.buried_until_date,
+        ids: [snap.id],
+      })
+    }
+  }
+
+  const nowIso = new Date().toISOString()
+  for (const group of groups.values()) {
+    for (let i = 0; i < group.ids.length; i += BULK_UPDATE_BATCH_SIZE) {
+      const chunk = group.ids.slice(i, i + BULK_UPDATE_BATCH_SIZE)
+      const { error } = await supabase
+        .from('cards')
+        .update({
+          buried_until: group.buried_until,
+          buried_until_date: group.buried_until_date,
+          updated_at: nowIso,
+        })
+        .eq('user_id', userId)
+        .in('id', chunk)
+
+      if (error) {
+        throw new Error(error.message)
+      }
+    }
+  }
+}
+
+/**
+ * Restores previous `suspended` flags for cards.
+ */
+export async function restoreCardsSuspendedSnapshots(
+  userId: string,
+  snapshots: readonly CardSuspendedSnapshot[],
+): Promise<void> {
+  if (snapshots.length === 0) return
+  const toSuspend = snapshots.filter((s) => s.suspended).map((s) => s.id)
+  const toUnsuspend = snapshots.filter((s) => !s.suspended).map((s) => s.id)
+
+  if (toSuspend.length > 0) {
+    await bulkSetCardsSuspended(userId, toSuspend, true)
+  }
+  if (toUnsuspend.length > 0) {
+    await bulkSetCardsSuspended(userId, toUnsuspend, false)
+  }
+}
+
+/**
+ * Restores each card to its previous `deck_id`, batched per deck.
+ */
+export async function restoreCardsDeckSnapshots(
+  userId: string,
+  snapshots: readonly CardDeckSnapshot[],
+): Promise<void> {
+  if (snapshots.length === 0) return
+
+  const byDeck = new Map<string, string[]>()
+  for (const snap of snapshots) {
+    const list = byDeck.get(snap.deck_id) ?? []
+    list.push(snap.id)
+    byDeck.set(snap.deck_id, list)
+  }
+
+  for (const [deckId, cardIds] of byDeck.entries()) {
+    await bulkChangeCardsDeck(userId, cardIds, deckId)
+  }
+}
+
+/**
+ * Restores a note's previous `fields` and `tags`, and removes any newly
+ * generated sibling cards created during the undone edit.
+ */
+export async function restoreNoteEditSnapshot(
+  userId: string,
+  snapshot: NoteEditRestoreSnapshot,
+): Promise<void> {
+  const { error: noteError } = await supabase
+    .from('notes')
+    .update({
+      fields: snapshot.previousFields,
+      tags: snapshot.previousTags,
+    })
+    .eq('user_id', userId)
+    .eq('id', snapshot.noteId)
+
+  if (noteError) {
+    throw new Error(noteError.message)
+  }
+
+  if (snapshot.addedCardIds.length > 0) {
+    for (
+      let i = 0;
+      i < snapshot.addedCardIds.length;
+      i += BULK_UPDATE_BATCH_SIZE
+    ) {
+      const chunk = snapshot.addedCardIds.slice(i, i + BULK_UPDATE_BATCH_SIZE)
+      const { error: delErr } = await supabase
+        .from('cards')
+        .delete()
+        .eq('user_id', userId)
+        .in('id', chunk)
+      if (delErr) {
+        throw new Error(delErr.message)
+      }
+    }
+  }
+}
+
+/**
+ * Counts how many cards belong to a specific note (for Delete Note confirmation).
+ */
+export async function countCardsForNote(
+  userId: string,
+  noteId: string,
+): Promise<number> {
+  const { count, error } = await supabase
+    .from('cards')
+    .select('id', { count: 'exact', head: true })
+    .eq('user_id', userId)
+    .eq('note_id', noteId)
+
+  if (error) {
+    throw new Error(error.message)
+  }
+  return count ?? 0
+}
+
+/**
+ * Queries full `notes`, child `cards`, and `revlog` rows BEFORE deleting notes
+ * so a Delete Note action can be completely restored with exact original IDs
+ * and columns (preserving `ord`, `deck_id`, FSRS state, and review history).
+ */
+export async function snapshotNotesForDeletion(
+  userId: string,
+  noteIds: readonly string[],
+): Promise<DeletedNotesSnapshot> {
+  const uniqueNoteIds = Array.from(new Set(noteIds.filter(Boolean)))
+  if (uniqueNoteIds.length === 0) {
+    return { notes: [], cards: [], revlog: [] }
+  }
+
+  const notes: Record<string, unknown>[] = []
+  const cards: Record<string, unknown>[] = []
+  const revlog: Record<string, unknown>[] = []
+
+  for (let i = 0; i < uniqueNoteIds.length; i += BULK_UPDATE_BATCH_SIZE) {
+    const chunk = uniqueNoteIds.slice(i, i + BULK_UPDATE_BATCH_SIZE)
+    const { data, error } = await supabase
+      .from('notes')
+      .select('*')
+      .eq('user_id', userId)
+      .in('id', chunk)
+    if (error) throw new Error(error.message)
+    for (const row of data ?? []) {
+      notes.push(row as Record<string, unknown>)
+    }
+  }
+
+  for (let i = 0; i < uniqueNoteIds.length; i += BULK_UPDATE_BATCH_SIZE) {
+    const chunk = uniqueNoteIds.slice(i, i + BULK_UPDATE_BATCH_SIZE)
+    const { data, error } = await supabase
+      .from('cards')
+      .select('*')
+      .eq('user_id', userId)
+      .in('note_id', chunk)
+    if (error) throw new Error(error.message)
+    for (const row of data ?? []) {
+      cards.push(row as Record<string, unknown>)
+    }
+  }
+
+  const cardIds = cards
+    .map((c) => (typeof c.id === 'string' ? c.id : ''))
+    .filter(Boolean)
+
+  for (let i = 0; i < cardIds.length; i += BULK_UPDATE_BATCH_SIZE) {
+    const chunk = cardIds.slice(i, i + BULK_UPDATE_BATCH_SIZE)
+    let offset = 0
+    while (true) {
+      const { data, error } = await supabase
+        .from('revlog')
+        .select('*')
+        .eq('user_id', userId)
+        .in('card_id', chunk)
+        .order('id', { ascending: true })
+        .range(offset, offset + PAGE_SIZE - 1)
+      if (error) throw new Error(error.message)
+      const batch = data ?? []
+      for (const row of batch) {
+        revlog.push(row as Record<string, unknown>)
+      }
+      if (batch.length < PAGE_SIZE) break
+      offset += PAGE_SIZE
+    }
+  }
+
+  return { notes, cards, revlog }
+}
+
+/**
+ * Re-inserts snapshotted `notes`, `cards`, and `revlog` rows in FK-safe order
+ * with their exact original IDs and columns. Uses `upsert` on `id` so `revlog`
+ * restores cleanly whether FK deletion cascaded or set `card_id = NULL`.
+ */
+export async function restoreDeletedNotesSnapshot(
+  userId: string,
+  snapshot: DeletedNotesSnapshot,
+): Promise<void> {
+  if (snapshot.notes.length > 0) {
+    for (
+      let i = 0;
+      i < snapshot.notes.length;
+      i += IMPORT_INSERT_BATCH_SIZE
+    ) {
+      const chunk = snapshot.notes
+        .slice(i, i + IMPORT_INSERT_BATCH_SIZE)
+        .map((row) => ({ ...row, user_id: userId }))
+      const { error } = await supabase
+        .from('notes')
+        .upsert(chunk, { onConflict: 'id' })
+      if (error) throw new Error(error.message)
+    }
+  }
+
+  if (snapshot.cards.length > 0) {
+    for (
+      let i = 0;
+      i < snapshot.cards.length;
+      i += IMPORT_INSERT_BATCH_SIZE
+    ) {
+      const chunk = snapshot.cards
+        .slice(i, i + IMPORT_INSERT_BATCH_SIZE)
+        .map((row) => ({ ...row, user_id: userId }))
+      const { error } = await supabase
+        .from('cards')
+        .upsert(chunk, { onConflict: 'id' })
+      if (error) throw new Error(error.message)
+    }
+  }
+
+  if (snapshot.revlog.length > 0) {
+    for (
+      let i = 0;
+      i < snapshot.revlog.length;
+      i += IMPORT_INSERT_BATCH_SIZE
+    ) {
+      const chunk = snapshot.revlog
+        .slice(i, i + IMPORT_INSERT_BATCH_SIZE)
+        .map((row) => ({ ...row, user_id: userId }))
+      const { error } = await supabase
+        .from('revlog')
+        .upsert(chunk, { onConflict: 'id' })
+      if (error) throw new Error(error.message)
+    }
   }
 }
 

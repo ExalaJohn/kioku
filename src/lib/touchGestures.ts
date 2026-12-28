@@ -11,10 +11,13 @@ export interface GestureDragProgress {
   thresholdMet: boolean
 }
 
-export const EDGE_DEADZONE_PX = 24
-export const SWIPE_THRESHOLD_PX = 60
-export const SWIPE_DIRECTION_RATIO = 1.5
+export const EDGE_DEADZONE_PX = 18
+export const SWIPE_THRESHOLD_PX = 45
+export const SWIPE_FLICK_MIN_DISTANCE_PX = 28
+export const SWIPE_FLICK_MIN_VELOCITY = 0.3
+export const SWIPE_DIRECTION_RATIO = 1.2
 export const SWIPE_LOCK_SLOP_PX = 10
+export const SWIPE_FEEDBACK_START_PX = 15
 export const TAP_MAX_DISTANCE_PX = 12
 export const TAP_MAX_DURATION_MS = 350
 export const TWO_FINGER_MAX_DISTANCE_PX = 24
@@ -127,13 +130,34 @@ export function hasActiveTextSelection(): boolean {
 }
 
 /**
- * Computes damped horizontal card displacement during a swipe so card motion
- * feels calm, responsive, and grounded.
+ * Returns true when a completed horizontal gesture satisfies either a quick
+ * flick (`|dx| >= 28px` and `velocity >= 0.30 px/ms`) or a deliberate drag
+ * (`|dx| >= 45px`), while remaining horizontally dominant (`|dx| > |dy| * 1.2`).
+ */
+export function isHorizontalSwipeTriggered(
+  dx: number,
+  dy: number,
+  elapsedMs: number,
+): boolean {
+  const absX = Math.abs(dx)
+  const absY = Math.abs(dy)
+  if (absX <= absY * SWIPE_DIRECTION_RATIO) return false
+  if (absX >= SWIPE_THRESHOLD_PX) return true
+  const velocity = absX / Math.max(elapsedMs, 1)
+  return (
+    absX >= SWIPE_FLICK_MIN_DISTANCE_PX &&
+    velocity >= SWIPE_FLICK_MIN_VELOCITY
+  )
+}
+
+/**
+ * Computes damped horizontal card displacement during a swipe, starting early
+ * at `SWIPE_FEEDBACK_START_PX` (~15px) for immediate tactile confirmation.
  */
 export function computeVisualDragOffset(dx: number): number {
   const abs = Math.abs(dx)
-  if (abs < SWIPE_LOCK_SLOP_PX) return 0
-  const clamped = Math.min(abs * 0.42, 52)
+  if (abs < SWIPE_FEEDBACK_START_PX) return 0
+  const clamped = Math.min(abs * 0.48, 52)
   return dx < 0 ? -clamped : clamped
 }
 
@@ -154,8 +178,11 @@ export function buildIframeGestureScript(side: 'front' | 'back'): string {
     var INTERACTIVE_SELECTOR = ${serializedInteractive};
     var EDITABLE_SELECTOR = ${serializedEditable};
     var SWIPE_THRESHOLD = ${SWIPE_THRESHOLD_PX};
+    var SWIPE_FLICK_MIN_DIST = ${SWIPE_FLICK_MIN_DISTANCE_PX};
+    var SWIPE_FLICK_MIN_VEL = ${SWIPE_FLICK_MIN_VELOCITY};
     var SWIPE_RATIO = ${SWIPE_DIRECTION_RATIO};
     var LOCK_SLOP = ${SWIPE_LOCK_SLOP_PX};
+    var FEEDBACK_START = ${SWIPE_FEEDBACK_START_PX};
     var TAP_MAX_DIST = ${TAP_MAX_DISTANCE_PX};
     var TAP_MAX_MS = ${TAP_MAX_DURATION_MS};
     var TWO_FINGER_MAX_DIST = ${TWO_FINGER_MAX_DISTANCE_PX};
@@ -380,9 +407,13 @@ export function buildIframeGestureScript(side: 'front' | 'back'): string {
           endDragIfActive();
           return;
         }
-        dragActive = true;
-        var thresholdMet = absX >= SWIPE_THRESHOLD && absX > absY * SWIPE_RATIO;
-        postDrag('move', dx, thresholdMet);
+        if (absX >= FEEDBACK_START) {
+          dragActive = true;
+          var thresholdMet = absX >= SWIPE_THRESHOLD && absX > absY * SWIPE_RATIO;
+          postDrag('move', dx, thresholdMet);
+        } else if (dragActive) {
+          endDragIfActive();
+        }
       }
     }, { passive: true });
 
@@ -451,14 +482,18 @@ export function buildIframeGestureScript(side: 'front' | 'back'): string {
         return;
       }
 
-      // Back side: horizontal swipe only (no vertical swipes)
+      // Back side: horizontal swipe or quick flick (no vertical swipes)
       if (SIDE === 'back') {
+        var velocity = absX / Math.max(duration, 1);
+        var isQuickFlick =
+          absX >= SWIPE_FLICK_MIN_DIST && velocity >= SWIPE_FLICK_MIN_VEL;
+        var isDeliberateDrag = absX >= SWIPE_THRESHOLD;
         if (
           !state.inDeadzone &&
           !state.interactive &&
           state.axisLock !== 'vertical' &&
-          absX >= SWIPE_THRESHOLD &&
-          absX > absY * SWIPE_RATIO
+          absX > absY * SWIPE_RATIO &&
+          (isQuickFlick || isDeliberateDrag)
         ) {
           postGesture(dx > 0 ? 'swipe-right' : 'swipe-left', state.startX);
         }

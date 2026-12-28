@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react'
+import { useUndo } from '../contexts/UndoContext'
 import {
   deleteEmptyCards,
   scanEmptyCards,
@@ -24,6 +25,7 @@ export function EmptyCardsModal({
   onChanged,
   onNotify,
 }: EmptyCardsModalProps) {
+  const { clearUndo } = useUndo()
   const [scanning, setScanning] = useState(true)
   const [deleting, setDeleting] = useState(false)
   const [entries, setEntries] = useState<EmptyCardEntry[]>([])
@@ -78,6 +80,7 @@ export function EmptyCardsModal({
     setDeleting(true)
     try {
       const result = await deleteEmptyCards(userId, entries, deleteOrphanedNotes)
+      clearUndo()
       await onChanged()
       const parts = [
         `Deleted ${result.deletedCards} empty ${result.deletedCards === 1 ? 'card' : 'cards'}`,

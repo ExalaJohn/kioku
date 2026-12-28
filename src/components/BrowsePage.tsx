@@ -9,6 +9,7 @@ import {
   type TouchEvent,
 } from 'react'
 import { State } from 'ts-fsrs'
+import { useUndo } from '../contexts/UndoContext'
 import { formatInterval, getNextFourAmLocal } from '../lib/cardRenderer'
 import {
   bulkChangeCardsDeck,
@@ -16,6 +17,11 @@ import {
   bulkSetCardsSuspended,
   duplicateNoteFromCard,
   fetchBrowseCards,
+  restoreCardsBuriedSnapshots,
+  restoreCardsDeckSnapshots,
+  restoreCardsSuspendedSnapshots,
+  restoreDeletedNotesSnapshot,
+  snapshotNotesForDeletion,
 } from '../lib/db'
 import {
   formatHierarchicalDeckOptionLabel,
@@ -40,7 +46,11 @@ interface BrowsePageProps {
   onRefreshDecks: () => Promise<void>
   onAddNoteInDeck: (deckId: string) => void
   onEditNote: (target: EditingNoteTarget) => void
-  onNotify: (text: string, tone?: 'success' | 'info') => void
+  onNotify: (
+    text: string,
+    tone?: 'success' | 'info',
+    options?: { canUndo?: boolean },
+  ) => void
 }
 
 const LONG_PRESS_MS = 400
@@ -329,6 +339,7 @@ export function BrowsePage({
   onEditNote,
   onNotify,
 }: BrowsePageProps) {
+  const { pushUndo, undoVersion } = useUndo()
   const [filterDeckId, setFilterDeckId] = useState<string | 'all'>(initialDeckId)
   const [filterNoteTypeId, setFilterNoteTypeId] = useState<string | 'all'>('all')
   const [statusChip, setStatusChip] = useState<BrowseStatusChip>('all')
@@ -367,7 +378,7 @@ export function BrowsePage({
       ? filterDeckId
       : 'all'
 
-  const scopeKey = `${effectiveFilterDeckId}:${reloadTick}`
+  const scopeKey = `${effectiveFilterDeckId}:${reloadTick}:${undoVersion}`
   const loading = loadedState?.scopeKey !== scopeKey
   const allCards = useMemo(
     () => (loadedState?.scopeKey === scopeKey ? loadedState.cards : []),
@@ -893,10 +904,13 @@ export function BrowsePage({
     touchOriginRef.current = null
   }
 
-  async function refreshAfterBulkChange(toastText: string) {
+  async function refreshAfterBulkChange(
+    toastText: string,
+    options?: { canUndo?: boolean },
+  ) {
     setReloadTick((prev) => prev + 1)
     await onRefreshDecks()
-    onNotify(toastText, 'info')
+    onNotify(toastText, 'info', options)
   }
 
   async function handleBulkSuspend(suspend: boolean) {
@@ -904,10 +918,21 @@ export function BrowsePage({
     setActionError(null)
     setBusy(true)
     try {
-      const cardIds = activeSelectedEntries.map((e) => e.card.id)
+      const snapshots = activeSelectedEntries.map((e) => ({
+        id: e.card.id,
+        suspended: e.card.suspended,
+      }))
+      const cardIds = snapshots.map((s) => s.id)
       await bulkSetCardsSuspended(userId, cardIds, suspend)
+      pushUndo({
+        label: suspend ? 'Suspend' : 'Unsuspend',
+        undo: async () => {
+          await restoreCardsSuspendedSnapshots(userId, snapshots)
+        },
+      })
       await refreshAfterBulkChange(
         `${suspend ? 'Suspended' : 'Unsuspended'} ${cardIds.length} ${cardIds.length === 1 ? 'card' : 'cards'}`,
+        { canUndo: true },
       )
     } catch (err: unknown) {
       setActionError(
@@ -926,13 +951,25 @@ export function BrowsePage({
     setActionError(null)
     setBusy(true)
     try {
-      const cardIds = activeSelectedEntries.map((e) => e.card.id)
+      const snapshots = activeSelectedEntries.map((e) => ({
+        id: e.card.id,
+        buried_until: e.card.buried_until,
+        buried_until_date: e.card.buried_until_date ?? null,
+      }))
+      const cardIds = snapshots.map((s) => s.id)
       const until = bury ? getNextFourAmLocal(new Date()) : null
       await bulkSetCardsBuriedUntil(userId, cardIds, until)
+      pushUndo({
+        label: bury ? 'Bury' : 'Unbury',
+        undo: async () => {
+          await restoreCardsBuriedSnapshots(userId, snapshots)
+        },
+      })
       await refreshAfterBulkChange(
         bury
           ? `Buried ${cardIds.length} ${cardIds.length === 1 ? 'card' : 'cards'} until 4:00 AM`
           : `Unburied ${cardIds.length} ${cardIds.length === 1 ? 'card' : 'cards'}`,
+        { canUndo: true },
       )
     } catch (err: unknown) {
       setActionError(
@@ -955,14 +992,26 @@ export function BrowsePage({
     setActionError(null)
     setBusy(true)
     try {
-      const cardIds = activeSelectedEntries.map((e) => e.card.id)
+      const snapshots = activeSelectedEntries.map((e) => ({
+        id: e.card.id,
+        deck_id: e.card.deck_id,
+      }))
+      const cardIds = snapshots.map((s) => s.id)
       await bulkChangeCardsDeck(userId, cardIds, destinationDeckId)
+      pushUndo({
+        label: 'Move Cards',
+        deckId: destinationDeckId,
+        undo: async () => {
+          await restoreCardsDeckSnapshots(userId, snapshots)
+        },
+      })
       const targetName =
         decks.find((d) => d.id === destinationDeckId)?.name ?? 'deck'
       setShowChangeDeckModal(false)
       clearSelection()
       await refreshAfterBulkChange(
         `Moved ${cardIds.length} ${cardIds.length === 1 ? 'card' : 'cards'} to "${targetName}"`,
+        { canUndo: true },
       )
     } catch (err: unknown) {
       setActionError(
@@ -1004,12 +1053,21 @@ export function BrowsePage({
     setActionError(null)
     setBusy(true)
     try {
-      const noteCount = selectedUniqueNoteIds.length
-      await deleteNotes(userId, selectedUniqueNoteIds)
+      const noteIdsToDelete = [...selectedUniqueNoteIds]
+      const noteCount = noteIdsToDelete.length
+      const snapshot = await snapshotNotesForDeletion(userId, noteIdsToDelete)
+      await deleteNotes(userId, noteIdsToDelete)
+      pushUndo({
+        label: 'Delete Note',
+        undo: async () => {
+          await restoreDeletedNotesSnapshot(userId, snapshot)
+        },
+      })
       setShowDeleteModal(false)
       clearSelection()
       await refreshAfterBulkChange(
         `Deleted ${noteCount} ${noteCount === 1 ? 'note' : 'notes'}`,
+        { canUndo: true },
       )
     } catch (err: unknown) {
       setActionError(

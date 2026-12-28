@@ -15,6 +15,7 @@ import { SettingsModal } from './components/SettingsModal'
 import { StudyScreen } from './components/StudyScreen'
 import { ThemeToggle } from './components/ThemeToggle'
 import { Toast, type ToastMessage } from './components/Toast'
+import { UndoProvider, useUndo } from './contexts/UndoContext'
 import {
   ensureDefaultBasicNoteType,
   fetchDecksWithCounts,
@@ -142,12 +143,49 @@ interface AuthenticatedAppProps {
   onToggleTheme: () => void
 }
 
-function AuthenticatedApp({
+type ShowRawToastFn = (
+  text: string,
+  tone?: 'success' | 'info',
+  action?: { actionLabel: string; onAction: () => void },
+) => void
+
+function AuthenticatedAppContent({
   session,
   isDark,
   onToggleTheme,
-}: AuthenticatedAppProps) {
+  showRawToast,
+}: AuthenticatedAppProps & { showRawToast: ShowRawToastFn }) {
   const userId = session.user.id
+  const {
+    canUndo,
+    topUndoLabel,
+    isUndoing,
+    undoVersion,
+    performUndo,
+    clearUndo,
+  } = useUndo()
+
+  const showToast = useCallback(
+    (
+      text: string,
+      tone: 'success' | 'info' = 'success',
+      options?: { canUndo?: boolean },
+    ) => {
+      showRawToast(
+        text,
+        tone,
+        options?.canUndo
+          ? {
+              actionLabel: 'Undo',
+              onAction: () => {
+                void performUndo()
+              },
+            }
+          : undefined,
+      )
+    },
+    [showRawToast, performUndo],
+  )
 
   const [activeTab, setActiveTab] = useState<AppTab>('decks')
   const [decks, setDecks] = useState<DeckWithCounts[]>([])
@@ -188,32 +226,26 @@ function AuthenticatedApp({
   )
   const [driveReauthNeeded, setDriveReauthNeeded] = useState(false)
 
-  const [toast, setToast] = useState<ToastMessage | null>(null)
-  const toastTimerRef = useRef<number | null>(null)
-
-  const showToast = useCallback((text: string, tone: 'success' | 'info' = 'success') => {
-    if (toastTimerRef.current !== null) {
-      window.clearTimeout(toastTimerRef.current)
-    }
-    setToast({ id: Date.now(), text, tone })
-    toastTimerRef.current = window.setTimeout(() => {
-      setToast(null)
-      toastTimerRef.current = null
-    }, 2600)
-  }, [])
-
-  useEffect(() => {
-    return () => {
-      if (toastTimerRef.current !== null) {
-        window.clearTimeout(toastTimerRef.current)
-      }
-    }
-  }, [])
-
   const refreshDecks = useCallback(async () => {
     const nextDecks = await fetchDecksWithCounts(userId)
     setDecks(nextDecks)
   }, [userId])
+
+  // Refresh deck counts automatically after every completed global Undo
+  useEffect(() => {
+    if (undoVersion === 0) return
+    let cancelled = false
+    fetchDecksWithCounts(userId)
+      .then((nextDecks) => {
+        if (!cancelled) {
+          setDecks(nextDecks)
+        }
+      })
+      .catch(() => undefined)
+    return () => {
+      cancelled = true
+    }
+  }, [undoVersion, userId])
 
   const refreshNoteTypes = useCallback(async () => {
     const nextNoteTypes = await fetchNoteTypes(userId)
@@ -226,6 +258,7 @@ function AuthenticatedApp({
   }, [userId])
 
   const refreshAllAfterRestore = useCallback(async () => {
+    clearUndo()
     const [loadedNoteTypes, loadedDecks, loadedFonts] = await Promise.all([
       ensureDefaultBasicNoteType(userId),
       fetchDecksWithCounts(userId),
@@ -241,7 +274,7 @@ function AuthenticatedApp({
     setBrowseInitialDeckId('all')
     setBrowseNavKey((prev) => prev + 1)
     setLoadError(null)
-  }, [userId])
+  }, [userId, clearUndo])
 
   useEffect(() => {
     const job = getOrStartDriveCallbackJob()
@@ -335,6 +368,7 @@ function AuthenticatedApp({
   async function handleSignOut() {
     setSigningOut(true)
     try {
+      clearUndo()
       clearUserMediaCache()
       await supabase.auth.signOut()
     } finally {
@@ -349,12 +383,17 @@ function AuthenticatedApp({
     setActiveTab(tab)
   }
 
-  function handleBrowseDeck(deckId: string) {
-    setEditingTarget(null)
-    setBrowseInitialDeckId(deckId)
-    setBrowseNavKey((prev) => prev + 1)
-    setActiveTab('browse')
-  }
+  const handleBrowseDeck = useCallback(
+    (deckId: string) => {
+      setStudyingDeckId(null)
+      setEditingTarget(null)
+      setBrowseInitialDeckId(deckId)
+      setBrowseNavKey((prev) => prev + 1)
+      setActiveTab('browse')
+      void refreshDecks()
+    },
+    [refreshDecks],
+  )
 
   function handleAddNoteInDeck(deckId: string) {
     setEditingTarget(null)
@@ -403,6 +442,8 @@ function AuthenticatedApp({
           touchGesturesEnabled={touchGesturesEnabled}
           onTouchGesturesEnabledChange={handleTouchGesturesEnabledChange}
           onToggleTheme={onToggleTheme}
+          onRefreshDecks={refreshDecks}
+          onBrowseDeck={handleBrowseDeck}
           onExit={handleExitStudy}
           onNotify={showToast}
         />
@@ -433,8 +474,6 @@ function AuthenticatedApp({
             onNotify={showToast}
           />
         )}
-
-        <Toast toast={toast} onDismiss={() => setToast(null)} />
       </>
     )
   }
@@ -477,8 +516,33 @@ function AuthenticatedApp({
             })}
           </nav>
 
-          {/* Right controls: Theme toggle + Account menu */}
-          <div className="flex items-center gap-1.5 sm:gap-2">
+          {/* Right controls: Global Undo (when available) + Theme toggle + Account menu */}
+          <div className="flex items-center gap-1 sm:gap-1.5">
+            {canUndo && (
+              <button
+                type="button"
+                disabled={isUndoing}
+                onClick={() => void performUndo()}
+                title={`Undo ${topUndoLabel ?? 'Last Action'} (Ctrl+Z)`}
+                aria-label={`Undo ${topUndoLabel ?? 'Last Action'}`}
+                className="relative inline-flex min-h-[44px] min-w-[44px] items-center justify-center rounded-md border border-border bg-bg text-text-muted transition-colors hover:border-accent/50 hover:bg-surface-subtle hover:text-text disabled:cursor-not-allowed disabled:opacity-40 sm:min-h-[36px] sm:min-w-[36px]"
+              >
+                <svg
+                  width="17"
+                  height="17"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="1.75"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  aria-hidden="true"
+                >
+                  <path d="M9 14 4 9l5-5" />
+                  <path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11" />
+                </svg>
+              </button>
+            )}
             <ThemeToggle isDark={isDark} onToggle={onToggleTheme} />
             <AccountMenu
               email={session.user.email}
@@ -591,8 +655,6 @@ function AuthenticatedApp({
         />
       )}
 
-      <Toast toast={toast} onDismiss={() => setToast(null)} />
-
       {/* Mobile bottom tab bar (< 640px) */}
       <nav
         aria-label="Mobile Navigation"
@@ -626,6 +688,65 @@ function AuthenticatedApp({
         </div>
       </nav>
     </div>
+  )
+}
+
+function AuthenticatedApp({
+  session,
+  isDark,
+  onToggleTheme,
+}: AuthenticatedAppProps) {
+  const [toast, setToast] = useState<ToastMessage | null>(null)
+  const toastTimerRef = useRef<number | null>(null)
+
+  const showRawToast = useCallback<ShowRawToastFn>(
+    (text, tone = 'success', action) => {
+      if (toastTimerRef.current !== null) {
+        window.clearTimeout(toastTimerRef.current)
+      }
+      setToast({
+        id: Date.now(),
+        text,
+        tone,
+        actionLabel: action?.actionLabel,
+        onAction: action?.onAction,
+      })
+      toastTimerRef.current = window.setTimeout(
+        () => {
+          setToast(null)
+          toastTimerRef.current = null
+        },
+        action ? 4500 : 2600,
+      )
+    },
+    [],
+  )
+
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current !== null) {
+        window.clearTimeout(toastTimerRef.current)
+      }
+    }
+  }, [])
+
+  return (
+    <UndoProvider
+      onUndoSuccess={(entry) => {
+        showRawToast(`Undid ${entry.label}`, 'info')
+      }}
+      onUndoError={(message) => {
+        showRawToast(message, 'info')
+      }}
+    >
+      <AuthenticatedAppContent
+        session={session}
+        isDark={isDark}
+        onToggleTheme={onToggleTheme}
+        showRawToast={showRawToast}
+      />
+      <Toast toast={toast} onDismiss={() => setToast(null)} />
+    </UndoProvider>
   )
 }
 
