@@ -108,7 +108,7 @@ export const DEFAULT_PRESET_VALUES: DeckPresetValues = {
   easy_days: { ...DEFAULT_EASY_DAYS },
 }
 
-const DECK_PRESET_SELECT_COLS = [
+const DECK_PRESET_BASE_SELECT_COLS = [
   'id',
   'user_id',
   'name',
@@ -146,6 +146,90 @@ const DECK_PRESET_SELECT_COLS = [
   'created_at',
   'updated_at',
 ].join(', ')
+
+const DECK_PRESET_TRACKING_SELECT_COLS = [
+  DECK_PRESET_BASE_SELECT_COLS,
+  'fsrs_last_optimized_at',
+  'fsrs_last_optimized_reviews',
+  'fsrs_optimize_dismissed_until',
+].join(', ')
+
+/**
+ * Tracks whether the optional FSRS optimize-tracking migration columns exist on
+ * `deck_presets`. Starts as `null` (unknown) and falls back cleanly to `false`
+ * on missing-column PostgREST/Postgres errors so reads/writes never break before
+ * the migration is applied.
+ */
+let optimizeTrackingColsSupported: boolean | null = null
+
+const LOCAL_OPT_TRACKING_PREFIX = 'kioku-fsrs-opt-track:'
+
+interface LocalOptimizeTrackingFallback {
+  fsrs_last_optimized_at?: string | null
+  fsrs_last_optimized_reviews?: number | null
+  fsrs_optimize_dismissed_until?: string | null
+}
+
+function getPresetSelectCols(): string {
+  return optimizeTrackingColsSupported === false
+    ? DECK_PRESET_BASE_SELECT_COLS
+    : DECK_PRESET_TRACKING_SELECT_COLS
+}
+
+function isMissingOptimizeColumnError(error: {
+  code?: string
+  message?: string
+} | null): boolean {
+  if (!error) return false
+  const msg = error.message ?? ''
+  if (
+    error.code === '42703' ||
+    error.code === 'PGRST204' ||
+    /fsrs_last_optimized_at|fsrs_last_optimized_reviews|fsrs_optimize_dismissed_until/i.test(
+      msg,
+    )
+  ) {
+    return /does not exist|could not find|schema cache/i.test(msg) ||
+      error.code === '42703' ||
+      error.code === 'PGRST204'
+  }
+  return false
+}
+
+function readLocalOptimizeTracking(
+  presetId: string,
+): LocalOptimizeTrackingFallback | null {
+  if (typeof window === 'undefined') return null
+  try {
+    const raw = window.localStorage.getItem(
+      `${LOCAL_OPT_TRACKING_PREFIX}${presetId}`,
+    )
+    if (!raw) return null
+    const parsed = JSON.parse(raw) as unknown
+    if (typeof parsed === 'object' && parsed !== null) {
+      return parsed as LocalOptimizeTrackingFallback
+    }
+  } catch {
+    // Ignore storage access errors
+  }
+  return null
+}
+
+function writeLocalOptimizeTracking(
+  presetId: string,
+  patch: LocalOptimizeTrackingFallback,
+): void {
+  if (typeof window === 'undefined') return
+  try {
+    const existing = readLocalOptimizeTracking(presetId) ?? {}
+    window.localStorage.setItem(
+      `${LOCAL_OPT_TRACKING_PREFIX}${presetId}`,
+      JSON.stringify({ ...existing, ...patch }),
+    )
+  } catch {
+    // Ignore storage access errors
+  }
+}
 
 const DECK_DAILY_OVERRIDE_SELECT_COLS =
   'id, user_id, deck_id, study_date, new_limit, review_limit, updated_at'
@@ -500,6 +584,44 @@ export function normalizeDeckPreset(row: Record<string, unknown>): DeckPreset {
     auto_advance: normalizeAutoAdvance(row.auto_advance),
     easy_days: normalizeEasyDays(row.easy_days),
 
+    ...(() => {
+      const id = String(row.id)
+      const hasDbTracking =
+        'fsrs_last_optimized_at' in row ||
+        'fsrs_last_optimized_reviews' in row ||
+        'fsrs_optimize_dismissed_until' in row
+      const localFallback = hasDbTracking ? null : readLocalOptimizeTracking(id)
+
+      const rawLastAt = hasDbTracking
+        ? row.fsrs_last_optimized_at
+        : localFallback?.fsrs_last_optimized_at
+      const rawLastReviews = hasDbTracking
+        ? row.fsrs_last_optimized_reviews
+        : localFallback?.fsrs_last_optimized_reviews
+      const rawDismissed = hasDbTracking
+        ? row.fsrs_optimize_dismissed_until
+        : localFallback?.fsrs_optimize_dismissed_until
+
+      const parsedReviews =
+        typeof rawLastReviews === 'number' &&
+        Number.isFinite(rawLastReviews) &&
+        rawLastReviews >= 0
+          ? Math.round(rawLastReviews)
+          : null
+
+      return {
+        fsrs_last_optimized_at:
+          typeof rawLastAt === 'string' && rawLastAt.trim().length > 0
+            ? rawLastAt
+            : null,
+        fsrs_last_optimized_reviews: parsedReviews,
+        fsrs_optimize_dismissed_until:
+          typeof rawDismissed === 'string' && rawDismissed.trim().length > 0
+            ? rawDismissed
+            : null,
+      }
+    })(),
+
     created_at: typeof row.created_at === 'string' ? row.created_at : '',
     updated_at: typeof row.updated_at === 'string' ? row.updated_at : '',
   }
@@ -549,12 +671,28 @@ export function ensureDefaultDeckPreset(userId: string): Promise<DeckPreset> {
   if (existing) return existing
 
   const run = (async () => {
-    const { data: found, error: selectErr } = await supabase
+    let selectCols = getPresetSelectCols()
+    let { data: found, error: selectErr } = await supabase
       .from('deck_presets')
-      .select(DECK_PRESET_SELECT_COLS)
+      .select(selectCols)
       .eq('user_id', userId)
       .eq('is_default', true)
       .maybeSingle()
+
+    if (selectErr && isMissingOptimizeColumnError(selectErr)) {
+      optimizeTrackingColsSupported = false
+      selectCols = DECK_PRESET_BASE_SELECT_COLS
+      const retry = await supabase
+        .from('deck_presets')
+        .select(selectCols)
+        .eq('user_id', userId)
+        .eq('is_default', true)
+        .maybeSingle()
+      found = retry.data
+      selectErr = retry.error
+    } else if (!selectErr && selectCols === DECK_PRESET_TRACKING_SELECT_COLS) {
+      optimizeTrackingColsSupported = true
+    }
 
     if (selectErr) {
       throw new Error(selectErr.message)
@@ -573,13 +711,13 @@ export function ensureDefaultDeckPreset(userId: string): Promise<DeckPreset> {
         auto_advance: { ...DEFAULT_AUTO_ADVANCE },
         easy_days: { ...DEFAULT_EASY_DAYS },
       })
-      .select(DECK_PRESET_SELECT_COLS)
+      .select(selectCols)
       .single()
 
     if (insertErr) {
       const { data: retryFound } = await supabase
         .from('deck_presets')
-        .select(DECK_PRESET_SELECT_COLS)
+        .select(selectCols)
         .eq('user_id', userId)
         .eq('is_default', true)
         .maybeSingle()
@@ -602,12 +740,28 @@ export function ensureDefaultDeckPreset(userId: string): Promise<DeckPreset> {
 export async function fetchDeckPresets(userId: string): Promise<DeckPreset[]> {
   await ensureDefaultDeckPreset(userId)
 
-  const { data, error } = await supabase
+  let selectCols = getPresetSelectCols()
+  let { data, error } = await supabase
     .from('deck_presets')
-    .select(DECK_PRESET_SELECT_COLS)
+    .select(selectCols)
     .eq('user_id', userId)
     .order('is_default', { ascending: false })
     .order('name', { ascending: true })
+
+  if (error && isMissingOptimizeColumnError(error)) {
+    optimizeTrackingColsSupported = false
+    selectCols = DECK_PRESET_BASE_SELECT_COLS
+    const retry = await supabase
+      .from('deck_presets')
+      .select(selectCols)
+      .eq('user_id', userId)
+      .order('is_default', { ascending: false })
+      .order('name', { ascending: true })
+    data = retry.data
+    error = retry.error
+  } else if (!error && selectCols === DECK_PRESET_TRACKING_SELECT_COLS) {
+    optimizeTrackingColsSupported = true
+  }
 
   if (error) {
     throw new Error(error.message)
@@ -628,6 +782,7 @@ export async function createDeckPreset(
     throw new Error('Preset name cannot be empty.')
   }
 
+  const selectCols = getPresetSelectCols()
   const { data, error } = await supabase
     .from('deck_presets')
     .insert({
@@ -638,7 +793,7 @@ export async function createDeckPreset(
       auto_advance: { ...values.auto_advance },
       easy_days: { ...values.easy_days },
     })
-    .select(DECK_PRESET_SELECT_COLS)
+    .select(selectCols)
     .single()
 
   if (error || !data) {
@@ -666,6 +821,7 @@ export async function renameDeckPreset(
     throw new Error('Preset name cannot be empty.')
   }
 
+  const selectCols = getPresetSelectCols()
   const { data, error } = await supabase
     .from('deck_presets')
     .update({
@@ -674,7 +830,7 @@ export async function renameDeckPreset(
     })
     .eq('user_id', userId)
     .eq('id', presetId)
-    .select(DECK_PRESET_SELECT_COLS)
+    .select(selectCols)
     .single()
 
   if (error || !data) {
@@ -684,29 +840,110 @@ export async function renameDeckPreset(
   return normalizeDeckPreset(data as unknown as Record<string, unknown>)
 }
 
+export interface DeckPresetOptimizeTrackingPatch {
+  fsrs_last_optimized_at?: string | null
+  fsrs_last_optimized_reviews?: number | null
+  fsrs_optimize_dismissed_until?: string | null
+}
+
 export async function updateDeckPreset(
   userId: string,
   presetId: string,
   values: DeckPresetValues,
+  trackingPatch?: DeckPresetOptimizeTrackingPatch,
 ): Promise<DeckPreset> {
-  const { data, error } = await supabase
+  const basePayload = {
+    ...values,
+    auto_advance: { ...values.auto_advance },
+    easy_days: { ...values.easy_days },
+    updated_at: new Date().toISOString(),
+  }
+
+  const canWriteTracking =
+    Boolean(trackingPatch) && optimizeTrackingColsSupported !== false
+
+  const payloadWithTracking = canWriteTracking
+    ? { ...basePayload, ...trackingPatch }
+    : basePayload
+
+  let selectCols = getPresetSelectCols()
+  let { data, error } = await supabase
     .from('deck_presets')
-    .update({
-      ...values,
-      auto_advance: { ...values.auto_advance },
-      easy_days: { ...values.easy_days },
-      updated_at: new Date().toISOString(),
-    })
+    .update(payloadWithTracking)
     .eq('user_id', userId)
     .eq('id', presetId)
-    .select(DECK_PRESET_SELECT_COLS)
+    .select(selectCols)
     .single()
+
+  if (error && isMissingOptimizeColumnError(error)) {
+    optimizeTrackingColsSupported = false
+    selectCols = DECK_PRESET_BASE_SELECT_COLS
+    const retry = await supabase
+      .from('deck_presets')
+      .update(basePayload)
+      .eq('user_id', userId)
+      .eq('id', presetId)
+      .select(selectCols)
+      .single()
+    data = retry.data
+    error = retry.error
+  } else if (!error && selectCols === DECK_PRESET_TRACKING_SELECT_COLS) {
+    optimizeTrackingColsSupported = true
+  }
+
+  if (trackingPatch && optimizeTrackingColsSupported === false) {
+    writeLocalOptimizeTracking(presetId, trackingPatch)
+  }
 
   if (error || !data) {
     throw new Error(error?.message ?? 'Failed to update preset.')
   }
 
   return normalizeDeckPreset(data as unknown as Record<string, unknown>)
+}
+
+/**
+ * Snoozes FSRS optimization reminders for a preset for `days` (default 30 days).
+ * Degrades cleanly to localStorage if the tracking columns aren't migrated yet.
+ */
+export async function snoozePresetOptimizationReminder(
+  userId: string,
+  presetId: string,
+  days = 30,
+): Promise<string> {
+  const dismissedUntilIso = new Date(
+    Date.now() + Math.max(1, days) * 86_400_000,
+  ).toISOString()
+
+  if (optimizeTrackingColsSupported === false) {
+    writeLocalOptimizeTracking(presetId, {
+      fsrs_optimize_dismissed_until: dismissedUntilIso,
+    })
+    return dismissedUntilIso
+  }
+
+  const { error } = await supabase
+    .from('deck_presets')
+    .update({
+      fsrs_optimize_dismissed_until: dismissedUntilIso,
+      updated_at: new Date().toISOString(),
+    })
+    .eq('user_id', userId)
+    .eq('id', presetId)
+
+  if (error) {
+    if (isMissingOptimizeColumnError(error)) {
+      optimizeTrackingColsSupported = false
+      writeLocalOptimizeTracking(presetId, {
+        fsrs_optimize_dismissed_until: dismissedUntilIso,
+      })
+      return dismissedUntilIso
+    }
+    throw new Error(error.message)
+  }
+
+  optimizeTrackingColsSupported = true
+  return dismissedUntilIso
 }
 
 /**
@@ -839,6 +1076,7 @@ export interface SaveDeckOptionsInput {
     review_limit: number | null
   }
   applyToAllSubdecks?: boolean
+  optimizeTrackingPatch?: DeckPresetOptimizeTrackingPatch
 }
 
 /**
@@ -852,6 +1090,7 @@ export async function saveDeckOptions(
     input.userId,
     input.presetId,
     input.presetValues,
+    input.optimizeTrackingPatch,
   )
 
   const { error: deckErr } = await supabase

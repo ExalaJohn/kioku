@@ -8,6 +8,10 @@ import {
 } from 'react'
 import { createDeck, renameDeckSubtree, unburyDeckSubtree } from '../lib/db'
 import {
+  fetchDeckPresets,
+  snoozePresetOptimizationReminder,
+} from '../lib/deckOptions'
+import {
   buildDeckTree,
   formatHierarchicalDeckOptionLabel,
   getDeckParentName,
@@ -19,6 +23,10 @@ import {
 } from '../lib/deckTree'
 import { deleteDeckSubtree } from '../lib/deleteService'
 import { formatFriendlyError } from '../lib/errors'
+import {
+  evaluatePresetOptimizeStatus,
+  fetchValidReviewCountsByPreset,
+} from '../lib/fsrsOptimizer'
 import type { DeckWithCounts, NoteType } from '../types/kioku'
 import { DeckOptionsModal } from './DeckOptionsModal'
 import { ExportModal } from './ExportModal'
@@ -167,6 +175,19 @@ export function DecksPage({
   const [collapsedIds, setCollapsedIds] = useState<Set<string>>(loadCollapsedIds)
   const [openMenuDeckId, setOpenMenuDeckId] = useState<string | null>(null)
   const [optionsDeckId, setOptionsDeckId] = useState<string | null>(null)
+  const [optionsFocusSection, setOptionsFocusSection] = useState<'fsrs' | null>(null)
+
+  // FSRS-6 Optimize Suggester banner state
+  const [optimizeSuggestions, setOptimizeSuggestions] = useState<
+    Array<{
+      presetId: string
+      presetName: string
+      totalReviews: number
+      targetDeckId: string
+    }>
+  >([])
+  const [snoozingSuggestion, setSnoozingSuggestion] = useState(false)
+  const [suggestionRefreshTick, setSuggestionRefreshTick] = useState(0)
 
   // Rename modal state
   const [renamingNode, setRenamingNode] = useState<DeckTreeNode | null>(null)
@@ -554,6 +575,89 @@ export function DecksPage({
     )
   }, [movingNode, hierarchicalOptions])
 
+  // Check FSRS-6 optimization eligibility across user presets (non-blocking)
+  useEffect(() => {
+    if (loading || decks.length === 0) return
+
+    let cancelled = false
+
+    fetchDeckPresets(userId)
+      .then(async (presets) => {
+        if (cancelled || presets.length === 0) return
+        const reviewCounts = await fetchValidReviewCountsByPreset(
+          userId,
+          presets,
+          decks,
+        )
+        if (cancelled) return
+
+        const defaultPresetId =
+          presets.find((p) => p.is_default)?.id ?? presets[0]?.id ?? null
+        const orderedDeckIds = hierarchicalOptions.map((o) => o.id)
+        const deckById = new Map(decks.map((d) => [d.id, d]))
+
+        const eligible: Array<{
+          presetId: string
+          presetName: string
+          totalReviews: number
+          targetDeckId: string
+        }> = []
+
+        for (const preset of presets) {
+          const totalReviews = reviewCounts.get(preset.id) ?? 0
+          const status = evaluatePresetOptimizeStatus(preset, totalReviews)
+          if (!status.eligible) continue
+
+          const matchingDeckId =
+            orderedDeckIds.find((id) => {
+              const d = deckById.get(id)
+              if (!d) return false
+              return (d.preset_id ?? defaultPresetId) === preset.id
+            }) ?? null
+
+          if (matchingDeckId) {
+            eligible.push({
+              presetId: preset.id,
+              presetName: preset.name,
+              totalReviews,
+              targetDeckId: matchingDeckId,
+            })
+          }
+        }
+
+        if (!cancelled) {
+          setOptimizeSuggestions(eligible)
+        }
+      })
+      .catch(() => {
+        // Non-intrusive suggester: silently ignore transient errors
+      })
+
+    return () => {
+      cancelled = true
+    }
+  }, [userId, decks, loading, hierarchicalOptions, suggestionRefreshTick])
+
+  async function handleSnoozeOptimizeSuggestions() {
+    if (snoozingSuggestion || optimizeSuggestions.length === 0) return
+    setSnoozingSuggestion(true)
+    try {
+      await Promise.all(
+        optimizeSuggestions.map((s) =>
+          snoozePresetOptimizationReminder(userId, s.presetId, 30),
+        ),
+      )
+      setOptimizeSuggestions([])
+      onNotify('Optimization reminder snoozed for 30 days', 'info')
+    } catch (err: unknown) {
+      setError(
+        formatFriendlyError(err, 'Unable to snooze optimization reminder.'),
+      )
+    } finally {
+      setSnoozingSuggestion(false)
+    }
+  }
+
   return (
     <section className="space-y-5">
       <div className="flex flex-wrap items-end justify-between gap-3">
@@ -618,6 +722,65 @@ export function DecksPage({
           </button>
         </div>
       </div>
+
+      {!loading && optimizeSuggestions.length > 0 && (
+        <div
+          role="status"
+          className="flex flex-wrap items-center justify-between gap-2.5 rounded-md border border-accent/35 bg-surface px-3.5 py-2.5 text-xs"
+        >
+          <p className="min-w-0 flex-1 text-text">
+            {optimizeSuggestions.length === 1 ? (
+              <>
+                <span className="font-medium">
+                  {optimizeSuggestions[0].presetName}
+                </span>{' '}
+                preset is ready to optimize{' '}
+                <span className="tabular-nums text-text-muted">
+                  ({optimizeSuggestions[0].totalReviews.toLocaleString()} reviews)
+                </span>
+              </>
+            ) : (
+              <>
+                <span className="font-medium">
+                  {optimizeSuggestions[0].presetName}
+                </span>{' '}
+                and {optimizeSuggestions.length - 1} more{' '}
+                {optimizeSuggestions.length - 1 === 1 ? 'preset' : 'presets'}{' '}
+                ready to optimize{' '}
+                <span className="tabular-nums text-text-muted">
+                  (
+                  {optimizeSuggestions
+                    .reduce((sum, item) => sum + item.totalReviews, 0)
+                    .toLocaleString()}{' '}
+                  reviews)
+                </span>
+              </>
+            )}
+          </p>
+
+          <div className="flex shrink-0 items-center gap-1.5">
+            <button
+              type="button"
+              disabled={snoozingSuggestion}
+              onClick={() => {
+                setOptionsFocusSection('fsrs')
+                setOptionsDeckId(optimizeSuggestions[0].targetDeckId)
+              }}
+              className="min-h-[34px] rounded-md border border-accent/60 bg-accent/10 px-3 text-xs font-medium text-accent transition-colors hover:bg-accent hover:text-[#FCFBF8] disabled:opacity-50"
+            >
+              Optimize
+            </button>
+            <button
+              type="button"
+              disabled={snoozingSuggestion}
+              onClick={() => void handleSnoozeOptimizeSuggestions()}
+              className="min-h-[34px] rounded-md border border-border bg-bg px-2.5 text-xs font-medium text-text-muted transition-colors hover:bg-surface-subtle hover:text-text disabled:opacity-50"
+            >
+              {snoozingSuggestion ? 'Saving…' : 'Remind in 30d'}
+            </button>
+          </div>
+        </div>
+      )}
 
       {showNewDeckForm && (
         <form
@@ -1194,8 +1357,15 @@ export function DecksPage({
               userId={userId}
               deck={targetDeck}
               allDecks={decks}
-              onClose={() => setOptionsDeckId(null)}
-              onSaved={onRefreshDecks}
+              initialFocusSection={optionsFocusSection ?? undefined}
+              onClose={() => {
+                setOptionsDeckId(null)
+                setOptionsFocusSection(null)
+              }}
+              onSaved={async () => {
+                await onRefreshDecks()
+                setSuggestionRefreshTick((prev) => prev + 1)
+              }}
               onNotify={onNotify}
             />
           )

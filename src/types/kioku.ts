@@ -242,6 +242,9 @@ export interface DeckPreset extends DeckPresetValues {
   user_id: string
   name: string
   is_default: boolean
+  fsrs_last_optimized_at: string | null
+  fsrs_last_optimized_reviews: number | null
+  fsrs_optimize_dismissed_until: string | null
   created_at: string
   updated_at: string
 }

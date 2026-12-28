@@ -31,7 +31,10 @@ import { getSubtreeDeckIds } from '../lib/deckTree'
 import { formatFriendlyError } from '../lib/errors'
 import {
   detectSchedulingChanges,
+  evaluatePresetOptimizeStatus,
+  fetchValidReviewCountsByPreset,
   formatOptimizedWeights,
+  FSRS_OPTIMIZE_MIN_REVIEWS,
   optimizePresetViaApi,
   rescheduleReviewCardsForDecks,
   roundWeightsTo4Decimals,
@@ -59,6 +62,7 @@ interface DeckOptionsModalProps {
   userId: string
   deck: DeckWithCounts
   allDecks: DeckWithCounts[]
+  initialFocusSection?: 'fsrs'
   onClose: () => void
   onSaved: () => Promise<void>
   onNotify: (text: string, tone?: 'success' | 'info') => void
@@ -293,6 +297,7 @@ export function DeckOptionsModal({
   userId,
   deck,
   allDecks,
+  initialFocusSection,
   onClose,
   onSaved,
   onNotify,
@@ -315,6 +320,17 @@ export function DeckOptionsModal({
   const [optimizeAllSummary, setOptimizeAllSummary] = useState<
     OptimizeAllPresetSummaryRow[] | null
   >(null)
+  const [reviewCountsByPreset, setReviewCountsByPreset] = useState<
+    Map<string, number>
+  >(() => new Map())
+
+  const pendingOptimizedMetaRef = useRef<{
+    presetId: string
+    reviewCount: number
+  } | null>(null)
+  const fsrsSectionRef = useRef<HTMLDivElement>(null)
+  const optimizeCurrentBtnRef = useRef<HTMLButtonElement>(null)
+  const didInitialFocusRef = useRef(false)
 
   const [presets, setPresets] = useState<DeckPreset[]>([])
   const [selectedPresetId, setSelectedPresetId] = useState<string>('')
@@ -389,6 +405,13 @@ export function DeckOptionsModal({
         }
 
         setPresets(loadedPresets)
+        void fetchValidReviewCountsByPreset(userId, loadedPresets, allDecks)
+          .then((counts) => {
+            if (!cancelled) {
+              setReviewCountsByPreset(counts)
+            }
+          })
+          .catch(() => undefined)
         if (activePreset) {
           const extracted = extractPresetValues(activePreset)
           const formattedFsrs = formatFsrsParameters(activePreset.fsrs_params)
@@ -435,7 +458,28 @@ export function DeckOptionsModal({
     deck.review_limit_override,
     deck.desired_retention_override,
     studyDate,
+    allDecks,
   ])
+
+  // When opened from the Decks optimize suggester banner, scroll & focus the FSRS section
+  useEffect(() => {
+    if (
+      loading ||
+      initialFocusSection !== 'fsrs' ||
+      didInitialFocusRef.current
+    ) {
+      return
+    }
+    didInitialFocusRef.current = true
+    const timer = window.setTimeout(() => {
+      fsrsSectionRef.current?.scrollIntoView({
+        behavior: 'smooth',
+        block: 'center',
+      })
+      optimizeCurrentBtnRef.current?.focus({ preventScroll: true })
+    }, 60)
+    return () => window.clearTimeout(timer)
+  }, [loading, initialFocusSection])
 
   // Lock background scroll
   useEffect(() => {
@@ -542,6 +586,12 @@ export function DeckOptionsModal({
     [presets, selectedPresetId, defaultPreset],
   )
 
+  const selectedPresetOptimizeStatus = useMemo(() => {
+    if (!selectedPreset) return null
+    const totalReviews = reviewCountsByPreset.get(selectedPreset.id) ?? 0
+    return evaluatePresetOptimizeStatus(selectedPreset, totalReviews)
+  }, [selectedPreset, reviewCountsByPreset])
+
   // Compute usage count per preset across all decks
   const presetUsageCount = useMemo(() => {
     const counts = new Map<string, number>()
@@ -641,6 +691,18 @@ export function DeckOptionsModal({
 
       const formatted = formatOptimizedWeights(result.parameters)
       setFsrsText(formatted)
+      pendingOptimizedMetaRef.current = {
+        presetId: selectedPreset.id,
+        reviewCount: result.reviewCount,
+      }
+      setReviewCountsByPreset((prev) => {
+        const next = new Map(prev)
+        next.set(
+          selectedPreset.id,
+          Math.max(prev.get(selectedPreset.id) ?? 0, result.reviewCount),
+        )
+        return next
+      })
       setCurrentOptimizeFeedback({
         kind: 'ok',
         presetId: selectedPreset.id,
@@ -701,9 +763,28 @@ export function DeckOptionsModal({
           }
 
           const roundedWeights = roundWeightsTo4Decimals(result.parameters)
-          const updatedPreset = await updateDeckPreset(userId, preset.id, {
-            ...extractPresetValues(preset),
-            fsrs_params: roundedWeights,
+          const nowIso = new Date().toISOString()
+          const updatedPreset = await updateDeckPreset(
+            userId,
+            preset.id,
+            {
+              ...extractPresetValues(preset),
+              fsrs_params: roundedWeights,
+            },
+            {
+              fsrs_last_optimized_at: nowIso,
+              fsrs_last_optimized_reviews: result.reviewCount,
+              fsrs_optimize_dismissed_until: null,
+            },
+          )
+
+          setReviewCountsByPreset((prev) => {
+            const next = new Map(prev)
+            next.set(
+              preset.id,
+              Math.max(prev.get(preset.id) ?? 0, result.reviewCount),
+            )
+            return next
           })
 
           updatedCount += 1
@@ -827,6 +908,23 @@ export function DeckOptionsModal({
     const shouldReschedule =
       sanitizedValues.reschedule_on_change && schedulingChanges.anyChanged
 
+    const shouldRecordOptimized =
+      sanitizedValues.fsrs_params !== null &&
+      (pendingOptimizedMetaRef.current?.presetId === selectedPreset.id ||
+        JSON.stringify(baseline?.values.fsrs_params ?? null) !==
+          JSON.stringify(sanitizedValues.fsrs_params))
+
+    const optimizeTrackingPatch = shouldRecordOptimized
+      ? {
+          fsrs_last_optimized_at: new Date().toISOString(),
+          fsrs_last_optimized_reviews:
+            pendingOptimizedMetaRef.current?.presetId === selectedPreset.id
+              ? pendingOptimizedMetaRef.current.reviewCount
+              : (reviewCountsByPreset.get(selectedPreset.id) ?? 0),
+          fsrs_optimize_dismissed_until: null,
+        }
+      : undefined
+
     setSaving(true)
     setRescheduleProgress(null)
     try {
@@ -843,7 +941,12 @@ export function DeckOptionsModal({
           review_limit: todayOverrides.review_limit,
         },
         applyToAllSubdecks,
+        optimizeTrackingPatch,
       })
+
+      if (pendingOptimizedMetaRef.current?.presetId === selectedPreset.id) {
+        pendingOptimizedMetaRef.current = null
+      }
 
       let finalPreset = updatedPreset
       let rescheduledCount: number | null = null
@@ -1888,6 +1991,7 @@ export function DeckOptionsModal({
                 </SectionCard>
 
                 {/* 5. FSRS */}
+                <div ref={fsrsSectionRef}>
                 <SectionCard title="FSRS" subtitle="FSRS-6">
                   {/* Desired retention (Preset | This deck) */}
                   <div className="space-y-2">
@@ -2133,8 +2237,58 @@ export function DeckOptionsModal({
 
                   {/* FSRS Optimizer Controls */}
                   <div className="space-y-3 border-t border-border pt-3">
+                    {selectedPresetOptimizeStatus && (
+                      selectedPresetOptimizeStatus.eligible ? (
+                        <p className="rounded-sm border border-accent/35 bg-accent/5 px-2.5 py-1.5 text-[11px] font-medium tabular-nums text-accent">
+                          {selectedPresetOptimizeStatus.hasOptimizedWeights
+                            ? `Ready to optimize (${selectedPresetOptimizeStatus.newReviewsSinceLast.toLocaleString()} reviews since last run).`
+                            : `Ready to optimize (${selectedPresetOptimizeStatus.totalReviews.toLocaleString()} reviews logged).`}
+                        </p>
+                      ) : !selectedPresetOptimizeStatus.hasOptimizedWeights &&
+                        selectedPresetOptimizeStatus.totalReviews <
+                          FSRS_OPTIMIZE_MIN_REVIEWS ? (
+                        <p className="text-[11px] tabular-nums text-text-muted">
+                          {selectedPresetOptimizeStatus.totalReviews.toLocaleString()}{' '}
+                          / {FSRS_OPTIMIZE_MIN_REVIEWS} reviews logged — optimize
+                          becomes recommended at {FSRS_OPTIMIZE_MIN_REVIEWS}{' '}
+                          reviews.
+                        </p>
+                      ) : selectedPresetOptimizeStatus.hasOptimizedWeights &&
+                        selectedPresetOptimizeStatus.daysSinceLastOptimized !==
+                          null ? (
+                        <p className="text-[11px] tabular-nums text-text-muted">
+                          {selectedPresetOptimizeStatus.daysSinceLastOptimized ===
+                          0
+                            ? 'Optimized today'
+                            : selectedPresetOptimizeStatus.daysSinceLastOptimized ===
+                                1
+                              ? 'Optimized 1 day ago'
+                              : `Optimized ${selectedPresetOptimizeStatus.daysSinceLastOptimized} days ago`}{' '}
+                          (
+                          {selectedPresetOptimizeStatus.newReviewsSinceLast.toLocaleString()}{' '}
+                          {selectedPresetOptimizeStatus.newReviewsSinceLast === 1
+                            ? 'review'
+                            : 'reviews'}{' '}
+                          logged since).
+                        </p>
+                      ) : selectedPresetOptimizeStatus.isSnoozed ? (
+                        <p className="text-[11px] tabular-nums text-text-muted">
+                          Optimization reminder snoozed (
+                          {selectedPresetOptimizeStatus.totalReviews.toLocaleString()}{' '}
+                          reviews logged).
+                        </p>
+                      ) : (
+                        <p className="text-[11px] tabular-nums text-text-muted">
+                          Using custom FSRS-6 parameters (
+                          {selectedPresetOptimizeStatus.totalReviews.toLocaleString()}{' '}
+                          reviews logged).
+                        </p>
+                      )
+                    )}
+
                     <div className="flex flex-wrap items-center gap-2">
                       <button
+                        ref={optimizeCurrentBtnRef}
                         type="button"
                         disabled={
                           loading || saving || isOptimizerBusy || !selectedPreset
@@ -2328,6 +2482,7 @@ export function DeckOptionsModal({
                       )}
                   </div>
                 </SectionCard>
+                </div>
               </div>
 
               {/* RIGHT COLUMN */}

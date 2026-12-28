@@ -12,6 +12,7 @@ import {
 import { supabase } from './supabase'
 import type {
   Deck,
+  DeckPreset,
   DeckPresetValues,
   EasyDaysMap,
   KiokuFsrsCard,
@@ -455,5 +456,183 @@ export async function rescheduleReviewCardsForDecks(
   return {
     scannedReviewCards,
     rescheduledCount,
+  }
+}
+
+// ============================================================================
+// FSRS-6 Optimize Suggester
+// ============================================================================
+
+export const FSRS_OPTIMIZE_MIN_REVIEWS = 100
+export const FSRS_OPTIMIZE_STALE_DAYS = 30
+
+export interface PresetOptimizeSuggestion {
+  presetId: string
+  presetName: string
+  totalReviews: number
+  hasOptimizedWeights: boolean
+  isSnoozed: boolean
+  eligible: boolean
+  newReviewsSinceLast: number
+  daysSinceLastOptimized: number | null
+}
+
+/**
+ * Counts valid review logs (`rating` 1..4) per preset across all decks
+ * assigned to that preset (decks with `preset_id === null` map to the Default preset).
+ */
+export async function fetchValidReviewCountsByPreset(
+  userId: string,
+  presets: readonly Pick<DeckPreset, 'id' | 'is_default'>[],
+  allDecks: readonly Pick<Deck, 'id' | 'preset_id'>[],
+): Promise<Map<string, number>> {
+  const countsByPreset = new Map<string, number>()
+  for (const p of presets) {
+    countsByPreset.set(p.id, 0)
+  }
+
+  const defaultPresetId =
+    presets.find((p) => p.is_default)?.id ?? presets[0]?.id ?? null
+  if (!defaultPresetId || allDecks.length === 0) {
+    return countsByPreset
+  }
+
+  const presetIdByDeckId = new Map<string, string>()
+  for (const d of allDecks) {
+    presetIdByDeckId.set(d.id, d.preset_id ?? defaultPresetId)
+  }
+
+  // 1. Map each card_id -> effective preset_id (paginated)
+  const presetIdByCardId = new Map<string, string>()
+  let cardOffset = 0
+  while (true) {
+    const { data, error } = await supabase
+      .from('cards')
+      .select('id, deck_id')
+      .eq('user_id', userId)
+      .order('id', { ascending: true })
+      .range(cardOffset, cardOffset + FETCH_PAGE_SIZE - 1)
+
+    if (error) {
+      throw new Error(error.message)
+    }
+
+    const batch = data ?? []
+    for (const row of batch) {
+      const cardId = typeof row.id === 'string' ? row.id : ''
+      const deckId = typeof row.deck_id === 'string' ? row.deck_id : ''
+      const presetId = presetIdByDeckId.get(deckId)
+      if (cardId && presetId) {
+        presetIdByCardId.set(cardId, presetId)
+      }
+    }
+
+    if (batch.length < FETCH_PAGE_SIZE) break
+    cardOffset += FETCH_PAGE_SIZE
+  }
+
+  if (presetIdByCardId.size === 0) {
+    return countsByPreset
+  }
+
+  // 2. Count valid revlog rows (rating 1..4) per preset (paginated)
+  let revOffset = 0
+  while (true) {
+    const { data, error } = await supabase
+      .from('revlog')
+      .select('id, card_id, rating')
+      .eq('user_id', userId)
+      .order('id', { ascending: true })
+      .range(revOffset, revOffset + FETCH_PAGE_SIZE - 1)
+
+    if (error) {
+      throw new Error(error.message)
+    }
+
+    const batch = data ?? []
+    for (const row of batch) {
+      const rating = Number(row.rating)
+      if (!Number.isInteger(rating) || rating < 1 || rating > 4) continue
+      const cardId = typeof row.card_id === 'string' ? row.card_id : ''
+      const presetId = presetIdByCardId.get(cardId)
+      if (!presetId) continue
+      countsByPreset.set(presetId, (countsByPreset.get(presetId) ?? 0) + 1)
+    }
+
+    if (batch.length < FETCH_PAGE_SIZE) break
+    revOffset += FETCH_PAGE_SIZE
+  }
+
+  return countsByPreset
+}
+
+/**
+ * Evaluates whether a preset is ready for FSRS-6 optimization:
+ * - Not snoozed (`fsrs_optimize_dismissed_until` is null or in the past), AND
+ * - Never optimized (`fsrs_params` null/empty): `totalReviews >= 100`
+ * - Already optimized (21 weights):
+ *   - `totalReviews >= Math.max((lastReviews ?? 100) * 2, (lastReviews ?? 0) + 100)` (doubling milestone), OR
+ *   - `daysSinceLastOptimized >= 30 && newReviewsSinceLast >= 100`.
+ */
+export function evaluatePresetOptimizeStatus(
+  preset: Pick<
+    DeckPreset,
+    | 'id'
+    | 'name'
+    | 'fsrs_params'
+    | 'fsrs_last_optimized_at'
+    | 'fsrs_last_optimized_reviews'
+    | 'fsrs_optimize_dismissed_until'
+  >,
+  totalReviews: number,
+  now: Date = new Date(),
+): PresetOptimizeSuggestion {
+  const nowMs = now.getTime()
+  const safeTotal = Math.max(0, Math.floor(totalReviews))
+  const hasOptimizedWeights =
+    Array.isArray(preset.fsrs_params) &&
+    preset.fsrs_params.length === FSRS6_DEFAULT_WEIGHTS.length &&
+    preset.fsrs_params.every((w) => Number.isFinite(w))
+
+  const dismissedMs = preset.fsrs_optimize_dismissed_until
+    ? Date.parse(preset.fsrs_optimize_dismissed_until)
+    : Number.NaN
+  const isSnoozed = Number.isFinite(dismissedMs) && dismissedMs > nowMs
+
+  const lastReviews = preset.fsrs_last_optimized_reviews
+  const newReviewsSinceLast = Math.max(0, safeTotal - (lastReviews ?? 0))
+
+  const lastOptMs = preset.fsrs_last_optimized_at
+    ? Date.parse(preset.fsrs_last_optimized_at)
+    : Number.NaN
+  const daysSinceLastOptimized = Number.isFinite(lastOptMs)
+    ? Math.max(0, Math.floor((nowMs - lastOptMs) / MS_PER_DAY))
+    : null
+
+  let meetsThreshold = false
+  if (!hasOptimizedWeights) {
+    meetsThreshold = safeTotal >= FSRS_OPTIMIZE_MIN_REVIEWS
+  } else {
+    const doublingMilestone = Math.max(
+      (lastReviews ?? FSRS_OPTIMIZE_MIN_REVIEWS) * 2,
+      (lastReviews ?? 0) + FSRS_OPTIMIZE_MIN_REVIEWS,
+    )
+    const hitDoubling = safeTotal >= doublingMilestone
+    const hitStaleWindow =
+      daysSinceLastOptimized !== null &&
+      daysSinceLastOptimized >= FSRS_OPTIMIZE_STALE_DAYS &&
+      newReviewsSinceLast >= FSRS_OPTIMIZE_MIN_REVIEWS
+    meetsThreshold = hitDoubling || hitStaleWindow
+  }
+
+  return {
+    presetId: preset.id,
+    presetName: preset.name,
+    totalReviews: safeTotal,
+    hasOptimizedWeights,
+    isSnoozed,
+    eligible: !isSnoozed && meetsThreshold,
+    newReviewsSinceLast,
+    daysSinceLastOptimized,
   }
 }

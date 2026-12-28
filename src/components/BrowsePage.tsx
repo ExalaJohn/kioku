@@ -54,6 +54,131 @@ function stripHtmlToPlainText(html: string): string {
 
 type BrowseFsrsStateKind = 'new' | 'learning' | 'relearning' | 'review'
 
+type BrowseStatusChip =
+  | 'all'
+  | 'new'
+  | 'learning'
+  | 'review'
+  | 'due'
+  | 'suspended'
+  | 'buried'
+
+type BrowseSortMode =
+  | 'added-asc'
+  | 'added-desc'
+  | 'note-type'
+  | 'due-asc'
+  | 'state'
+
+interface ParsedBrowseSearch {
+  includeStates: Set<'new' | 'learn' | 'review' | 'due' | 'suspended' | 'buried'>
+  excludeStates: Set<'new' | 'learn' | 'review' | 'due' | 'suspended' | 'buried'>
+  includeNoteTypes: string[]
+  excludeNoteTypes: string[]
+  textTerms: string[]
+}
+
+const STATUS_CHIP_DEFS: ReadonlyArray<{ id: BrowseStatusChip; label: string }> = [
+  { id: 'all', label: 'All' },
+  { id: 'new', label: 'New' },
+  { id: 'learning', label: 'Learning' },
+  { id: 'review', label: 'Review' },
+  { id: 'due', label: 'Due now' },
+  { id: 'suspended', label: 'Suspended' },
+  { id: 'buried', label: 'Buried' },
+]
+
+function tokenizeBrowseQuery(raw: string): string[] {
+  const tokens: string[] = []
+  let current = ''
+  let inQuotes = false
+
+  for (let i = 0; i < raw.length; i += 1) {
+    const ch = raw[i]
+    if (ch === '"') {
+      inQuotes = !inQuotes
+      continue
+    }
+    if (!inQuotes && /\s/.test(ch)) {
+      if (current.length > 0) {
+        tokens.push(current)
+        current = ''
+      }
+      continue
+    }
+    current += ch
+  }
+
+  if (current.length > 0) {
+    tokens.push(current)
+  }
+  return tokens
+}
+
+function parseBrowseSearchQuery(raw: string): ParsedBrowseSearch {
+  const parsed: ParsedBrowseSearch = {
+    includeStates: new Set(),
+    excludeStates: new Set(),
+    includeNoteTypes: [],
+    excludeNoteTypes: [],
+    textTerms: [],
+  }
+
+  const trimmed = raw.trim()
+  if (!trimmed) return parsed
+
+  for (const token of tokenizeBrowseQuery(trimmed)) {
+    const negated = token.startsWith('-') && token.length > 1
+    const body = negated ? token.slice(1) : token
+    const colonIdx = body.indexOf(':')
+
+    if (colonIdx > 0) {
+      const key = body.slice(0, colonIdx).toLowerCase()
+      const val = body.slice(colonIdx + 1).trim().toLowerCase()
+
+      if (key === 'is' && val) {
+        const normalizedState =
+          val === 'learning' || val === 'relearning' ? 'learn' : val
+        if (
+          normalizedState === 'new' ||
+          normalizedState === 'learn' ||
+          normalizedState === 'review' ||
+          normalizedState === 'due' ||
+          normalizedState === 'suspended' ||
+          normalizedState === 'buried'
+        ) {
+          if (negated) parsed.excludeStates.add(normalizedState)
+          else parsed.includeStates.add(normalizedState)
+          continue
+        }
+      }
+
+      if (key === 'note' && val) {
+        if (negated) parsed.excludeNoteTypes.push(val)
+        else parsed.includeNoteTypes.push(val)
+        continue
+      }
+    }
+
+    parsed.textTerms.push(token.toLowerCase())
+  }
+
+  return parsed
+}
+
+function parseTimestampMs(iso: string | null | undefined): number {
+  if (!iso) return 0
+  const ms = Date.parse(iso)
+  return Number.isFinite(ms) ? ms : 0
+}
+
+function getStateSortRank(kind: BrowseFsrsStateKind): number {
+  if (kind === 'new') return 0
+  if (kind === 'learning') return 1
+  if (kind === 'relearning') return 2
+  return 3
+}
+
 interface BrowseCardScheduleBadge {
   stateKind: BrowseFsrsStateKind
   stateLabel: 'New' | 'Learning' | 'Relearning' | 'Review'
@@ -205,6 +330,9 @@ export function BrowsePage({
   onNotify,
 }: BrowsePageProps) {
   const [filterDeckId, setFilterDeckId] = useState<string | 'all'>(initialDeckId)
+  const [filterNoteTypeId, setFilterNoteTypeId] = useState<string | 'all'>('all')
+  const [statusChip, setStatusChip] = useState<BrowseStatusChip>('all')
+  const [sortMode, setSortMode] = useState<BrowseSortMode>('added-asc')
   const [searchQuery, setSearchQuery] = useState('')
   const [reloadTick, setReloadTick] = useState(0)
 
@@ -311,6 +439,15 @@ export function BrowsePage({
         : ''
       const isBuried = isCardBuried(card, nowDate)
       const scheduleBadge = buildCardScheduleBadge(card, effectiveNowMs)
+      const dueDate = resolveCardDueDate(card)
+      const dueMs = dueDate ? dueDate.getTime() : null
+      const isDueNow =
+        scheduleBadge.stateKind !== 'new' &&
+        !card.suspended &&
+        !isBuried &&
+        dueMs !== null &&
+        dueMs <= effectiveNowMs
+      const noteCreatedMs = parseTimestampMs(card.note.created_at || card.created_at)
 
       return {
         card,
@@ -319,28 +456,244 @@ export function BrowsePage({
         primaryText,
         secondaryText,
         isBuried,
+        isDueNow,
+        dueMs,
+        noteCreatedMs,
         scheduleBadge,
       }
     })
   }, [allCards, effectiveNowMs])
 
-  const visibleEntries = useMemo(() => {
-    const query = searchQuery.trim().toLowerCase()
-    if (!query) return cardDisplayList
+  const statusChipCounts = useMemo<Record<BrowseStatusChip, number>>(() => {
+    const counts: Record<BrowseStatusChip, number> = {
+      all: cardDisplayList.length,
+      new: 0,
+      learning: 0,
+      review: 0,
+      due: 0,
+      suspended: 0,
+      buried: 0,
+    }
+    for (const entry of cardDisplayList) {
+      const kind = entry.scheduleBadge.stateKind
+      if (kind === 'new') counts.new += 1
+      else if (kind === 'learning' || kind === 'relearning') counts.learning += 1
+      else if (kind === 'review') counts.review += 1
+      if (entry.isDueNow) counts.due += 1
+      if (entry.card.suspended) counts.suspended += 1
+      if (entry.isBuried) counts.buried += 1
+    }
+    return counts
+  }, [cardDisplayList])
 
-    return cardDisplayList.filter((entry) => {
-      return (
-        entry.primaryText.toLowerCase().includes(query) ||
-        entry.secondaryText.toLowerCase().includes(query) ||
-        entry.card.deckName.toLowerCase().includes(query) ||
-        entry.card.noteTypeName.toLowerCase().includes(query) ||
-        entry.card.cardTypeName.toLowerCase().includes(query) ||
-        entry.scheduleBadge.stateKind === query ||
-        (query === 'suspended' && entry.card.suspended) ||
-        (query === 'buried' && entry.isBuried)
-      )
+  const deckNoteTypeOptions = useMemo(() => {
+    const map = new Map<string, { id: string; name: string; count: number }>()
+    for (const entry of cardDisplayList) {
+      const id = entry.card.note.note_type_id
+      const existing = map.get(id)
+      if (existing) {
+        existing.count += 1
+      } else {
+        map.set(id, { id, name: entry.card.noteTypeName, count: 1 })
+      }
+    }
+    return Array.from(map.values()).sort((a, b) =>
+      a.name.localeCompare(b.name, undefined, { sensitivity: 'base' }),
+    )
+  }, [cardDisplayList])
+
+  const effectiveFilterNoteTypeId =
+    filterNoteTypeId === 'all' ||
+    deckNoteTypeOptions.some((opt) => opt.id === filterNoteTypeId)
+      ? filterNoteTypeId
+      : 'all'
+
+  const parsedSearch = useMemo(
+    () => parseBrowseSearchQuery(searchQuery),
+    [searchQuery],
+  )
+
+  const visibleEntries = useMemo(() => {
+    const matchesStateOp = (
+      entry: (typeof cardDisplayList)[number],
+      op: 'new' | 'learn' | 'review' | 'due' | 'suspended' | 'buried',
+    ): boolean => {
+      switch (op) {
+        case 'new':
+          return entry.scheduleBadge.stateKind === 'new'
+        case 'learn':
+          return (
+            entry.scheduleBadge.stateKind === 'learning' ||
+            entry.scheduleBadge.stateKind === 'relearning'
+          )
+        case 'review':
+          return entry.scheduleBadge.stateKind === 'review'
+        case 'due':
+          return entry.isDueNow
+        case 'suspended':
+          return entry.card.suspended
+        case 'buried':
+          return entry.isBuried
+      }
+    }
+
+    const filtered = cardDisplayList.filter((entry) => {
+      // 1. Quick filter chip
+      if (statusChip === 'new' && entry.scheduleBadge.stateKind !== 'new') {
+        return false
+      }
+      if (
+        statusChip === 'learning' &&
+        entry.scheduleBadge.stateKind !== 'learning' &&
+        entry.scheduleBadge.stateKind !== 'relearning'
+      ) {
+        return false
+      }
+      if (statusChip === 'review' && entry.scheduleBadge.stateKind !== 'review') {
+        return false
+      }
+      if (statusChip === 'due' && !entry.isDueNow) {
+        return false
+      }
+      if (statusChip === 'suspended' && !entry.card.suspended) {
+        return false
+      }
+      if (statusChip === 'buried' && !entry.isBuried) {
+        return false
+      }
+
+      // 2. Note type dropdown
+      if (
+        effectiveFilterNoteTypeId !== 'all' &&
+        entry.card.note.note_type_id !== effectiveFilterNoteTypeId
+      ) {
+        return false
+      }
+
+      // 3. Anki-style search operators (`is:*`, `-is:*`, `note:*`, `-note:*`)
+      for (const op of parsedSearch.includeStates) {
+        if (!matchesStateOp(entry, op)) return false
+      }
+      for (const op of parsedSearch.excludeStates) {
+        if (matchesStateOp(entry, op)) return false
+      }
+
+      const lowerNoteType = entry.card.noteTypeName.toLowerCase()
+      if (
+        parsedSearch.includeNoteTypes.length > 0 &&
+        !parsedSearch.includeNoteTypes.some((target) =>
+          lowerNoteType.includes(target),
+        )
+      ) {
+        return false
+      }
+      if (
+        parsedSearch.excludeNoteTypes.some((target) =>
+          lowerNoteType.includes(target),
+        )
+      ) {
+        return false
+      }
+
+      // 4. Plain text search terms (all terms must match)
+      if (parsedSearch.textTerms.length > 0) {
+        const haystackPrimary = entry.primaryText.toLowerCase()
+        const haystackSecondary = entry.secondaryText.toLowerCase()
+        const haystackDeck = entry.card.deckName.toLowerCase()
+        const haystackCardType = entry.card.cardTypeName.toLowerCase()
+        const haystackTags = entry.card.note.tags.join(' ').toLowerCase()
+
+        for (const term of parsedSearch.textTerms) {
+          const matchesTerm =
+            haystackPrimary.includes(term) ||
+            haystackSecondary.includes(term) ||
+            haystackDeck.includes(term) ||
+            lowerNoteType.includes(term) ||
+            haystackCardType.includes(term) ||
+            haystackTags.includes(term) ||
+            entry.scheduleBadge.stateKind === term ||
+            (term === 'suspended' && entry.card.suspended) ||
+            (term === 'buried' && entry.isBuried)
+          if (!matchesTerm) return false
+        }
+      }
+
+      return true
     })
-  }, [cardDisplayList, searchQuery])
+
+    // 5. Deterministic sorting (preserving sibling card grouping by `note_id`, `ord`)
+    const compareGroupedNoteAsc = (
+      a: (typeof cardDisplayList)[number],
+      b: (typeof cardDisplayList)[number],
+    ): number => {
+      if (a.noteCreatedMs !== b.noteCreatedMs) {
+        return a.noteCreatedMs - b.noteCreatedMs
+      }
+      const noteCmp = a.card.note_id.localeCompare(b.card.note_id)
+      if (noteCmp !== 0) return noteCmp
+      if (a.card.ord !== b.card.ord) return a.card.ord - b.card.ord
+      return a.card.id.localeCompare(b.card.id)
+    }
+
+    const sorted = [...filtered]
+    sorted.sort((a, b) => {
+      if (sortMode === 'added-asc') {
+        return compareGroupedNoteAsc(a, b)
+      }
+
+      if (sortMode === 'added-desc') {
+        if (a.noteCreatedMs !== b.noteCreatedMs) {
+          return b.noteCreatedMs - a.noteCreatedMs
+        }
+        const noteCmp = b.card.note_id.localeCompare(a.card.note_id)
+        if (noteCmp !== 0) return noteCmp
+        if (a.card.ord !== b.card.ord) return a.card.ord - b.card.ord
+        return a.card.id.localeCompare(b.card.id)
+      }
+
+      if (sortMode === 'note-type') {
+        const ntCmp = a.card.noteTypeName.localeCompare(
+          b.card.noteTypeName,
+          undefined,
+          { sensitivity: 'base' },
+        )
+        if (ntCmp !== 0) return ntCmp
+        return compareGroupedNoteAsc(a, b)
+      }
+
+      if (sortMode === 'due-asc') {
+        const aIsNew = a.scheduleBadge.stateKind === 'new'
+        const bIsNew = b.scheduleBadge.stateKind === 'new'
+        if (aIsNew !== bIsNew) return aIsNew ? 1 : -1
+        if (!aIsNew && !bIsNew) {
+          const aDue = a.dueMs ?? Number.POSITIVE_INFINITY
+          const bDue = b.dueMs ?? Number.POSITIVE_INFINITY
+          if (aDue !== bDue) return aDue - bDue
+        }
+        return compareGroupedNoteAsc(a, b)
+      }
+
+      // 'state': New -> Learning -> Relearning -> Review
+      const rankDiff =
+        getStateSortRank(a.scheduleBadge.stateKind) -
+        getStateSortRank(b.scheduleBadge.stateKind)
+      if (rankDiff !== 0) return rankDiff
+      if (a.scheduleBadge.stateKind !== 'new') {
+        const aDue = a.dueMs ?? Number.POSITIVE_INFINITY
+        const bDue = b.dueMs ?? Number.POSITIVE_INFINITY
+        if (aDue !== bDue) return aDue - bDue
+      }
+      return compareGroupedNoteAsc(a, b)
+    })
+
+    return sorted
+  }, [
+    cardDisplayList,
+    statusChip,
+    effectiveFilterNoteTypeId,
+    parsedSearch,
+    sortMode,
+  ])
 
   // Intersect selection with currently visible rows so bulk actions always match what is shown
   const visibleIdSet = useMemo(
@@ -720,32 +1073,101 @@ export function BrowsePage({
       </div>
 
       {/* Filter Toolbar */}
-      <div className="grid grid-cols-1 gap-2 rounded-md border border-border bg-surface p-3 sm:grid-cols-[200px_1fr]">
-        <select
-          aria-label="Filter by deck"
-          value={effectiveFilterDeckId}
-          onChange={(e) => {
-            setFilterDeckId(e.target.value)
-            clearSelection()
-          }}
-          className="min-h-[44px] w-full rounded-md border border-border bg-bg px-3 text-sm text-text focus:border-accent focus:outline-none sm:min-h-[38px]"
-        >
-          <option value="all">All Decks</option>
-          {deckOptions.map((opt) => (
-            <option key={opt.id} value={opt.id}>
-              {formatHierarchicalDeckOptionLabel(opt)}
-            </option>
-          ))}
-        </select>
+      <div className="space-y-2.5 rounded-md border border-border bg-surface p-3">
+        <div className="grid grid-cols-1 gap-2 sm:grid-cols-[200px_1fr]">
+          <select
+            aria-label="Filter by deck"
+            value={effectiveFilterDeckId}
+            onChange={(e) => {
+              setFilterDeckId(e.target.value)
+              clearSelection()
+            }}
+            className="min-h-[44px] w-full rounded-md border border-border bg-bg px-3 text-sm text-text focus:border-accent focus:outline-none sm:min-h-[38px]"
+          >
+            <option value="all">All Decks</option>
+            {deckOptions.map((opt) => (
+              <option key={opt.id} value={opt.id}>
+                {formatHierarchicalDeckOptionLabel(opt)}
+              </option>
+            ))}
+          </select>
 
-        <input
-          type="search"
-          value={searchQuery}
-          onChange={(e) => setSearchQuery(e.target.value)}
-          placeholder="Search cards, note types, or status (new, learning, review, suspended, buried)…"
-          aria-label="Search cards"
-          className="min-h-[44px] w-full rounded-md border border-border bg-bg px-3 text-sm text-text placeholder:text-text-muted/60 focus:border-accent focus:outline-none sm:min-h-[38px]"
-        />
+          <input
+            type="search"
+            value={searchQuery}
+            onChange={(e) => setSearchQuery(e.target.value)}
+            placeholder="Search cards, note types, or filters (is:new, is:due, note:Recall)…"
+            aria-label="Search cards"
+            className="min-h-[44px] w-full rounded-md border border-border bg-bg px-3 text-sm text-text placeholder:text-text-muted/60 focus:border-accent focus:outline-none sm:min-h-[38px]"
+          />
+        </div>
+
+        {/* Quick Status Filter Chips + Note Type & Sort Dropdowns */}
+        <div className="flex flex-col gap-2 border-t border-border/70 pt-2.5 lg:flex-row lg:items-center lg:justify-between">
+          <div
+            role="group"
+            aria-label="Filter cards by status"
+            className="flex flex-wrap items-center gap-1.5"
+          >
+            {STATUS_CHIP_DEFS.map((chip) => {
+              const active = statusChip === chip.id
+              const count = statusChipCounts[chip.id]
+              return (
+                <button
+                  key={chip.id}
+                  type="button"
+                  aria-pressed={active}
+                  onClick={() => setStatusChip(chip.id)}
+                  className={`inline-flex min-h-[32px] items-center gap-1.5 rounded-sm border px-2.5 text-xs font-medium transition-colors sm:min-h-[28px] ${
+                    active
+                      ? 'border-accent/60 bg-accent/10 text-accent'
+                      : 'border-border bg-bg text-text-muted hover:bg-surface-subtle hover:text-text'
+                  }`}
+                >
+                  <span>{chip.label}</span>
+                  <span
+                    className={`tabular-nums text-[11px] ${
+                      active ? 'text-accent/90' : 'text-text-muted/80'
+                    }`}
+                  >
+                    {count}
+                  </span>
+                </button>
+              )
+            })}
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <select
+              aria-label="Filter by note type"
+              value={effectiveFilterNoteTypeId}
+              onChange={(e) => setFilterNoteTypeId(e.target.value)}
+              className="min-h-[38px] flex-1 rounded-md border border-border bg-bg px-2.5 text-xs text-text focus:border-accent focus:outline-none sm:min-h-[32px] sm:flex-initial"
+            >
+              <option value="all">
+                All note types ({cardDisplayList.length})
+              </option>
+              {deckNoteTypeOptions.map((opt) => (
+                <option key={opt.id} value={opt.id}>
+                  {opt.name} ({opt.count})
+                </option>
+              ))}
+            </select>
+
+            <select
+              aria-label="Sort cards"
+              value={sortMode}
+              onChange={(e) => setSortMode(e.target.value as BrowseSortMode)}
+              className="min-h-[38px] flex-1 rounded-md border border-border bg-bg px-2.5 text-xs text-text focus:border-accent focus:outline-none sm:min-h-[32px] sm:flex-initial"
+            >
+              <option value="added-asc">Added (Oldest first)</option>
+              <option value="added-desc">Added (Newest first)</option>
+              <option value="note-type">Note type (A–Z)</option>
+              <option value="due-asc">Due (Soonest first)</option>
+              <option value="state">State (New → Learning → Review)</option>
+            </select>
+          </div>
+        </div>
       </div>
 
       {/* Sticky Bulk Action Bar (shown when 1+ rows selected) */}
