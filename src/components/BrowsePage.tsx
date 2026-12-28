@@ -14,13 +14,20 @@ import { formatInterval, getNextFourAmLocal } from '../lib/cardRenderer'
 import {
   bulkChangeCardsDeck,
   bulkSetCardsBuriedUntil,
+  bulkSetCardsFlag,
   bulkSetCardsSuspended,
+  deleteCreatedNoteForUndo,
   duplicateNoteFromCard,
   fetchBrowseCards,
+  repositionNewCards,
   restoreCardsBuriedSnapshots,
   restoreCardsDeckSnapshots,
+  restoreCardsFlagSnapshots,
+  restoreCardsNewPosSnapshots,
+  restoreCardsScheduleSnapshots,
   restoreCardsSuspendedSnapshots,
   restoreDeletedNotesSnapshot,
+  setCardsDueDate,
   snapshotNotesForDeletion,
 } from '../lib/db'
 import {
@@ -29,14 +36,28 @@ import {
 } from '../lib/deckTree'
 import { deleteNotes } from '../lib/deleteService'
 import { formatFriendlyError } from '../lib/errors'
+import {
+  ACTIVE_CARD_FLAGS,
+  CARD_FLAGS,
+  parseFlagFilterToken,
+} from '../lib/flags'
 import { isCardBuried } from '../lib/queueCounts'
 import type {
+  CardFlag,
   CardWithNote,
   DeckWithCounts,
   EditingNoteTarget,
   NoteType,
 } from '../types/kioku'
 import { EmptyCardsModal } from './EmptyCardsModal'
+import {
+  RepositionModal,
+  type RepositionSubmitOptions,
+} from './RepositionModal'
+import {
+  SetDueDateModal,
+  type SetDueDateSubmitOptions,
+} from './SetDueDateModal'
 
 interface BrowsePageProps {
   userId: string
@@ -80,9 +101,22 @@ type BrowseSortMode =
   | 'due-asc'
   | 'state'
 
+type BrowseSearchStateOp =
+  | 'new'
+  | 'learn'
+  | 'review'
+  | 'due'
+  | 'suspended'
+  | 'buried'
+  | 'flagged'
+
+type BrowseFlagFilter = 'all' | 'flagged' | CardFlag
+
 interface ParsedBrowseSearch {
-  includeStates: Set<'new' | 'learn' | 'review' | 'due' | 'suspended' | 'buried'>
-  excludeStates: Set<'new' | 'learn' | 'review' | 'due' | 'suspended' | 'buried'>
+  includeStates: Set<BrowseSearchStateOp>
+  excludeStates: Set<BrowseSearchStateOp>
+  includeFlags: Set<CardFlag>
+  excludeFlags: Set<CardFlag>
   includeNoteTypes: string[]
   excludeNoteTypes: string[]
   textTerms: string[]
@@ -129,6 +163,8 @@ function parseBrowseSearchQuery(raw: string): ParsedBrowseSearch {
   const parsed: ParsedBrowseSearch = {
     includeStates: new Set(),
     excludeStates: new Set(),
+    includeFlags: new Set(),
+    excludeFlags: new Set(),
     includeNoteTypes: [],
     excludeNoteTypes: [],
     textTerms: [],
@@ -155,10 +191,20 @@ function parseBrowseSearchQuery(raw: string): ParsedBrowseSearch {
           normalizedState === 'review' ||
           normalizedState === 'due' ||
           normalizedState === 'suspended' ||
-          normalizedState === 'buried'
+          normalizedState === 'buried' ||
+          normalizedState === 'flagged'
         ) {
           if (negated) parsed.excludeStates.add(normalizedState)
           else parsed.includeStates.add(normalizedState)
+          continue
+        }
+      }
+
+      if (key === 'flag' && val) {
+        const parsedFlag = parseFlagFilterToken(val)
+        if (parsedFlag !== null) {
+          if (negated) parsed.excludeFlags.add(parsedFlag)
+          else parsed.includeFlags.add(parsedFlag)
           continue
         }
       }
@@ -191,7 +237,7 @@ function getStateSortRank(kind: BrowseFsrsStateKind): number {
 
 interface BrowseCardScheduleBadge {
   stateKind: BrowseFsrsStateKind
-  stateLabel: 'New' | 'Learning' | 'Relearning' | 'Review'
+  stateLabel: string
   scheduleDetail: string | null
   badgeClass: string
 }
@@ -254,7 +300,8 @@ function buildCardScheduleBadge(
   if (stateKind === 'new') {
     return {
       stateKind: 'new',
-      stateLabel: 'New',
+      stateLabel:
+        typeof card.new_pos === 'number' ? `New #${card.new_pos}` : 'New',
       scheduleDetail: null,
       badgeClass:
         'border-queue-new/35 bg-queue-new/10 text-queue-new',
@@ -342,6 +389,7 @@ export function BrowsePage({
   const { pushUndo, undoVersion } = useUndo()
   const [filterDeckId, setFilterDeckId] = useState<string | 'all'>(initialDeckId)
   const [filterNoteTypeId, setFilterNoteTypeId] = useState<string | 'all'>('all')
+  const [filterFlag, setFilterFlag] = useState<BrowseFlagFilter>('all')
   const [statusChip, setStatusChip] = useState<BrowseStatusChip>('all')
   const [sortMode, setSortMode] = useState<BrowseSortMode>('added-asc')
   const [searchQuery, setSearchQuery] = useState('')
@@ -365,7 +413,12 @@ export function BrowsePage({
   const [showDeleteModal, setShowDeleteModal] = useState(false)
   const [showChangeDeckModal, setShowChangeDeckModal] = useState(false)
   const [showEmptyCardsModal, setShowEmptyCardsModal] = useState(false)
+  const [showSetDueDateModal, setShowSetDueDateModal] = useState(false)
+  const [showRepositionModal, setShowRepositionModal] = useState(false)
+  const [showFlagMenu, setShowFlagMenu] = useState(false)
   const [targetMoveDeckId, setTargetMoveDeckId] = useState<string>(decks[0]?.id ?? '')
+
+  const flagMenuRef = useRef<HTMLDivElement>(null)
 
   const deckOptions = useMemo(() => getHierarchicalDeckOptions(decks), [decks])
 
@@ -526,10 +579,15 @@ export function BrowsePage({
     [searchQuery],
   )
 
+  const flaggedTotalCount = useMemo(
+    () => cardDisplayList.filter((entry) => entry.card.flag > 0).length,
+    [cardDisplayList],
+  )
+
   const visibleEntries = useMemo(() => {
     const matchesStateOp = (
       entry: (typeof cardDisplayList)[number],
-      op: 'new' | 'learn' | 'review' | 'due' | 'suspended' | 'buried',
+      op: BrowseSearchStateOp,
     ): boolean => {
       switch (op) {
         case 'new':
@@ -547,6 +605,8 @@ export function BrowsePage({
           return entry.card.suspended
         case 'buried':
           return entry.isBuried
+        case 'flagged':
+          return entry.card.flag > 0
       }
     }
 
@@ -575,7 +635,7 @@ export function BrowsePage({
         return false
       }
 
-      // 2. Note type dropdown
+      // 2. Note type & flag dropdowns
       if (
         effectiveFilterNoteTypeId !== 'all' &&
         entry.card.note.note_type_id !== effectiveFilterNoteTypeId
@@ -583,12 +643,31 @@ export function BrowsePage({
         return false
       }
 
-      // 3. Anki-style search operators (`is:*`, `-is:*`, `note:*`, `-note:*`)
+      if (filterFlag === 'flagged' && entry.card.flag === 0) {
+        return false
+      }
+      if (
+        typeof filterFlag === 'number' &&
+        entry.card.flag !== filterFlag
+      ) {
+        return false
+      }
+
+      // 3. Anki-style search operators (`is:*`, `-is:*`, `flag:*`, `-flag:*`, `note:*`, `-note:*`)
       for (const op of parsedSearch.includeStates) {
         if (!matchesStateOp(entry, op)) return false
       }
       for (const op of parsedSearch.excludeStates) {
         if (matchesStateOp(entry, op)) return false
+      }
+      if (
+        parsedSearch.includeFlags.size > 0 &&
+        !parsedSearch.includeFlags.has(entry.card.flag)
+      ) {
+        return false
+      }
+      if (parsedSearch.excludeFlags.has(entry.card.flag)) {
+        return false
       }
 
       const lowerNoteType = entry.card.noteTypeName.toLowerCase()
@@ -682,11 +761,20 @@ export function BrowsePage({
         const aIsNew = a.scheduleBadge.stateKind === 'new'
         const bIsNew = b.scheduleBadge.stateKind === 'new'
         if (aIsNew !== bIsNew) return aIsNew ? 1 : -1
-        if (!aIsNew && !bIsNew) {
-          const aDue = a.dueMs ?? Number.POSITIVE_INFINITY
-          const bDue = b.dueMs ?? Number.POSITIVE_INFINITY
-          if (aDue !== bDue) return aDue - bDue
+        if (aIsNew && bIsNew) {
+          const aPos = a.card.new_pos
+          const bPos = b.card.new_pos
+          if (aPos !== null && bPos !== null && aPos !== bPos) {
+            return aPos - bPos
+          }
+          if ((aPos !== null) !== (bPos !== null)) {
+            return aPos !== null ? -1 : 1
+          }
+          return compareCreatedAsc(a, b)
         }
+        const aDue = a.dueMs ?? Number.POSITIVE_INFINITY
+        const bDue = b.dueMs ?? Number.POSITIVE_INFINITY
+        if (aDue !== bDue) return aDue - bDue
         return compareCreatedAsc(a, b)
       }
 
@@ -708,6 +796,7 @@ export function BrowsePage({
     cardDisplayList,
     statusChip,
     effectiveFilterNoteTypeId,
+    filterFlag,
     parsedSearch,
     sortMode,
   ])
@@ -724,6 +813,13 @@ export function BrowsePage({
   )
 
   const selectedCount = activeSelectedEntries.length
+  const selectedNewEntries = useMemo(
+    () =>
+      activeSelectedEntries.filter(
+        (entry) => entry.scheduleBadge.stateKind === 'new',
+      ),
+    [activeSelectedEntries],
+  )
   const selectedUniqueNoteIds = useMemo(
     () => Array.from(new Set(activeSelectedEntries.map((e) => e.card.note_id))),
     [activeSelectedEntries],
@@ -751,10 +847,89 @@ export function BrowsePage({
     }
   }, [visibleEntries])
 
-  // Desktop keyboard shortcuts: Ctrl/Cmd+A, Escape, Delete / Ctrl+Delete
+  // Close bulk Set Flag popover on outside click or Escape
+  useEffect(() => {
+    if (!showFlagMenu) return
+
+    function handleOutside(event: globalThis.MouseEvent | globalThis.TouchEvent) {
+      const target = event.target as Node | null
+      if (flagMenuRef.current && target && !flagMenuRef.current.contains(target)) {
+        setShowFlagMenu(false)
+      }
+    }
+
+    function handleEsc(event: KeyboardEvent) {
+      if (event.key === 'Escape') {
+        setShowFlagMenu(false)
+      }
+    }
+
+    document.addEventListener('mousedown', handleOutside)
+    document.addEventListener('touchstart', handleOutside)
+    window.addEventListener('keydown', handleEsc)
+    return () => {
+      document.removeEventListener('mousedown', handleOutside)
+      document.removeEventListener('touchstart', handleOutside)
+      window.removeEventListener('keydown', handleEsc)
+    }
+  }, [showFlagMenu])
+
+  const refreshAfterBulkChange = useCallback(
+    async (toastText: string, options?: { canUndo?: boolean }) => {
+      setReloadTick((prev) => prev + 1)
+      await onRefreshDecks()
+      onNotify(toastText, 'info', options)
+    },
+    [onRefreshDecks, onNotify],
+  )
+
+  const handleBulkSetFlag = useCallback(
+    async (flag: CardFlag) => {
+      if (selectedCount === 0 || busy) return
+      setShowFlagMenu(false)
+      setActionError(null)
+      setBusy(true)
+      try {
+        const snapshots = activeSelectedEntries.map((e) => ({
+          id: e.card.id,
+          flag: e.card.flag,
+        }))
+        const cardIds = snapshots.map((s) => s.id)
+        await bulkSetCardsFlag(userId, cardIds, flag)
+        pushUndo({
+          label: 'Set Flag',
+          undo: async () => {
+            await restoreCardsFlagSnapshots(userId, snapshots)
+          },
+        })
+        await refreshAfterBulkChange(
+          flag === 0
+            ? `Cleared flag on ${cardIds.length} ${cardIds.length === 1 ? 'card' : 'cards'}`
+            : `Flagged ${cardIds.length} ${cardIds.length === 1 ? 'card' : 'cards'} ${CARD_FLAGS[flag].name}`,
+          { canUndo: true },
+        )
+      } catch (err: unknown) {
+        setActionError(
+          formatFriendlyError(err, 'Unable to update flag for selected cards.'),
+        )
+      } finally {
+        setBusy(false)
+      }
+    },
+    [
+      selectedCount,
+      busy,
+      activeSelectedEntries,
+      userId,
+      pushUndo,
+      refreshAfterBulkChange,
+    ],
+  )
+
+  // Desktop keyboard shortcuts: Ctrl/Cmd+A, Escape, Delete, Ctrl+0..7 (Flag), Ctrl+Shift+D (Due), Ctrl+Shift+S (Reposition)
   useEffect(() => {
     function handleKeyDown(event: KeyboardEvent) {
-      if (showEmptyCardsModal) {
+      if (showEmptyCardsModal || showSetDueDateModal || showRepositionModal) {
         return
       }
       if (showDeleteModal || showChangeDeckModal) {
@@ -769,10 +944,39 @@ export function BrowsePage({
         return
       }
 
-      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'a') {
-        if (visibleEntries.length > 0) {
-          event.preventDefault()
-          selectAllVisible()
+      if (event.ctrlKey || event.metaKey) {
+        if (event.shiftKey && event.key.toLowerCase() === 'd') {
+          if (selectedCount > 0 && !busy) {
+            event.preventDefault()
+            setActionError(null)
+            setShowSetDueDateModal(true)
+          }
+          return
+        }
+
+        if (event.shiftKey && event.key.toLowerCase() === 's') {
+          if (selectedNewEntries.length > 0 && !busy) {
+            event.preventDefault()
+            setActionError(null)
+            setShowRepositionModal(true)
+          }
+          return
+        }
+
+        if (!event.shiftKey && event.key >= '0' && event.key <= '7') {
+          if (selectedCount > 0 && !busy) {
+            event.preventDefault()
+            void handleBulkSetFlag(Number(event.key) as CardFlag)
+          }
+          return
+        }
+
+        if (!event.shiftKey && event.key.toLowerCase() === 'a') {
+          if (visibleEntries.length > 0) {
+            event.preventDefault()
+            selectAllVisible()
+          }
+          return
         }
         return
       }
@@ -798,14 +1002,18 @@ export function BrowsePage({
     }
   }, [
     showEmptyCardsModal,
+    showSetDueDateModal,
+    showRepositionModal,
     showDeleteModal,
     showChangeDeckModal,
     busy,
     visibleEntries.length,
     selectedCount,
+    selectedNewEntries.length,
     selectMode,
     selectAllVisible,
     clearSelection,
+    handleBulkSetFlag,
   ])
 
   function toggleSingleId(cardId: string) {
@@ -904,13 +1112,58 @@ export function BrowsePage({
     touchOriginRef.current = null
   }
 
-  async function refreshAfterBulkChange(
-    toastText: string,
-    options?: { canUndo?: boolean },
-  ) {
-    setReloadTick((prev) => prev + 1)
-    await onRefreshDecks()
-    onNotify(toastText, 'info', options)
+  async function handleConfirmSetDueDate(options: SetDueDateSubmitOptions) {
+    if (selectedCount === 0) return
+    const targetCards = activeSelectedEntries.map((e) => ({
+      id: e.card.id,
+      fsrs_state: e.card.fsrs_state,
+      due: e.card.due,
+    }))
+    const { snapshots } = await setCardsDueDate(userId, targetCards, options)
+    pushUndo({
+      label: 'Set Due Date',
+      undo: async () => {
+        await restoreCardsScheduleSnapshots(userId, snapshots)
+      },
+    })
+    const rangeLabel =
+      options.minDays === options.maxDays
+        ? options.minDays === 0
+          ? 'today'
+          : `${options.minDays} ${options.minDays === 1 ? 'day' : 'days'} from now`
+        : `${options.minDays}–${options.maxDays} days from now`
+    await refreshAfterBulkChange(
+      `Rescheduled ${targetCards.length} ${targetCards.length === 1 ? 'card' : 'cards'} to ${rangeLabel}`,
+      { canUndo: true },
+    )
+  }
+
+  async function handleConfirmReposition(options: RepositionSubmitOptions) {
+    if (selectedNewEntries.length === 0) return
+    const newCards = selectedNewEntries.map((e) => ({
+      id: e.card.id,
+      new_pos: e.card.new_pos,
+    }))
+    const res = await repositionNewCards({
+      userId,
+      cards: newCards,
+      startPosition: options.startPosition,
+      step: options.step,
+      randomize: options.randomize,
+      shiftExisting: options.shiftExisting,
+    })
+    pushUndo({
+      label: 'Reposition',
+      undo: async () => {
+        await restoreCardsNewPosSnapshots(userId, res.snapshots)
+      },
+    })
+    const shiftSuffix =
+      res.shiftedCount > 0 ? ` · shifted ${res.shiftedCount} existing` : ''
+    await refreshAfterBulkChange(
+      `Repositioned ${res.repositionedCount} New ${res.repositionedCount === 1 ? 'card' : 'cards'} from #${options.startPosition}${shiftSuffix}`,
+      { canUndo: true },
+    )
   }
 
   async function handleBulkSuspend(suspend: boolean) {
@@ -1033,6 +1286,13 @@ export function BrowsePage({
     setDuplicatingCardId(card.id)
     try {
       const res = await duplicateNoteFromCard(userId, card, noteType, decks)
+      pushUndo({
+        label: 'Duplicate Note',
+        deckId: card.deck_id,
+        undo: async () => {
+          await deleteCreatedNoteForUndo(userId, res.noteId)
+        },
+      })
       const cardWord = res.createdCount === 1 ? 'card' : 'cards'
       const overrideSuffix =
         res.overriddenDeckNames.length > 0
@@ -1040,6 +1300,7 @@ export function BrowsePage({
           : ''
       await refreshAfterBulkChange(
         `Duplicated note · ${res.createdCount} ${cardWord} created${overrideSuffix}`,
+        { canUndo: true },
       )
     } catch (err: unknown) {
       setActionError(formatFriendlyError(err, 'Unable to duplicate note.'))
@@ -1160,7 +1421,7 @@ export function BrowsePage({
             type="search"
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
-            placeholder="Search cards, note types, or filters (is:new, is:due, note:Recall)…"
+            placeholder="Search cards or filters (is:new, is:flagged, flag:red, note:Recall)…"
             aria-label="Search cards"
             className="min-h-[44px] w-full rounded-md border border-border bg-bg px-3 text-sm text-text placeholder:text-text-muted/60 focus:border-accent focus:outline-none sm:min-h-[38px]"
           />
@@ -1202,6 +1463,29 @@ export function BrowsePage({
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
+            <select
+              aria-label="Filter by flag"
+              value={String(filterFlag)}
+              onChange={(e) => {
+                const raw = e.target.value
+                if (raw === 'all' || raw === 'flagged') {
+                  setFilterFlag(raw)
+                } else {
+                  setFilterFlag(Number(raw) as CardFlag)
+                }
+              }}
+              className="min-h-[38px] flex-1 rounded-md border border-border bg-bg px-2.5 text-xs text-text focus:border-accent focus:outline-none sm:min-h-[32px] sm:flex-initial"
+            >
+              <option value="all">All flags</option>
+              <option value="flagged">Flagged ({flaggedTotalCount})</option>
+              <option value="0">No flag</option>
+              {ACTIVE_CARD_FLAGS.map((flagMeta) => (
+                <option key={flagMeta.value} value={String(flagMeta.value)}>
+                  {flagMeta.name} ({flagMeta.value})
+                </option>
+              ))}
+            </select>
+
             <select
               aria-label="Filter by note type"
               value={effectiveFilterNoteTypeId}
@@ -1262,6 +1546,93 @@ export function BrowsePage({
           </div>
 
           <div className="flex flex-wrap items-center gap-1.5">
+            {/* Set Flag popover (0-7) */}
+            <div ref={flagMenuRef} className="relative">
+              <button
+                type="button"
+                disabled={busy}
+                aria-haspopup="menu"
+                aria-expanded={showFlagMenu}
+                onClick={() => setShowFlagMenu((prev) => !prev)}
+                className="min-h-[36px] rounded-md border border-border bg-bg px-2.5 text-xs font-medium text-text transition-colors hover:bg-surface-subtle disabled:opacity-50"
+              >
+                Set Flag
+              </button>
+
+              {showFlagMenu && (
+                <div
+                  role="menu"
+                  aria-label="Choose flag color"
+                  className="absolute left-0 z-20 mt-1.5 w-44 overflow-hidden rounded-md border border-border bg-surface py-1 text-text sm:right-0 sm:left-auto"
+                >
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => void handleBulkSetFlag(0)}
+                    className="flex min-h-[36px] w-full items-center justify-between px-3 text-left text-xs text-text transition-colors hover:bg-surface-subtle"
+                  >
+                    <span className="flex items-center gap-2">
+                      <span className="inline-block h-3 w-3 rounded-full border border-border bg-bg" />
+                      <span>Clear Flag</span>
+                    </span>
+                    <span className="font-mono text-[10px] text-text-muted">
+                      0
+                    </span>
+                  </button>
+                  {ACTIVE_CARD_FLAGS.map((flagMeta) => (
+                    <button
+                      key={flagMeta.value}
+                      type="button"
+                      role="menuitem"
+                      onClick={() => void handleBulkSetFlag(flagMeta.value)}
+                      className="flex min-h-[36px] w-full items-center justify-between px-3 text-left text-xs text-text transition-colors hover:bg-surface-subtle"
+                    >
+                      <span className="flex items-center gap-2">
+                        <span
+                          aria-hidden="true"
+                          className={`inline-block h-3 w-3 rounded-full ${flagMeta.dotClass}`}
+                        />
+                        <span>{flagMeta.name}</span>
+                      </span>
+                      <span className="font-mono text-[10px] text-text-muted">
+                        {flagMeta.value}
+                      </span>
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            <button
+              type="button"
+              disabled={busy}
+              title="Set Due Date (Ctrl+Shift+D)"
+              onClick={() => {
+                setActionError(null)
+                setShowSetDueDateModal(true)
+              }}
+              className="min-h-[36px] rounded-md border border-border bg-bg px-2.5 text-xs font-medium text-text transition-colors hover:bg-surface-subtle disabled:opacity-50"
+            >
+              Set Due Date
+            </button>
+
+            <button
+              type="button"
+              disabled={busy || selectedNewEntries.length === 0}
+              title={
+                selectedNewEntries.length > 0
+                  ? 'Reposition selected New cards (Ctrl+Shift+S)'
+                  : 'Select at least one New card to reposition'
+              }
+              onClick={() => {
+                setActionError(null)
+                setShowRepositionModal(true)
+              }}
+              className="min-h-[36px] rounded-md border border-border bg-bg px-2.5 text-xs font-medium text-text transition-colors hover:bg-surface-subtle disabled:cursor-not-allowed disabled:opacity-40"
+            >
+              Reposition…
+            </button>
+
             {selectedCount === 1 && (
               <button
                 type="button"
@@ -1435,6 +1806,19 @@ export function BrowsePage({
 
                       <div className="min-w-0 flex-1">
                         <div className="mb-1 flex flex-wrap items-center gap-1.5 text-[11px]">
+                          {card.flag > 0 && (
+                            <span
+                              title={`${CARD_FLAGS[card.flag].name} flag`}
+                              aria-label={`${CARD_FLAGS[card.flag].name} flag`}
+                              className={`inline-flex items-center gap-1 rounded-xs border px-1.5 py-0.5 font-medium ${CARD_FLAGS[card.flag].badgeClass}`}
+                            >
+                              <span
+                                aria-hidden="true"
+                                className={`h-2 w-2 rounded-full ${CARD_FLAGS[card.flag].dotClass}`}
+                              />
+                              <span>{CARD_FLAGS[card.flag].name}</span>
+                            </span>
+                          )}
                           <span className="rounded-xs border border-border bg-bg px-1.5 py-0.5 font-medium text-text">
                             {card.deckName}
                           </span>
@@ -1511,6 +1895,27 @@ export function BrowsePage({
             })}
           </ul>
         </>
+      )}
+
+      {/* Set Due Date Modal */}
+      {showSetDueDateModal && selectedCount > 0 && (
+        <SetDueDateModal
+          cardCount={selectedCount}
+          newCardCount={selectedNewEntries.length}
+          onConfirm={handleConfirmSetDueDate}
+          onClose={() => setShowSetDueDateModal(false)}
+        />
+      )}
+
+      {/* Reposition New Cards Modal */}
+      {showRepositionModal && selectedNewEntries.length > 0 && (
+        <RepositionModal
+          userId={userId}
+          newCardCount={selectedNewEntries.length}
+          ignoredNonNewCount={selectedCount - selectedNewEntries.length}
+          onConfirm={handleConfirmReposition}
+          onClose={() => setShowRepositionModal(false)}
+        />
       )}
 
       {/* Change Deck Modal */}

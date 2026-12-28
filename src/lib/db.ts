@@ -1,3 +1,4 @@
+import { State } from 'ts-fsrs'
 import {
   computeExpectedCardOrds,
   getCardTemplateForOrd,
@@ -22,6 +23,7 @@ import {
   DEFAULT_NOTE_TYPE_PRESETS,
   generateTemplateId,
 } from './defaultNoteTypes'
+import { normalizeCardFlag } from './flags'
 import { getFsrsScheduler, hydrateFsrsCard } from './fsrs'
 import {
   classifyCardQueue,
@@ -36,6 +38,7 @@ import {
 import { computeEffectiveDeckTreeCounts } from './studyQueue'
 import { supabase } from './supabase'
 import type {
+  CardFlag,
   CardTemplate,
   CardWithNote,
   Deck,
@@ -347,7 +350,11 @@ export async function createDeck(
   userId: string,
   rawName: string,
   presetId?: string | null,
-): Promise<{ deck: Deck; createdAncestors: string[] }> {
+): Promise<{
+  deck: Deck
+  createdAncestors: string[]
+  createdAncestorIds: string[]
+}> {
   const normalized = normalizeDeckName(rawName)
   const resolvedPresetId =
     presetId ?? (await ensureDefaultDeckPreset(userId)).id
@@ -375,6 +382,7 @@ export async function createDeck(
   const segments = normalized.split('::')
   const canonicalSegments = [...segments]
   const createdAncestors: string[] = []
+  const createdAncestorIds: string[] = []
 
   const ancestors = getAncestorDeckNames(normalized)
   for (let i = 0; i < ancestors.length; i += 1) {
@@ -403,6 +411,7 @@ export async function createDeck(
       const createdAnc = normalizeDeckRow(ancRow as unknown as Record<string, unknown>)
       existingByLower.set(createdAnc.name.toLowerCase(), createdAnc)
       createdAncestors.push(createdAnc.name)
+      createdAncestorIds.push(createdAnc.id)
     }
   }
 
@@ -425,6 +434,7 @@ export async function createDeck(
   return {
     deck: normalizeDeckRow(data as unknown as Record<string, unknown>),
     createdAncestors,
+    createdAncestorIds,
   }
 }
 
@@ -726,6 +736,35 @@ export async function moveCardTypeCardsToDeck(
  * 2. Otherwise, use the `deck_id` of the note's existing sibling card with the lowest `ord`.
  * 3. Only if the note has 0 cards, fall back to the first available deck.
  */
+function normalizeNewPos(raw: unknown): number | null {
+  if (typeof raw === 'number' && Number.isInteger(raw)) {
+    return raw
+  }
+  return null
+}
+
+/**
+ * Returns the next sequential `new_pos` (`MAX(new_pos) + 1`, or `0` if none)
+ * for newly created cards belonging to `userId`.
+ */
+export async function fetchNextNewCardPosition(userId: string): Promise<number> {
+  const { data, error } = await supabase
+    .from('cards')
+    .select('new_pos')
+    .eq('user_id', userId)
+    .not('new_pos', 'is', null)
+    .order('new_pos', { ascending: false })
+    .limit(1)
+    .maybeSingle()
+
+  if (error) {
+    throw new Error(error.message)
+  }
+
+  const maxPos = normalizeNewPos(data?.new_pos)
+  return maxPos !== null ? maxPos + 1 : 0
+}
+
 export async function generateMissingCardsForNoteType(
   userId: string,
   noteType: NoteType,
@@ -737,7 +776,11 @@ export async function generateMissingCardsForNoteType(
 
   const validDeckIds = new Set(allDecks.map((d) => d.id))
   const fallbackDefaultDeckId = allDecks[0].id
-  const scheduler = await getFsrsScheduler()
+  const [scheduler, initialNextNewPos] = await Promise.all([
+    getFsrsScheduler(),
+    fetchNextNewCardPosition(userId),
+  ])
+  let nextNewPos = initialNextNewPos
 
   // Fetch all notes of this note type in creation order
   const notes: Note[] = []
@@ -806,6 +849,7 @@ export async function generateMissingCardsForNoteType(
     ord: number
     fsrs_state: KiokuFsrsCard
     due: string
+    new_pos: number
     created_at: string
   }> = []
 
@@ -839,8 +883,10 @@ export async function generateMissingCardsForNoteType(
         ord,
         fsrs_state: scheduler.newCard({ now: cardDate }),
         due: cardIso,
+        new_pos: nextNewPos,
         created_at: cardIso,
       })
+      nextNewPos += 1
     }
   }
 
@@ -961,9 +1007,10 @@ export async function createNoteWithCards(
   const validDeckIds = new Set(input.allDecks.map((d) => d.id))
   const deckNameById = new Map(input.allDecks.map((d) => [d.id, d.name]))
   const now = new Date()
-  const [scheduler, insertionOrderByDeck] = await Promise.all([
+  const [scheduler, insertionOrderByDeck, baseNewPos] = await Promise.all([
     getFsrsScheduler(),
     buildDeckInsertionOrderMap(input.userId, input.allDecks),
+    fetchNextNewCardPosition(input.userId),
   ])
 
   const { data: noteRow, error: noteError } = await supabase
@@ -984,7 +1031,7 @@ export async function createNoteWithCards(
   const noteId = String(noteRow.id)
   const overriddenNames = new Set<string>()
 
-  const cardRows = expectedOrds.map((ord) => {
+  const cardRows = expectedOrds.map((ord, idx) => {
     const tpl = getCardTemplateForOrd(input.noteType, ord)
     const resolved = resolveCardDeckId(tpl, input.deckId, validDeckIds)
     if (resolved.isOverride && resolved.deckId !== input.deckId) {
@@ -998,6 +1045,7 @@ export async function createNoteWithCards(
       ord,
       fsrs_state: scheduler.newCard({ now }),
       due: computeNewCardDueIso(now, insertionOrderByDeck.get(resolved.deckId)),
+      new_pos: baseNewPos + idx,
     }
   })
 
@@ -1102,9 +1150,12 @@ export async function updateNoteAndSyncCards(
 
     const now = new Date()
     const nowIso = now.toISOString()
-    const scheduler = await getFsrsScheduler()
+    const [scheduler, baseNewPos] = await Promise.all([
+      getFsrsScheduler(),
+      fetchNextNewCardPosition(input.userId),
+    ])
 
-    const newRows = missingOrds.map((ord) => {
+    const newRows = missingOrds.map((ord, idx) => {
       const tpl = getCardTemplateForOrd(input.noteType, ord)
       const resolved = resolveCardDeckId(tpl, siblingDeckId, validDeckIds)
       if (resolved.isOverride && resolved.deckId !== siblingDeckId) {
@@ -1118,6 +1169,7 @@ export async function updateNoteAndSyncCards(
         ord,
         fsrs_state: scheduler.newCard({ now }),
         due: nowIso,
+        new_pos: baseNewPos + idx,
       }
     })
 
@@ -1357,7 +1409,7 @@ export async function fetchBrowseCards(
       .from('cards')
       .select(
         `
-        id, user_id, note_id, deck_id, ord, fsrs_state, due, suspended, buried_until, buried_until_date, created_at,
+        id, user_id, note_id, deck_id, ord, fsrs_state, due, suspended, buried_until, buried_until_date, flag, new_pos, created_at,
         notes!inner (
           id, user_id, note_type_id, fields, tags, created_at
         )
@@ -1415,6 +1467,8 @@ export async function fetchBrowseCards(
         buried_until: typeof row.buried_until === 'string' ? row.buried_until : null,
         buried_until_date:
           typeof row.buried_until_date === 'string' ? row.buried_until_date : null,
+        flag: normalizeCardFlag(row.flag),
+        new_pos: normalizeNewPos(row.new_pos),
         created_at: typeof row.created_at === 'string' ? row.created_at : '',
         note,
         deckName: decksById.get(cardDeckId) ?? 'Unknown Deck',
@@ -1532,7 +1586,7 @@ export async function fetchDueStudyCards(
       .from('cards')
       .select(
         `
-        id, user_id, note_id, deck_id, ord, fsrs_state, due, suspended, buried_until, buried_until_date, created_at,
+        id, user_id, note_id, deck_id, ord, fsrs_state, due, suspended, buried_until, buried_until_date, flag, new_pos, created_at,
         notes!inner (
           id, user_id, note_type_id, fields, tags, created_at,
           note_types!inner (
@@ -1546,6 +1600,7 @@ export async function fetchDueStudyCards(
       .eq('suspended', false)
       .or(`buried_until.is.null,buried_until.lte.${nowIso}`)
       .lt('due', nextRolloverIso)
+      .order('new_pos', { ascending: true, nullsFirst: false })
       .order('due', { ascending: true })
       .order('created_at', { ascending: true })
       .order('ord', { ascending: true })
@@ -1596,6 +1651,8 @@ export async function fetchDueStudyCards(
         buried_until: typeof row.buried_until === 'string' ? row.buried_until : null,
         buried_until_date:
           typeof row.buried_until_date === 'string' ? row.buried_until_date : null,
+        flag: normalizeCardFlag(row.flag),
+        new_pos: normalizeNewPos(row.new_pos),
         created_at: typeof row.created_at === 'string' ? row.created_at : '',
         note,
         noteType,
@@ -2392,6 +2449,953 @@ export async function restoreDeletedNotesSnapshot(
   }
 }
 
+// ---------------------------------------------------------------------------
+// Card Flags (0-7), Set Due Date, and Reposition New Cards
+// ---------------------------------------------------------------------------
+
+export interface CardFlagSnapshot {
+  id: string
+  flag: CardFlag
+}
+
+export async function bulkSetCardsFlag(
+  userId: string,
+  cardIds: readonly string[],
+  flag: CardFlag,
+): Promise<void> {
+  const uniqueIds = Array.from(new Set(cardIds.filter(Boolean)))
+  if (uniqueIds.length === 0) return
+
+  const safeFlag = normalizeCardFlag(flag)
+  const nowIso = new Date().toISOString()
+
+  for (let i = 0; i < uniqueIds.length; i += BULK_UPDATE_BATCH_SIZE) {
+    const chunk = uniqueIds.slice(i, i + BULK_UPDATE_BATCH_SIZE)
+    const { error } = await supabase
+      .from('cards')
+      .update({ flag: safeFlag, updated_at: nowIso })
+      .eq('user_id', userId)
+      .in('id', chunk)
+
+    if (error) {
+      throw new Error(error.message)
+    }
+  }
+}
+
+export async function restoreCardsFlagSnapshots(
+  userId: string,
+  snapshots: readonly CardFlagSnapshot[],
+): Promise<void> {
+  if (snapshots.length === 0) return
+
+  const byFlag = new Map<CardFlag, string[]>()
+  for (const snap of snapshots) {
+    const safeFlag = normalizeCardFlag(snap.flag)
+    const list = byFlag.get(safeFlag) ?? []
+    list.push(snap.id)
+    byFlag.set(safeFlag, list)
+  }
+
+  for (const [flag, ids] of byFlag.entries()) {
+    await bulkSetCardsFlag(userId, ids, flag)
+  }
+}
+
+export interface ParsedDueDateSpec {
+  minDays: number
+  maxDays: number
+  hasBang: boolean
+}
+
+const DUE_SPEC_REGEX = /^(\d+)(?:\s*-\s*(\d+))?(!)?$/
+
+/**
+ * Parses Anki-style Set Due Date syntax: `0`, `5`, `1-7`, `5!`, `1-7!`.
+ * Returns `null` if invalid.
+ */
+export function parseDueDateSpec(raw: string): ParsedDueDateSpec | null {
+  const trimmed = raw.trim()
+  if (!trimmed) return null
+
+  const match = DUE_SPEC_REGEX.exec(trimmed)
+  if (!match) return null
+
+  const minDays = Number(match[1])
+  const maxDays = match[2] !== undefined ? Number(match[2]) : minDays
+  const hasBang = Boolean(match[3])
+
+  if (
+    !Number.isInteger(minDays) ||
+    !Number.isInteger(maxDays) ||
+    minDays < 0 ||
+    maxDays < minDays ||
+    maxDays > 36500
+  ) {
+    return null
+  }
+
+  return { minDays, maxDays, hasBang }
+}
+
+/**
+ * Computes the target due `Date` for `days` study-days from `now` using
+ * Kioku's 4:00 AM local day rollover convention (`days === 0` is due immediately).
+ */
+export function computeTargetDueDate(
+  days: number,
+  now: Date = new Date(),
+): Date {
+  if (days <= 0) {
+    return new Date(now.getTime())
+  }
+  const { start } = getStudyDayWindow(now)
+  return new Date(
+    start.getFullYear(),
+    start.getMonth(),
+    start.getDate() + days,
+    4,
+    0,
+    0,
+    0,
+  )
+}
+
+export interface SetDueDateCardInput {
+  id: string
+  fsrs_state: KiokuFsrsCard
+  due: string
+}
+
+export interface CardScheduleSnapshot {
+  id: string
+  fsrs_state: KiokuFsrsCard
+  due: string
+}
+
+export interface SetDueDateCardResult {
+  id: string
+  days: number
+  due: string
+  fsrs_state: KiokuFsrsCard
+}
+
+/**
+ * Computes the updated FSRS-6 state for a card under Anki's Set Due Date rules:
+ * - New -> promoted to Review (`reps >= 1`, `scheduledDays = max(1, days)`,
+ *   `stability = max(1, days)`, default initial `difficulty = 5` if 0/null).
+ * - Review / Learning / Relearning -> Review state with new `dueAt`; when
+ *   `updateInterval` is true, also updates `scheduledDays` and `stability`.
+ */
+export function buildRescheduledFsrsState(
+  fsrs: KiokuFsrsCard,
+  days: number,
+  updateInterval: boolean,
+  now: Date = new Date(),
+): { dueDate: Date; nextFsrs: KiokuFsrsCard } {
+  const targetDue = computeTargetDueDate(days, now)
+  const intervalDays = Math.max(1, days)
+  const isNew = readFsrsBucketKind(fsrs) === 'new'
+  const safeDifficulty =
+    typeof fsrs.difficulty === 'number' &&
+    Number.isFinite(fsrs.difficulty) &&
+    fsrs.difficulty > 0
+      ? fsrs.difficulty
+      : 5
+
+  if (isNew) {
+    return {
+      dueDate: targetDue,
+      nextFsrs: {
+        ...fsrs,
+        state: State.Review,
+        scheduleStatus: 'review',
+        dueAt: targetDue,
+        lastReviewAt: fsrs.lastReviewAt ?? now,
+        reps: Math.max(fsrs.reps ?? 0, 1),
+        lapses: fsrs.lapses ?? 0,
+        scheduledDays: intervalDays,
+        stability: intervalDays,
+        difficulty: safeDifficulty,
+        learningStep: 0,
+      },
+    }
+  }
+
+  const existingStability =
+    typeof fsrs.stability === 'number' &&
+    Number.isFinite(fsrs.stability) &&
+    fsrs.stability > 0
+      ? fsrs.stability
+      : Math.max(1, fsrs.scheduledDays || 1)
+  const existingScheduledDays =
+    typeof fsrs.scheduledDays === 'number' &&
+    Number.isFinite(fsrs.scheduledDays) &&
+    fsrs.scheduledDays > 0
+      ? fsrs.scheduledDays
+      : intervalDays
+
+  return {
+    dueDate: targetDue,
+    nextFsrs: {
+      ...fsrs,
+      state: State.Review,
+      scheduleStatus: 'review',
+      dueAt: targetDue,
+      lastReviewAt: fsrs.lastReviewAt ?? now,
+      reps: Math.max(fsrs.reps ?? 0, 1),
+      lapses: fsrs.lapses ?? 0,
+      scheduledDays: updateInterval ? intervalDays : existingScheduledDays,
+      stability: updateInterval ? intervalDays : existingStability,
+      difficulty: safeDifficulty,
+      learningStep: 0,
+    },
+  }
+}
+
+/**
+ * Reschedules one or more cards to a target day or random day range without
+ * touching `revlog`. Returns updated states and pre-update snapshots for Undo.
+ */
+export async function setCardsDueDate(
+  userId: string,
+  cards: readonly SetDueDateCardInput[],
+  options: { minDays: number; maxDays: number; updateInterval: boolean },
+  now: Date = new Date(),
+): Promise<{
+  results: SetDueDateCardResult[]
+  snapshots: CardScheduleSnapshot[]
+}> {
+  if (cards.length === 0) {
+    return { results: [], snapshots: [] }
+  }
+
+  const nowIso = now.toISOString()
+  const span = Math.max(0, options.maxDays - options.minDays)
+  const snapshots: CardScheduleSnapshot[] = cards.map((c) => ({
+    id: c.id,
+    fsrs_state: c.fsrs_state,
+    due: c.due,
+  }))
+
+  const results: SetDueDateCardResult[] = cards.map((card) => {
+    const days =
+      span === 0
+        ? options.minDays
+        : options.minDays + Math.floor(Math.random() * (span + 1))
+    const { dueDate, nextFsrs } = buildRescheduledFsrsState(
+      card.fsrs_state,
+      days,
+      options.updateInterval,
+      now,
+    )
+    return {
+      id: card.id,
+      days,
+      due: dueDate.toISOString(),
+      fsrs_state: nextFsrs,
+    }
+  })
+
+  for (let i = 0; i < results.length; i += IMPORT_UPDATE_CONCURRENCY) {
+    const chunk = results.slice(i, i + IMPORT_UPDATE_CONCURRENCY)
+    const responses = await Promise.all(
+      chunk.map((item) =>
+        supabase
+          .from('cards')
+          .update({
+            fsrs_state: item.fsrs_state,
+            due: item.due,
+            updated_at: nowIso,
+          })
+          .eq('user_id', userId)
+          .eq('id', item.id),
+      ),
+    )
+    const failed = responses.find((res) => res.error)
+    if (failed?.error) {
+      throw new Error(failed.error.message)
+    }
+  }
+
+  return { results, snapshots }
+}
+
+export async function restoreCardsScheduleSnapshots(
+  userId: string,
+  snapshots: readonly CardScheduleSnapshot[],
+): Promise<void> {
+  if (snapshots.length === 0) return
+  const nowIso = new Date().toISOString()
+
+  for (let i = 0; i < snapshots.length; i += IMPORT_UPDATE_CONCURRENCY) {
+    const chunk = snapshots.slice(i, i + IMPORT_UPDATE_CONCURRENCY)
+    const responses = await Promise.all(
+      chunk.map((snap) =>
+        supabase
+          .from('cards')
+          .update({
+            fsrs_state: snap.fsrs_state,
+            due: snap.due,
+            updated_at: nowIso,
+          })
+          .eq('user_id', userId)
+          .eq('id', snap.id),
+      ),
+    )
+    const failed = responses.find((res) => res.error)
+    if (failed?.error) {
+      throw new Error(failed.error.message)
+    }
+  }
+}
+
+export interface CardNewPosSnapshot {
+  id: string
+  new_pos: number | null
+}
+
+export interface NewCardPositionBounds {
+  min: number
+  max: number
+  count: number
+}
+
+/**
+ * Returns the current min/max `new_pos` across all New cards for `userId`
+ * (displayed as reference bounds in the Reposition New Cards modal).
+ */
+export async function fetchNewCardPositionBounds(
+  userId: string,
+): Promise<NewCardPositionBounds | null> {
+  let min = Number.POSITIVE_INFINITY
+  let max = Number.NEGATIVE_INFINITY
+  let count = 0
+  let offset = 0
+
+  while (true) {
+    const { data, error } = await supabase
+      .from('cards')
+      .select('id, new_pos, fsrs_state')
+      .eq('user_id', userId)
+      .order('id', { ascending: true })
+      .range(offset, offset + PAGE_SIZE - 1)
+
+    if (error) {
+      throw new Error(error.message)
+    }
+
+    const batch = data ?? []
+    for (const row of batch) {
+      if (readFsrsBucketKind(row.fsrs_state) !== 'new') continue
+      count += 1
+      const pos = normalizeNewPos(row.new_pos)
+      if (pos !== null) {
+        if (pos < min) min = pos
+        if (pos > max) max = pos
+      }
+    }
+
+    if (batch.length < PAGE_SIZE) break
+    offset += PAGE_SIZE
+  }
+
+  if (count === 0) return null
+  return {
+    min: Number.isFinite(min) ? min : 0,
+    max: Number.isFinite(max) ? max : 0,
+    count,
+  }
+}
+
+export interface RepositionNewCardsInput {
+  userId: string
+  cards: ReadonlyArray<{ id: string; new_pos: number | null }>
+  startPosition: number
+  step: number
+  randomize: boolean
+  shiftExisting: boolean
+}
+
+/**
+ * Repositions selected New cards starting at `startPosition` with increment `step`,
+ * optionally randomizing their order and shifting other existing New cards with
+ * `new_pos >= startPosition` upward by `cards.length * step`.
+ * Returns snapshots of every modified card for Global Undo.
+ */
+export async function repositionNewCards(
+  input: RepositionNewCardsInput,
+): Promise<{
+  repositionedCount: number
+  shiftedCount: number
+  snapshots: CardNewPosSnapshot[]
+}> {
+  if (input.cards.length === 0) {
+    return { repositionedCount: 0, shiftedCount: 0, snapshots: [] }
+  }
+
+  const safeStart = Math.max(0, Math.round(input.startPosition))
+  const safeStep = Math.max(1, Math.round(input.step))
+  const ordered = [...input.cards]
+  if (input.randomize) {
+    for (let i = ordered.length - 1; i > 0; i -= 1) {
+      const j = Math.floor(Math.random() * (i + 1))
+      const tmp = ordered[i]
+      ordered[i] = ordered[j]
+      ordered[j] = tmp
+    }
+  }
+
+  const selectedIdSet = new Set(ordered.map((c) => c.id))
+  const snapshots: CardNewPosSnapshot[] = ordered.map((c) => ({
+    id: c.id,
+    new_pos: c.new_pos,
+  }))
+  const updates: Array<{ id: string; new_pos: number }> = []
+
+  let shiftedCount = 0
+  if (input.shiftExisting) {
+    const shiftDelta = ordered.length * safeStep
+    let offset = 0
+
+    while (true) {
+      const { data, error } = await supabase
+        .from('cards')
+        .select('id, new_pos, fsrs_state')
+        .eq('user_id', input.userId)
+        .gte('new_pos', safeStart)
+        .order('id', { ascending: true })
+        .range(offset, offset + PAGE_SIZE - 1)
+
+      if (error) {
+        throw new Error(error.message)
+      }
+
+      const batch = data ?? []
+      for (const row of batch) {
+        const cardId = String(row.id)
+        if (selectedIdSet.has(cardId)) continue
+        if (readFsrsBucketKind(row.fsrs_state) !== 'new') continue
+        const prevPos = normalizeNewPos(row.new_pos)
+        if (prevPos === null || prevPos < safeStart) continue
+
+        snapshots.push({ id: cardId, new_pos: prevPos })
+        updates.push({ id: cardId, new_pos: prevPos + shiftDelta })
+        shiftedCount += 1
+      }
+
+      if (batch.length < PAGE_SIZE) break
+      offset += PAGE_SIZE
+    }
+  }
+
+  ordered.forEach((card, idx) => {
+    updates.push({
+      id: card.id,
+      new_pos: safeStart + idx * safeStep,
+    })
+  })
+
+  const nowIso = new Date().toISOString()
+  for (let i = 0; i < updates.length; i += IMPORT_UPDATE_CONCURRENCY) {
+    const chunk = updates.slice(i, i + IMPORT_UPDATE_CONCURRENCY)
+    const responses = await Promise.all(
+      chunk.map((item) =>
+        supabase
+          .from('cards')
+          .update({ new_pos: item.new_pos, updated_at: nowIso })
+          .eq('user_id', input.userId)
+          .eq('id', item.id),
+      ),
+    )
+    const failed = responses.find((res) => res.error)
+    if (failed?.error) {
+      throw new Error(failed.error.message)
+    }
+  }
+
+  return {
+    repositionedCount: ordered.length,
+    shiftedCount,
+    snapshots,
+  }
+}
+
+export async function restoreCardsNewPosSnapshots(
+  userId: string,
+  snapshots: readonly CardNewPosSnapshot[],
+): Promise<void> {
+  if (snapshots.length === 0) return
+  const nowIso = new Date().toISOString()
+
+  for (let i = 0; i < snapshots.length; i += IMPORT_UPDATE_CONCURRENCY) {
+    const chunk = snapshots.slice(i, i + IMPORT_UPDATE_CONCURRENCY)
+    const responses = await Promise.all(
+      chunk.map((snap) =>
+        supabase
+          .from('cards')
+          .update({ new_pos: snap.new_pos, updated_at: nowIso })
+          .eq('user_id', userId)
+          .eq('id', snap.id),
+      ),
+    )
+    const failed = responses.find((res) => res.error)
+    if (failed?.error) {
+      throw new Error(failed.error.message)
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Additional Global Undo helpers: Add/Duplicate Note, Deck CRUD, Clone Note Type
+// ---------------------------------------------------------------------------
+
+/**
+ * Deletes a newly created (or duplicated) note along with its child `cards`
+ * and any `revlog` entries if present. Used to undo Add Note / Duplicate Note.
+ */
+export async function deleteCreatedNoteForUndo(
+  userId: string,
+  noteId: string,
+): Promise<void> {
+  const { data: cardRows, error: cardFetchErr } = await supabase
+    .from('cards')
+    .select('id')
+    .eq('user_id', userId)
+    .eq('note_id', noteId)
+
+  if (cardFetchErr) {
+    throw new Error(cardFetchErr.message)
+  }
+
+  const cardIds = (cardRows ?? [])
+    .map((r) => (typeof r.id === 'string' ? r.id : ''))
+    .filter(Boolean)
+
+  if (cardIds.length > 0) {
+    for (let i = 0; i < cardIds.length; i += BULK_UPDATE_BATCH_SIZE) {
+      const chunk = cardIds.slice(i, i + BULK_UPDATE_BATCH_SIZE)
+      const { error: revErr } = await supabase
+        .from('revlog')
+        .delete()
+        .eq('user_id', userId)
+        .in('card_id', chunk)
+      if (revErr) {
+        throw new Error(revErr.message)
+      }
+    }
+
+    const { error: cardsDelErr } = await supabase
+      .from('cards')
+      .delete()
+      .eq('user_id', userId)
+      .eq('note_id', noteId)
+    if (cardsDelErr) {
+      throw new Error(cardsDelErr.message)
+    }
+  }
+
+  const { error: noteDelErr } = await supabase
+    .from('notes')
+    .delete()
+    .eq('user_id', userId)
+    .eq('id', noteId)
+  if (noteDelErr) {
+    throw new Error(noteDelErr.message)
+  }
+}
+
+/**
+ * Safely deletes newly created deck rows when undoing Create Deck.
+ * Aborts without deleting anything if any cards or child subdecks now exist under them.
+ */
+export async function undoCreateDecksSafely(
+  userId: string,
+  createdDeckIds: readonly string[],
+): Promise<void> {
+  const uniqueIds = Array.from(new Set(createdDeckIds.filter(Boolean)))
+  if (uniqueIds.length === 0) return
+
+  const { count: cardCount, error: countErr } = await supabase
+    .from('cards')
+    .select('id', { count: 'exact', head: true })
+    .eq('user_id', userId)
+    .in('deck_id', uniqueIds)
+
+  if (countErr) {
+    throw new Error(countErr.message)
+  }
+
+  if ((cardCount ?? 0) > 0) {
+    throw new Error(
+      'Cannot undo Create Deck because cards were already added to it.',
+    )
+  }
+
+  // Ensure no other subdecks were created beneath any of these newly created decks
+  const { data: allUserDecks, error: decksErr } = await supabase
+    .from('decks')
+    .select('id, name')
+    .eq('user_id', userId)
+
+  if (decksErr) {
+    throw new Error(decksErr.message)
+  }
+
+  const createdSet = new Set(uniqueIds)
+  const createdNames = (allUserDecks ?? [])
+    .filter((d) => createdSet.has(String(d.id)))
+    .map((d) => String(d.name).toLowerCase())
+
+  const hasExternalChildren = (allUserDecks ?? []).some((d) => {
+    const id = String(d.id)
+    if (createdSet.has(id)) return false
+    const lower = String(d.name).toLowerCase()
+    return createdNames.some((prefix) => lower.startsWith(`${prefix}::`))
+  })
+
+  if (hasExternalChildren) {
+    throw new Error(
+      'Cannot undo Create Deck because subdecks were already added under it.',
+    )
+  }
+
+  const { error: delErr } = await supabase
+    .from('decks')
+    .delete()
+    .eq('user_id', userId)
+    .in('id', uniqueIds)
+
+  if (delErr) {
+    throw new Error(delErr.message)
+  }
+}
+
+/**
+ * Fetches all current deck IDs for `userId` (used to detect newly auto-created
+ * ancestor deck rows after `renameDeckSubtree`).
+ */
+export async function fetchUserDeckIds(userId: string): Promise<string[]> {
+  const { data, error } = await supabase
+    .from('decks')
+    .select('id')
+    .eq('user_id', userId)
+
+  if (error) {
+    throw new Error(error.message)
+  }
+  return (data ?? []).map((row) => String(row.id))
+}
+
+export interface DeckNameSnapshot {
+  id: string
+  name: string
+}
+
+/**
+ * Restores deck `name`s for a moved/renamed subtree while preserving all deck UUIDs
+ * (`deck_id` and `deck_override_id`), and cleans up any empty auto-created ancestor decks.
+ */
+export async function restoreDeckSubtreeNamesSnapshot(
+  userId: string,
+  subtreeSnapshots: readonly DeckNameSnapshot[],
+  autoCreatedParentIds: readonly string[],
+): Promise<void> {
+  if (subtreeSnapshots.length > 0) {
+    for (const snap of subtreeSnapshots) {
+      const { error } = await supabase
+        .from('decks')
+        .update({ name: snap.name })
+        .eq('user_id', userId)
+        .eq('id', snap.id)
+
+      if (error) {
+        throw new Error(error.message)
+      }
+    }
+  }
+
+  const uniqueParents = Array.from(new Set(autoCreatedParentIds.filter(Boolean)))
+  if (uniqueParents.length === 0) return
+
+  // Delete only those auto-created parent decks that still have 0 cards and 0 child decks
+  const [{ data: cardsInParents, error: cardsErr }, { data: allDecks, error: decksErr }] =
+    await Promise.all([
+      supabase
+        .from('cards')
+        .select('deck_id')
+        .eq('user_id', userId)
+        .in('deck_id', uniqueParents),
+      supabase
+        .from('decks')
+        .select('id, name')
+        .eq('user_id', userId),
+    ])
+
+  if (cardsErr) throw new Error(cardsErr.message)
+  if (decksErr) throw new Error(decksErr.message)
+
+  const nonEmptyParentIds = new Set(
+    (cardsInParents ?? []).map((c) => String(c.deck_id)),
+  )
+  const parentSet = new Set(uniqueParents)
+  const deckById = new Map(
+    (allDecks ?? []).map((d) => [String(d.id), String(d.name)]),
+  )
+
+  const deletableParentIds: string[] = []
+  for (const pId of uniqueParents) {
+    if (nonEmptyParentIds.has(pId)) continue
+    const pName = deckById.get(pId)
+    if (!pName) continue
+    const prefix = `${pName.toLowerCase()}::`
+    const hasChild = (allDecks ?? []).some((d) => {
+      const id = String(d.id)
+      if (parentSet.has(id)) return false
+      return String(d.name).toLowerCase().startsWith(prefix)
+    })
+    if (!hasChild) {
+      deletableParentIds.push(pId)
+    }
+  }
+
+  if (deletableParentIds.length > 0) {
+    const { error: delErr } = await supabase
+      .from('decks')
+      .delete()
+      .eq('user_id', userId)
+      .in('id', deletableParentIds)
+    if (delErr) {
+      throw new Error(delErr.message)
+    }
+  }
+}
+
+export interface DeletedDeckSubtreeSnapshot {
+  decks: Record<string, unknown>[]
+  notes: Record<string, unknown>[]
+  cards: Record<string, unknown>[]
+  revlog: Record<string, unknown>[]
+}
+
+export type DeckSubtreeSnapshotResult =
+  | { exceedsCap: true; totalCards: number }
+  | {
+      exceedsCap: false
+      totalCards: number
+      snapshot: DeletedDeckSubtreeSnapshot
+    }
+
+export const DELETE_DECK_UNDO_CARD_CAP = 1000
+
+/**
+ * Snapshots a deck subtree BEFORE `deleteDeckSubtree`, capped safely at `maxCards` (1,000).
+ * Captures the deleted `decks`, their `cards`, any `notes` that will become orphaned and
+ * deleted, and `revlog` rows for those cards so Undo restores exact UUIDs and columns.
+ */
+export async function snapshotDeckSubtreeForDeletion(
+  userId: string,
+  deckIds: readonly string[],
+  maxCards: number = DELETE_DECK_UNDO_CARD_CAP,
+): Promise<DeckSubtreeSnapshotResult> {
+  const uniqueDeckIds = Array.from(new Set(deckIds.filter(Boolean)))
+  if (uniqueDeckIds.length === 0) {
+    return {
+      exceedsCap: false,
+      totalCards: 0,
+      snapshot: { decks: [], notes: [], cards: [], revlog: [] },
+    }
+  }
+
+  const { count, error: countErr } = await supabase
+    .from('cards')
+    .select('id', { count: 'exact', head: true })
+    .eq('user_id', userId)
+    .in('deck_id', uniqueDeckIds)
+
+  if (countErr) {
+    throw new Error(countErr.message)
+  }
+
+  const totalCards = count ?? 0
+  if (totalCards > maxCards) {
+    return { exceedsCap: true, totalCards }
+  }
+
+  const decks: Record<string, unknown>[] = []
+  for (let i = 0; i < uniqueDeckIds.length; i += BULK_UPDATE_BATCH_SIZE) {
+    const chunk = uniqueDeckIds.slice(i, i + BULK_UPDATE_BATCH_SIZE)
+    const { data, error } = await supabase
+      .from('decks')
+      .select('*')
+      .eq('user_id', userId)
+      .in('id', chunk)
+    if (error) throw new Error(error.message)
+    for (const row of data ?? []) {
+      decks.push(row as Record<string, unknown>)
+    }
+  }
+
+  const cards: Record<string, unknown>[] = []
+  let offset = 0
+  while (true) {
+    const { data, error } = await supabase
+      .from('cards')
+      .select('*')
+      .eq('user_id', userId)
+      .in('deck_id', uniqueDeckIds)
+      .order('id', { ascending: true })
+      .range(offset, offset + PAGE_SIZE - 1)
+    if (error) throw new Error(error.message)
+    const batch = data ?? []
+    for (const row of batch) {
+      cards.push(row as Record<string, unknown>)
+    }
+    if (batch.length < PAGE_SIZE) break
+    offset += PAGE_SIZE
+  }
+
+  const deckIdSet = new Set(uniqueDeckIds)
+  const affectedNoteIds = Array.from(
+    new Set(
+      cards
+        .map((c) => (typeof c.note_id === 'string' ? c.note_id : ''))
+        .filter(Boolean),
+    ),
+  )
+
+  // Determine which notes have NO cards outside the deleted deck subtree (will be deleted)
+  const notesWithExternalCards = new Set<string>()
+  for (let i = 0; i < affectedNoteIds.length; i += BULK_UPDATE_BATCH_SIZE) {
+    const chunk = affectedNoteIds.slice(i, i + BULK_UPDATE_BATCH_SIZE)
+    const { data, error } = await supabase
+      .from('cards')
+      .select('note_id, deck_id')
+      .eq('user_id', userId)
+      .in('note_id', chunk)
+    if (error) throw new Error(error.message)
+    for (const row of data ?? []) {
+      if (row.note_id && row.deck_id && !deckIdSet.has(String(row.deck_id))) {
+        notesWithExternalCards.add(String(row.note_id))
+      }
+    }
+  }
+
+  const orphanedNoteIds = affectedNoteIds.filter(
+    (id) => !notesWithExternalCards.has(id),
+  )
+  const notes: Record<string, unknown>[] = []
+  for (let i = 0; i < orphanedNoteIds.length; i += BULK_UPDATE_BATCH_SIZE) {
+    const chunk = orphanedNoteIds.slice(i, i + BULK_UPDATE_BATCH_SIZE)
+    const { data, error } = await supabase
+      .from('notes')
+      .select('*')
+      .eq('user_id', userId)
+      .in('id', chunk)
+    if (error) throw new Error(error.message)
+    for (const row of data ?? []) {
+      notes.push(row as Record<string, unknown>)
+    }
+  }
+
+  const cardIds = cards
+    .map((c) => (typeof c.id === 'string' ? c.id : ''))
+    .filter(Boolean)
+  const revlog: Record<string, unknown>[] = []
+  for (let i = 0; i < cardIds.length; i += BULK_UPDATE_BATCH_SIZE) {
+    const chunk = cardIds.slice(i, i + BULK_UPDATE_BATCH_SIZE)
+    let revOffset = 0
+    while (true) {
+      const { data, error } = await supabase
+        .from('revlog')
+        .select('*')
+        .eq('user_id', userId)
+        .in('card_id', chunk)
+        .order('id', { ascending: true })
+        .range(revOffset, revOffset + PAGE_SIZE - 1)
+      if (error) throw new Error(error.message)
+      const batch = data ?? []
+      for (const row of batch) {
+        revlog.push(row as Record<string, unknown>)
+      }
+      if (batch.length < PAGE_SIZE) break
+      revOffset += PAGE_SIZE
+    }
+  }
+
+  return {
+    exceedsCap: false,
+    totalCards,
+    snapshot: { decks, notes, cards, revlog },
+  }
+}
+
+/**
+ * Restores a deleted deck subtree in strict FK-safe order (`decks` -> `notes` -> `cards` -> `revlog`)
+ * preserving exact original UUIDs and columns.
+ */
+export async function restoreDeletedDeckSubtreeSnapshot(
+  userId: string,
+  snapshot: DeletedDeckSubtreeSnapshot,
+): Promise<void> {
+  if (snapshot.decks.length > 0) {
+    for (
+      let i = 0;
+      i < snapshot.decks.length;
+      i += IMPORT_INSERT_BATCH_SIZE
+    ) {
+      const chunk = snapshot.decks
+        .slice(i, i + IMPORT_INSERT_BATCH_SIZE)
+        .map((row) => ({ ...row, user_id: userId }))
+      const { error } = await supabase
+        .from('decks')
+        .upsert(chunk, { onConflict: 'id' })
+      if (error) throw new Error(error.message)
+    }
+  }
+
+  await restoreDeletedNotesSnapshot(userId, {
+    notes: snapshot.notes,
+    cards: snapshot.cards,
+    revlog: snapshot.revlog,
+  })
+}
+
+/**
+ * Safely deletes a newly cloned Note Type when undoing Clone Note Type.
+ * Aborts if any notes already reference it.
+ */
+export async function undoCloneNoteTypeSafely(
+  userId: string,
+  noteTypeId: string,
+): Promise<void> {
+  const { count, error: countErr } = await supabase
+    .from('notes')
+    .select('id', { count: 'exact', head: true })
+    .eq('user_id', userId)
+    .eq('note_type_id', noteTypeId)
+
+  if (countErr) {
+    throw new Error(countErr.message)
+  }
+
+  if ((count ?? 0) > 0) {
+    throw new Error(
+      'Cannot undo Clone Note Type because notes already use it.',
+    )
+  }
+
+  const { error: delErr } = await supabase
+    .from('note_types')
+    .delete()
+    .eq('user_id', userId)
+    .eq('id', noteTypeId)
+
+  if (delErr) {
+    throw new Error(delErr.message)
+  }
+}
+
 export type DuplicatePolicy = 'skip' | 'update' | 'allow'
 
 export interface ImportNotesBatchInput {
@@ -2535,13 +3539,15 @@ export async function importNotesBatch(
 
   let added = 0
   if (toInsert.length > 0) {
-    const [scheduler, insertionOrderByDeck] = await Promise.all([
+    const [scheduler, insertionOrderByDeck, initialNewPos] = await Promise.all([
       getFsrsScheduler(),
       buildDeckInsertionOrderMap(
         input.userId,
         input.allDecks ?? [{ id: input.deckId, name: '' }],
       ),
+      fetchNextNewCardPosition(input.userId),
     ])
+    let nextNewPos = initialNewPos
 
     // Assign strictly increasing timestamps (<= now) in exact file order so
     // Postgres batch INSERT never gives multiple imported notes identical created_at.
@@ -2579,6 +3585,7 @@ export async function importNotesBatch(
         ord: number
         fsrs_state: KiokuFsrsCard
         due: string
+        new_pos: number
         created_at: string
       }> = []
 
@@ -2601,8 +3608,10 @@ export async function importNotesBatch(
             ord,
             fsrs_state: scheduler.newCard({ now: noteDate }),
             due: dueIso,
+            new_pos: nextNewPos,
             created_at: noteIso,
           })
+          nextNewPos += 1
         }
       }
 

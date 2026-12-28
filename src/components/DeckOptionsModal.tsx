@@ -24,9 +24,11 @@ import {
   getLocalStudyDateString,
   parseAndValidateFsrsParameters,
   renameDeckPreset,
+  restoreDeckOptionsSnapshot,
   saveDeckOptions,
   updateDeckPreset,
   validateStepsInput,
+  type DeckOptionsUndoSnapshot,
 } from '../lib/deckOptions'
 import { getSubtreeDeckIds } from '../lib/deckTree'
 import { formatFriendlyError } from '../lib/errors'
@@ -66,7 +68,11 @@ interface DeckOptionsModalProps {
   initialFocusSection?: 'fsrs'
   onClose: () => void
   onSaved: () => Promise<void>
-  onNotify: (text: string, tone?: 'success' | 'info') => void
+  onNotify: (
+    text: string,
+    tone?: 'success' | 'info',
+    options?: { canUndo?: boolean },
+  ) => void
 }
 
 type LimitTab = 'preset' | 'deck' | 'today'
@@ -303,7 +309,7 @@ export function DeckOptionsModal({
   onSaved,
   onNotify,
 }: DeckOptionsModalProps) {
-  const { clearUndo } = useUndo()
+  const { pushUndo, clearUndo } = useUndo()
   const studyDate = useMemo(() => getLocalStudyDateString(), [])
 
   const [loading, setLoading] = useState(true)
@@ -733,6 +739,15 @@ export function DeckOptionsModal({
 
     const targetPresets = [...presets]
     const summaryRows: OptimizeAllPresetSummaryRow[] = []
+    const previousOptimizedPresets: Array<{
+      id: string
+      values: DeckPresetValues
+      tracking: {
+        fsrs_last_optimized_at: string | null
+        fsrs_last_optimized_reviews: number | null
+        fsrs_optimize_dismissed_until: string | null
+      }
+    }> = []
     let updatedCount = 0
 
     try {
@@ -790,7 +805,16 @@ export function DeckOptionsModal({
           })
 
           updatedCount += 1
-          clearUndo()
+          previousOptimizedPresets.push({
+            id: preset.id,
+            values: extractPresetValues(preset),
+            tracking: {
+              fsrs_last_optimized_at: preset.fsrs_last_optimized_at,
+              fsrs_last_optimized_reviews: preset.fsrs_last_optimized_reviews,
+              fsrs_optimize_dismissed_until:
+                preset.fsrs_optimize_dismissed_until,
+            },
+          })
           setPresets((prev) =>
             prev.map((p) => (p.id === updatedPreset.id ? updatedPreset : p)),
           )
@@ -835,9 +859,20 @@ export function DeckOptionsModal({
       }
 
       if (updatedCount > 0) {
+        pushUndo({
+          label: 'Deck Options',
+          deckId: deck.id,
+          undo: async () => {
+            for (const snap of previousOptimizedPresets) {
+              await updateDeckPreset(userId, snap.id, snap.values, snap.tracking)
+            }
+          },
+        })
         await onSaved()
         onNotify(
           `Optimized and saved ${updatedCount} ${updatedCount === 1 ? 'preset' : 'presets'}`,
+          'success',
+          { canUndo: true },
         )
       }
       setOptimizeAllSummary(summaryRows)
@@ -928,6 +963,38 @@ export function DeckOptionsModal({
         }
       : undefined
 
+    const affectedDeckIdsForUndo = applyToAllSubdecks
+      ? new Set(getSubtreeDeckIds(deck, allDecks))
+      : new Set([deck.id])
+
+    const previousDeckStates = allDecks
+      .filter((d) => affectedDeckIdsForUndo.has(d.id))
+      .map((d) => ({
+        id: d.id,
+        preset_id: d.preset_id,
+        new_limit_override: d.new_limit_override,
+        review_limit_override: d.review_limit_override,
+        desired_retention_override: d.desired_retention_override,
+      }))
+
+    const optionsUndoSnapshot: DeckOptionsUndoSnapshot = {
+      editedPresetId: selectedPreset.id,
+      previousPresetValues: extractPresetValues(selectedPreset),
+      previousOptimizeTracking: {
+        fsrs_last_optimized_at: selectedPreset.fsrs_last_optimized_at,
+        fsrs_last_optimized_reviews: selectedPreset.fsrs_last_optimized_reviews,
+        fsrs_optimize_dismissed_until:
+          selectedPreset.fsrs_optimize_dismissed_until,
+      },
+      deckId: deck.id,
+      previousDeckStates,
+      previousTodayOverride: {
+        studyDate,
+        new_limit: baseline?.todayOverrides.new_limit ?? null,
+        review_limit: baseline?.todayOverrides.review_limit ?? null,
+      },
+    }
+
     setSaving(true)
     setRescheduleProgress(null)
     try {
@@ -1000,12 +1067,17 @@ export function DeckOptionsModal({
           ...extractPresetValues(updatedPreset),
           reschedule_on_change: false,
         })
+      } else {
+        pushUndo({
+          label: 'Deck Options',
+          deckId: deck.id,
+          undo: async () => {
+            await restoreDeckOptionsSnapshot(userId, optionsUndoSnapshot)
+          },
+        })
       }
 
       const formattedFsrs = formatFsrsParameters(finalPreset.fsrs_params)
-      if (pendingOptimizedMetaRef.current?.presetId === finalPreset.id) {
-        clearUndo()
-      }
       const finalValues = extractPresetValues(finalPreset)
       setPresets((prev) =>
         prev.map((p) => (p.id === finalPreset.id ? finalPreset : p)),
@@ -1029,9 +1101,13 @@ export function DeckOptionsModal({
       } else if (applyToAllSubdecks) {
         onNotify(
           `Saved "${finalPreset.name}" and applied to ${subdecksUpdated} ${subdecksUpdated === 1 ? 'deck' : 'decks'}`,
+          'success',
+          { canUndo: true },
         )
       } else {
-        onNotify(`Saved options for "${deck.name}"`)
+        onNotify(`Saved options for "${deck.name}"`, 'success', {
+          canUndo: true,
+        })
       }
     } catch (err: unknown) {
       setSaveError(formatFriendlyError(err, 'Unable to save deck options.'))

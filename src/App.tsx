@@ -231,14 +231,15 @@ function AuthenticatedAppContent({
     setDecks(nextDecks)
   }, [userId])
 
-  // Refresh deck counts automatically after every completed global Undo
+  // Refresh decks and note types automatically after every completed global Undo
   useEffect(() => {
     if (undoVersion === 0) return
     let cancelled = false
-    fetchDecksWithCounts(userId)
-      .then((nextDecks) => {
+    Promise.all([fetchDecksWithCounts(userId), fetchNoteTypes(userId)])
+      .then(([nextDecks, nextNoteTypes]) => {
         if (!cancelled) {
           setDecks(nextDecks)
+          setNoteTypes(nextNoteTypes)
         }
       })
       .catch(() => undefined)

@@ -1155,6 +1155,94 @@ export async function saveDeckOptions(
   return { updatedPreset, subdecksUpdated }
 }
 
+export interface DeckOptionDeckStateSnapshot {
+  id: string
+  preset_id: string | null
+  new_limit_override: number | null
+  review_limit_override: number | null
+  desired_retention_override: number | null
+}
+
+export interface DeckOptionsUndoSnapshot {
+  editedPresetId: string
+  previousPresetValues: DeckPresetValues
+  previousOptimizeTracking: DeckPresetOptimizeTrackingPatch
+  deckId: string
+  previousDeckStates: DeckOptionDeckStateSnapshot[]
+  previousTodayOverride: {
+    studyDate: string
+    new_limit: number | null
+    review_limit: number | null
+  }
+}
+
+/**
+ * Restores a Deck Options save snapshot: reverts the edited preset row
+ * (including FSRS params & optimize tracking), restores affected deck rows
+ * (`preset_id` and per-deck overrides), and restores the `Today only` daily override.
+ */
+export async function restoreDeckOptionsSnapshot(
+  userId: string,
+  snapshot: DeckOptionsUndoSnapshot,
+): Promise<void> {
+  await updateDeckPreset(
+    userId,
+    snapshot.editedPresetId,
+    snapshot.previousPresetValues,
+    snapshot.previousOptimizeTracking,
+  )
+
+  for (const deckState of snapshot.previousDeckStates) {
+    const { error: deckErr } = await supabase
+      .from('decks')
+      .update({
+        preset_id: deckState.preset_id,
+        new_limit_override: deckState.new_limit_override,
+        review_limit_override: deckState.review_limit_override,
+        desired_retention_override: deckState.desired_retention_override,
+      })
+      .eq('user_id', userId)
+      .eq('id', deckState.id)
+
+    if (deckErr) {
+      throw new Error(deckErr.message)
+    }
+  }
+
+  const hasTodayOverride =
+    snapshot.previousTodayOverride.new_limit !== null ||
+    snapshot.previousTodayOverride.review_limit !== null
+
+  if (hasTodayOverride) {
+    const { error: dailyErr } = await supabase
+      .from('deck_daily_overrides')
+      .upsert(
+        {
+          user_id: userId,
+          deck_id: snapshot.deckId,
+          study_date: snapshot.previousTodayOverride.studyDate,
+          new_limit: snapshot.previousTodayOverride.new_limit,
+          review_limit: snapshot.previousTodayOverride.review_limit,
+          updated_at: new Date().toISOString(),
+        },
+        { onConflict: 'deck_id,study_date' },
+      )
+    if (dailyErr) {
+      throw new Error(dailyErr.message)
+    }
+  } else {
+    const { error: delErr } = await supabase
+      .from('deck_daily_overrides')
+      .delete()
+      .eq('user_id', userId)
+      .eq('deck_id', snapshot.deckId)
+      .eq('study_date', snapshot.previousTodayOverride.studyDate)
+    if (delErr) {
+      throw new Error(delErr.message)
+    }
+  }
+}
+
 // ============================================================================
 // Effective Options Resolver & Daily Limit Engine
 // ============================================================================

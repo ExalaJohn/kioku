@@ -20,6 +20,7 @@ import {
 } from '../lib/cardRenderer'
 import {
   addTagToNote,
+  bulkSetCardsFlag,
   buryCard,
   burySiblingCards,
   countCardsForNote,
@@ -27,10 +28,13 @@ import {
   fetchUpcomingReviewLoadByDate,
   restoreCardReviewSnapshot,
   restoreCardsBuriedSnapshots,
+  restoreCardsFlagSnapshots,
+  restoreCardsScheduleSnapshots,
   restoreCardsSuspendedSnapshots,
   restoreDeletedNotesSnapshot,
   restoreNoteEditSnapshot,
   saveCardReview,
+  setCardsDueDate,
   snapshotNotesForDeletion,
   suspendCard,
 } from '../lib/db'
@@ -44,6 +48,7 @@ import {
 import { getSubtreeDeckIds } from '../lib/deckTree'
 import { deleteNotes } from '../lib/deleteService'
 import { formatFriendlyError } from '../lib/errors'
+import { ACTIVE_CARD_FLAGS, CARD_FLAGS } from '../lib/flags'
 import { loadDriveFontBuffers, type DriveFontBuffer } from '../lib/fontCss'
 import {
   getFsrsScheduler,
@@ -63,6 +68,7 @@ import {
   classifyCardQueue,
   computeQueueCounts,
   getStudyDayWindow,
+  readFsrsBucketKind,
 } from '../lib/queueCounts'
 import {
   buildStudyQueue,
@@ -88,6 +94,7 @@ import {
   type StudyGesture,
 } from '../lib/touchGestures'
 import type {
+  CardFlag,
   DeckWithCounts,
   StudyCard,
   StudyCommand,
@@ -97,6 +104,10 @@ import { ControlsGuideModal } from './ControlsGuideModal'
 import { DeckOptionsModal } from './DeckOptionsModal'
 import { EditNoteModal, type EditNoteSavedPayload } from './EditNoteModal'
 import { QueueCounters } from './QueueCounters'
+import {
+  SetDueDateModal,
+  type SetDueDateSubmitOptions,
+} from './SetDueDateModal'
 
 interface StudyScreenProps {
   userId: string
@@ -354,6 +365,7 @@ export function StudyScreen({
   const [showControlsGuide, setShowControlsGuide] = useState(false)
   const [showMoreMenu, setShowMoreMenu] = useState(false)
   const [showEditNoteModal, setShowEditNoteModal] = useState(false)
+  const [showSetDueDateModal, setShowSetDueDateModal] = useState(false)
   const [showDeckOptionsModal, setShowDeckOptionsModal] = useState(false)
   const [deleteConfirmTarget, setDeleteConfirmTarget] = useState<{
     card: StudyCard
@@ -384,6 +396,7 @@ export function StudyScreen({
   const anyModalOpen =
     showControlsGuide ||
     showEditNoteModal ||
+    showSetDueDateModal ||
     showDeckOptionsModal ||
     deleteConfirmTarget !== null
   const anyModalOpenRef = useRef(anyModalOpen)
@@ -1729,6 +1742,135 @@ export function StudyScreen({
     [userId, currentCard?.id, pushUndo, triggerUndoFlash, onNotify],
   )
 
+  // Toggle or set card flag (0-7) with Global Undo
+  const handleSetCardFlag = useCallback(
+    async (requestedFlag: CardFlag, toggleIfSame = false) => {
+      if (!currentCard || busy) return
+      const targetCard = currentCard
+      const previousFlag = targetCard.flag
+      const nextFlag: CardFlag =
+        toggleIfSame && previousFlag === requestedFlag ? 0 : requestedFlag
+      if (nextFlag === previousFlag) return
+
+      setError(null)
+      setQueue((prev) =>
+        prev.map((c) => (c.id === targetCard.id ? { ...c, flag: nextFlag } : c)),
+      )
+
+      try {
+        await bulkSetCardsFlag(userId, [targetCard.id], nextFlag)
+        pushUndo({
+          label: 'Set Flag',
+          deckId: targetCard.deck_id,
+          cardId: targetCard.id,
+          undo: async () => {
+            await restoreCardsFlagSnapshots(userId, [
+              { id: targetCard.id, flag: previousFlag },
+            ])
+            if (isMountedRef.current) {
+              setQueue((prev) =>
+                prev.map((c) =>
+                  c.id === targetCard.id ? { ...c, flag: previousFlag } : c,
+                ),
+              )
+              triggerUndoFlash('Undid flag')
+            }
+          },
+        })
+        onNotify(
+          nextFlag === 0
+            ? 'Flag cleared'
+            : `Flagged ${CARD_FLAGS[nextFlag].name}`,
+          'info',
+          { canUndo: true },
+        )
+      } catch (err: unknown) {
+        setQueue((prev) =>
+          prev.map((c) =>
+            c.id === targetCard.id ? { ...c, flag: previousFlag } : c,
+          ),
+        )
+        setError(formatFriendlyError(err, 'Unable to update card flag.'))
+      }
+    },
+    [currentCard, busy, userId, pushUndo, triggerUndoFlash, onNotify],
+  )
+
+  // Reschedule active card via Set Due Date modal with Global Undo
+  const handleConfirmSetDueDate = useCallback(
+    async (options: SetDueDateSubmitOptions) => {
+      if (!currentCard) return
+      const targetCard = currentCard
+      const now = new Date()
+
+      const { results, snapshots } = await setCardsDueDate(
+        userId,
+        [targetCard],
+        options,
+        now,
+      )
+      const updated = results[0]
+      if (!updated) return
+
+      const isFuture = Date.parse(updated.due) > now.getTime()
+      if (isFuture) {
+        setQueue((prev) =>
+          promoteReadyCard(
+            prev.filter((c) => c.id !== targetCard.id),
+            now,
+          ),
+        )
+        typedAnswerRef.current = ''
+        typeansFocusedRef.current = false
+        setSubmittedTypedAnswer('')
+        setIsFlipped(false)
+        setPreviewIntervals(null)
+        resetCardTimer()
+      } else {
+        setQueue((prev) =>
+          prev.map((c) =>
+            c.id === targetCard.id
+              ? { ...c, due: updated.due, fsrs_state: updated.fsrs_state }
+              : c,
+          ),
+        )
+      }
+      setCountsAnchor(now)
+
+      pushUndo({
+        label: 'Set Due Date',
+        deckId: targetCard.deck_id,
+        cardId: targetCard.id,
+        undo: async () => {
+          await restoreCardsScheduleSnapshots(userId, snapshots)
+          if (isMountedRef.current) {
+            setQueue((prev) => [
+              targetCard,
+              ...prev.filter((c) => c.id !== targetCard.id),
+            ])
+            setCountsAnchor(new Date())
+            typedAnswerRef.current = ''
+            typeansFocusedRef.current = false
+            setSubmittedTypedAnswer('')
+            setIsFlipped(false)
+            setPreviewIntervals(null)
+            resetCardTimer()
+            triggerUndoFlash('Undid due date')
+          }
+        },
+      })
+
+      onNotify(
+        updated.days === 0
+          ? 'Due date set to today'
+          : `Due date set to ${updated.days} ${updated.days === 1 ? 'day' : 'days'} from now`,
+        'info',
+        { canUndo: true },
+      )
+    },
+    [currentCard, userId, pushUndo, resetCardTimer, triggerUndoFlash, onNotify],
+  )
+
   // Open Delete Note confirmation modal with exact card count for this note
   const handleStartDeleteNote = useCallback(async () => {
     if (!currentCard || busy) return
@@ -1928,10 +2070,32 @@ export function StudyScreen({
       if (anyModalOpen) {
         return
       }
-      if (event.repeat || event.ctrlKey || event.metaKey || event.altKey) {
+      if (event.repeat || event.altKey) {
         return
       }
       if (typeansFocusedRef.current || isEditableElement(event.target)) {
+        return
+      }
+
+      // Ctrl/Cmd shortcuts: Flags (0-7) & Set Due Date (Ctrl+Shift+D)
+      if (event.ctrlKey || event.metaKey) {
+        if (event.shiftKey && event.key.toLowerCase() === 'd') {
+          if (currentCard && !busy) {
+            event.preventDefault()
+            setShowMoreMenu(false)
+            setShowSetDueDateModal(true)
+          }
+          return
+        }
+
+        if (!event.shiftKey && event.key >= '0' && event.key <= '7') {
+          if (currentCard && !busy) {
+            event.preventDefault()
+            const flagNum = Number(event.key) as CardFlag
+            void handleSetCardFlag(flagNum, flagNum !== 0)
+          }
+          return
+        }
         return
       }
 
@@ -2016,6 +2180,9 @@ export function StudyScreen({
     }
   }, [
     anyModalOpen,
+    currentCard,
+    busy,
+    handleSetCardFlag,
     dispatchCommand,
     isFlipped,
     simpleGradingMode,
@@ -2497,6 +2664,64 @@ export function StudyScreen({
                   <div className="px-3 pt-1 pb-1 text-[10px] font-semibold tracking-wider text-text-muted uppercase">
                     Card
                   </div>
+
+                  {/* Compact one-tap Flag dot picker (0-7) */}
+                  <div className="px-3 py-1.5">
+                    <div className="mb-1.5 flex items-center justify-between text-[11px] text-text-muted">
+                      <span>Flag</span>
+                      <span className="font-medium text-text">
+                        {currentCard && currentCard.flag > 0
+                          ? CARD_FLAGS[currentCard.flag].name
+                          : 'None'}
+                      </span>
+                    </div>
+                    <div
+                      role="group"
+                      aria-label="Set card flag"
+                      className="flex items-center justify-between gap-1"
+                    >
+                      <button
+                        type="button"
+                        disabled={!currentCard || busy}
+                        onClick={() => {
+                          setShowMoreMenu(false)
+                          void handleSetCardFlag(0, false)
+                        }}
+                        title="Clear flag (Ctrl+0)"
+                        aria-label="Clear flag"
+                        className={`inline-flex h-6 w-6 items-center justify-center rounded-full border text-[11px] leading-none transition-transform hover:scale-110 disabled:opacity-40 ${
+                          currentCard?.flag === 0
+                            ? 'border-text bg-surface-subtle text-text'
+                            : 'border-border bg-bg text-text-muted'
+                        }`}
+                      >
+                        ×
+                      </button>
+                      {ACTIVE_CARD_FLAGS.map((flagMeta) => {
+                        const isActive = currentCard?.flag === flagMeta.value
+                        return (
+                          <button
+                            key={flagMeta.value}
+                            type="button"
+                            disabled={!currentCard || busy}
+                            onClick={() => {
+                              setShowMoreMenu(false)
+                              void handleSetCardFlag(flagMeta.value, true)
+                            }}
+                            title={`${flagMeta.name} flag (Ctrl+${flagMeta.value})`}
+                            aria-label={`${flagMeta.name} flag`}
+                            aria-pressed={isActive}
+                            className={`inline-flex h-6 w-6 items-center justify-center rounded-full transition-transform hover:scale-110 disabled:opacity-40 ${flagMeta.dotClass} ${
+                              isActive
+                                ? 'ring-2 ring-text ring-offset-1 ring-offset-surface'
+                                : ''
+                            }`}
+                          />
+                        )
+                      })}
+                    </div>
+                  </div>
+
                   <button
                     type="button"
                     role="menuitem"
@@ -2508,6 +2733,21 @@ export function StudyScreen({
                     className="flex min-h-[40px] w-full items-center justify-between px-3 text-left text-sm text-text transition-colors hover:bg-surface-subtle disabled:cursor-not-allowed disabled:opacity-40"
                   >
                     <span>Edit Card</span>
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    disabled={!currentCard || busy}
+                    onClick={() => {
+                      setShowMoreMenu(false)
+                      setShowSetDueDateModal(true)
+                    }}
+                    className="flex min-h-[40px] w-full items-center justify-between px-3 text-left text-sm text-text transition-colors hover:bg-surface-subtle disabled:cursor-not-allowed disabled:opacity-40"
+                  >
+                    <span>Set Due Date</span>
+                    <span className="font-mono text-[10px] text-text-muted">
+                      Ctrl+⇧+D
+                    </span>
                   </button>
                   <button
                     type="button"
@@ -2698,6 +2938,24 @@ export function StudyScreen({
                     />
                     <span>{autoAdvancePaused ? 'Paused' : 'Auto'}</span>
                   </button>
+                )}
+                {currentCard.flag > 0 && (
+                  <span
+                    aria-label={`${CARD_FLAGS[currentCard.flag].name} flag`}
+                    title={`${CARD_FLAGS[currentCard.flag].name} flag`}
+                    className={`inline-flex items-center gap-1 rounded-xs border px-1.5 py-0.5 text-[10px] font-semibold ${CARD_FLAGS[currentCard.flag].badgeClass}`}
+                  >
+                    <svg
+                      width="10"
+                      height="10"
+                      viewBox="0 0 24 24"
+                      fill="currentColor"
+                      aria-hidden="true"
+                    >
+                      <path d="M5 3v18h2v-7h12l-2.5-4.5L19 5H7V3H5z" />
+                    </svg>
+                    <span>{CARD_FLAGS[currentCard.flag].name}</span>
+                  </span>
                 )}
                 <span>{isFlipped ? 'Answer' : 'Question'}</span>
               </div>
@@ -2905,6 +3163,15 @@ export function StudyScreen({
         />
       )}
 
+      {showSetDueDateModal && currentCard && (
+        <SetDueDateModal
+          cardCount={1}
+          newCardCount={readFsrsBucketKind(currentCard.fsrs_state) === 'new' ? 1 : 0}
+          onConfirm={handleConfirmSetDueDate}
+          onClose={() => setShowSetDueDateModal(false)}
+        />
+      )}
+
       {showDeckOptionsModal && (
         <DeckOptionsModal
           userId={userId}
@@ -2915,7 +3182,7 @@ export function StudyScreen({
             await onRefreshDecks()
             setSessionReloadTick((t) => t + 1)
           }}
-          onNotify={(text, tone) => onNotify(text, tone)}
+          onNotify={(text, tone, options) => onNotify(text, tone, options)}
         />
       )}
 

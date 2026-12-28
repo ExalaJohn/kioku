@@ -8,6 +8,8 @@ export type KiokuFsrsRevlog = DefaultSchedulerRevlog<'FSRS-6'>
 
 export type NoteTypeKind = 'standard' | 'cloze'
 
+export type CardFlag = 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7
+
 export interface CardTemplate {
   id: string
   name: string
@@ -74,6 +76,8 @@ export interface CardRecord {
   suspended: boolean
   buried_until: string | null
   buried_until_date?: string | null
+  flag: CardFlag
+  new_pos: number | null
   created_at: string
 }
 

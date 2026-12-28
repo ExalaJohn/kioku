@@ -458,6 +458,32 @@ export function ControlsGuideModal({
                     <span className="text-sm text-text">Replay audio</span>
                     <KeyCap>R</KeyCap>
                   </div>
+                  <div className="flex items-center justify-between gap-3 px-3.5 py-2.5">
+                    <span className="text-sm text-text">Flag card (Red–Purple)</span>
+                    <div className="flex shrink-0 items-center gap-1">
+                      <KeyCap>Ctrl</KeyCap>
+                      <span className="text-[11px] text-text-muted">+</span>
+                      <KeyCap>1–7</KeyCap>
+                    </div>
+                  </div>
+                  <div className="flex items-center justify-between gap-3 px-3.5 py-2.5">
+                    <span className="text-sm text-text">Clear card flag</span>
+                    <div className="flex shrink-0 items-center gap-1">
+                      <KeyCap>Ctrl</KeyCap>
+                      <span className="text-[11px] text-text-muted">+</span>
+                      <KeyCap>0</KeyCap>
+                    </div>
+                  </div>
+                  <div className="flex items-center justify-between gap-3 px-3.5 py-2.5">
+                    <span className="text-sm text-text">Set due date</span>
+                    <div className="flex shrink-0 items-center gap-1">
+                      <KeyCap>Ctrl</KeyCap>
+                      <span className="text-[11px] text-text-muted">+</span>
+                      <KeyCap>Shift</KeyCap>
+                      <span className="text-[11px] text-text-muted">+</span>
+                      <KeyCap>D</KeyCap>
+                    </div>
+                  </div>
                   {autoAdvanceConfigured && (
                     <div className="flex items-center justify-between gap-3 px-3.5 py-2.5">
                       <span className="text-sm text-text">

@@ -9,6 +9,7 @@ import { useUndo } from '../contexts/UndoContext'
 import { computeExpectedCardOrds } from '../lib/ankiTemplates'
 import {
   createNoteWithCards,
+  deleteCreatedNoteForUndo,
   restoreNoteEditSnapshot,
   updateNoteAndSyncCards,
 } from '../lib/db'
@@ -525,6 +526,13 @@ export function NoteEditorPage({
           tags: [],
           allDecks: decks,
         })
+        pushUndo({
+          label: 'Add Note',
+          deckId: effectiveDeckId,
+          undo: async () => {
+            await deleteCreatedNoteForUndo(userId, res.noteId)
+          },
+        })
         onRememberSelection(selectedNoteType.id, effectiveDeckId)
         setFieldValues({})
         setResetKey((prev) => prev + 1)
@@ -533,7 +541,11 @@ export function NoteEditorPage({
           res.overriddenDeckNames.length > 0
             ? ` (override → ${res.overriddenDeckNames.join(', ')})`
             : ''
-        onNotify(`Note saved · ${res.createdCount} ${cardWord} created${overrideSuffix}`)
+        onNotify(
+          `Note saved · ${res.createdCount} ${cardWord} created${overrideSuffix}`,
+          'success',
+          { canUndo: true },
+        )
         await onSaved()
       }
     } catch (err: unknown) {

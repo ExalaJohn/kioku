@@ -18,6 +18,7 @@ import {
   generateMissingCardsForNoteType,
   moveCardTypeCardsToDeck,
   reorderCardTypes,
+  undoCloneNoteTypeSafely,
   updateNoteType,
 } from '../lib/db'
 import {
@@ -67,7 +68,11 @@ interface NoteTypesPageProps {
   onRefreshNoteTypes: () => Promise<void>
   onRefreshDecks: () => Promise<void>
   onRefreshFonts: () => Promise<void>
-  onNotify: (text: string, tone?: 'success' | 'info') => void
+  onNotify: (
+    text: string,
+    tone?: 'success' | 'info',
+    options?: { canUndo?: boolean },
+  ) => void
 }
 
 interface DraftNoteType {
@@ -139,7 +144,7 @@ export function NoteTypesPage({
   onRefreshFonts,
   onNotify,
 }: NoteTypesPageProps) {
-  const { clearUndo } = useUndo()
+  const { pushUndo, clearUndo } = useUndo()
   const [selectedId, setSelectedId] = useState<string | null>(null)
   const [draftOverride, setDraftOverride] = useState<DraftNoteType | null>(null)
   const [editorTab, setEditorTab] = useState<EditorTab>('templates')
@@ -453,6 +458,15 @@ export function NoteTypesPage({
         css: payload.css,
       })
 
+      if (addChoice.mode === 'clone') {
+        pushUndo({
+          label: 'Clone Note Type',
+          undo: async () => {
+            await undoCloneNoteTypeSafely(userId, created.id)
+          },
+        })
+      }
+
       await onRefreshNoteTypes()
       setShowAddModal(false)
       setSelectedId(created.id)
@@ -462,6 +476,8 @@ export function NoteTypesPage({
         addChoice.mode === 'clone'
           ? `Cloned "${addChoice.source.name}" as "${created.name}"`
           : `Created "${created.name}"`,
+        'success',
+        addChoice.mode === 'clone' ? { canUndo: true } : undefined,
       )
     } catch (err: unknown) {
       setAddModalError(formatFriendlyError(err, 'Unable to create Note Type.'))
@@ -730,12 +746,26 @@ export function NoteTypesPage({
       return
     }
 
+    const previousNoteTypeSnapshot = {
+      id: activeNoteType.id,
+      name: activeNoteType.name,
+      kind: activeNoteType.kind,
+      fields: [...activeNoteType.fields],
+      templates: activeNoteType.templates.map((t) => ({ ...t })),
+      css: activeNoteType.css,
+    }
+
+    const templateCountChanged =
+      cleanedTemplates.length !== activeNoteType.templates.length
     const hadNewTemplatesOrQfmtChange =
       cleanedTemplates.length > activeNoteType.templates.length ||
       cleanedTemplates.some((tpl, idx) => {
         const prev = activeNoteType.templates[idx]
         return !prev || prev.qfmt !== tpl.qfmt
       })
+    const fieldsChanged =
+      cleanedFields.length !== activeNoteType.fields.length ||
+      cleanedFields.some((f, idx) => f !== activeNoteType.fields[idx])
 
     setSaving(true)
     try {
@@ -753,11 +783,24 @@ export function NoteTypesPage({
         generatedCount = gen.createdCount
       }
 
-      const fieldsChanged =
-        cleanedFields.length !== activeNoteType.fields.length ||
-        cleanedFields.some((f, idx) => f !== activeNoteType.fields[idx])
-      if (fieldsChanged || hadNewTemplatesOrQfmtChange || generatedCount > 0) {
+      const isStructuralEdit =
+        templateCountChanged || fieldsChanged || generatedCount > 0
+
+      if (isStructuralEdit) {
         clearUndo()
+      } else {
+        pushUndo({
+          label: 'Edit Template',
+          undo: async () => {
+            await updateNoteType(userId, previousNoteTypeSnapshot.id, {
+              name: previousNoteTypeSnapshot.name,
+              kind: previousNoteTypeSnapshot.kind,
+              fields: previousNoteTypeSnapshot.fields,
+              templates: previousNoteTypeSnapshot.templates,
+              css: previousNoteTypeSnapshot.css,
+            })
+          },
+        })
       }
 
       await Promise.all([
@@ -771,7 +814,11 @@ export function NoteTypesPage({
           `Saved "${trimmedName}" · Generated ${generatedCount} new ${generatedCount === 1 ? 'card' : 'cards'}`,
         )
       } else {
-        onNotify(`Saved "${trimmedName}"`)
+        onNotify(
+          `Saved "${trimmedName}"`,
+          'success',
+          isStructuralEdit ? undefined : { canUndo: true },
+        )
       }
     } catch (err: unknown) {
       setError(formatFriendlyError(err, 'Unable to save Note Type.'))

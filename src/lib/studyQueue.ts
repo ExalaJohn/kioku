@@ -52,10 +52,35 @@ function getCardPositionMs(card: StudyCard): number {
 }
 
 function compareNewCardCreationOrder(a: StudyCard, b: StudyCard): number {
-  const posDiff = getCardPositionMs(a) - getCardPositionMs(b)
-  if (posDiff !== 0) return posDiff
+  const aHasPos = typeof a.new_pos === 'number' && Number.isFinite(a.new_pos)
+  const bHasPos = typeof b.new_pos === 'number' && Number.isFinite(b.new_pos)
+  if (aHasPos && bHasPos && a.new_pos !== b.new_pos) {
+    return (a.new_pos as number) - (b.new_pos as number)
+  }
+  if (aHasPos !== bHasPos) {
+    return aHasPos ? -1 : 1
+  }
   const createdDiff = getCardCreatedMs(a) - getCardCreatedMs(b)
   if (createdDiff !== 0) return createdDiff
+  const posDiff = getCardPositionMs(a) - getCardPositionMs(b)
+  if (posDiff !== 0) return posDiff
+  if (a.ord !== b.ord) return a.ord - b.ord
+  return a.id.localeCompare(b.id)
+}
+
+function compareNewCardPositionDesc(a: StudyCard, b: StudyCard): number {
+  const aHasPos = typeof a.new_pos === 'number' && Number.isFinite(a.new_pos)
+  const bHasPos = typeof b.new_pos === 'number' && Number.isFinite(b.new_pos)
+  if (aHasPos && bHasPos && a.new_pos !== b.new_pos) {
+    return (b.new_pos as number) - (a.new_pos as number)
+  }
+  if (aHasPos !== bHasPos) {
+    return aHasPos ? -1 : 1
+  }
+  const createdDiff = getCardCreatedMs(b) - getCardCreatedMs(a)
+  if (createdDiff !== 0) return createdDiff
+  const posDiff = getCardPositionMs(b) - getCardPositionMs(a)
+  if (posDiff !== 0) return posDiff
   if (a.ord !== b.ord) return a.ord - b.ord
   return a.id.localeCompare(b.id)
 }
@@ -150,14 +175,7 @@ function gatherNewCards(
   }
 
   if (gatherOrder === 'descending_position') {
-    return list.sort((a, b) => {
-      const posDiff = getCardPositionMs(b) - getCardPositionMs(a)
-      if (posDiff !== 0) return posDiff
-      const createdDiff = getCardCreatedMs(b) - getCardCreatedMs(a)
-      if (createdDiff !== 0) return createdDiff
-      if (a.ord !== b.ord) return a.ord - b.ord
-      return a.id.localeCompare(b.id)
-    })
+    return list.sort(compareNewCardPositionDesc)
   }
 
   if (gatherOrder === 'random_notes') {

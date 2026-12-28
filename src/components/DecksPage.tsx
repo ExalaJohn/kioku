@@ -9,10 +9,16 @@ import {
 import { useUndo } from '../contexts/UndoContext'
 import {
   createDeck,
+  DELETE_DECK_UNDO_CARD_CAP,
   fetchBuriedCardsInDecks,
+  fetchUserDeckIds,
   renameDeckSubtree,
   restoreCardsBuriedSnapshots,
+  restoreDeckSubtreeNamesSnapshot,
+  restoreDeletedDeckSubtreeSnapshot,
+  snapshotDeckSubtreeForDeletion,
   unburyDeckSubtree,
+  undoCreateDecksSafely,
 } from '../lib/db'
 import {
   fetchDeckPresets,
@@ -359,15 +365,57 @@ export function DecksPage({
     setCreating(true)
     try {
       const result = await createDeck(userId, trimmed)
+      const createdDeckIds = [result.deck.id, ...result.createdAncestorIds]
+      pushUndo({
+        label: 'Create Deck',
+        deckId: result.deck.id,
+        undo: async () => {
+          await undoCreateDecksSafely(userId, createdDeckIds)
+        },
+      })
       setNewDeckName('')
       setShowNewDeckForm(false)
       await onRefreshDecks()
-      onNotify(`Deck "${result.deck.name}" created`)
+      onNotify(`Deck "${result.deck.name}" created`, 'success', {
+        canUndo: true,
+      })
     } catch (err: unknown) {
       setError(formatFriendlyError(err, 'Unable to create deck.'))
     } finally {
       setCreating(false)
     }
+  }
+
+  async function renameSubtreeWithUndo(
+    targetNode: DeckTreeNode,
+    nextFullName: string,
+    undoLabel: 'Rename Deck' | 'Move Deck',
+  ) {
+    const previousDeckIdSet = new Set(decks.map((d) => d.id))
+    const subtreeIdSet = new Set(getSubtreeDeckIds(targetNode.deck, decks))
+    const subtreeSnapshots = decks
+      .filter((d) => subtreeIdSet.has(d.id))
+      .map((d) => ({ id: d.id, name: d.name }))
+
+    const res = await renameDeckSubtree(targetNode.id, nextFullName)
+    if (res.renamed_count > 0) {
+      const afterIds = await fetchUserDeckIds(userId)
+      const autoCreatedParentIds = afterIds.filter(
+        (id) => !previousDeckIdSet.has(id),
+      )
+      pushUndo({
+        label: undoLabel,
+        deckId: targetNode.id,
+        undo: async () => {
+          await restoreDeckSubtreeNamesSnapshot(
+            userId,
+            subtreeSnapshots,
+            autoCreatedParentIds,
+          )
+        },
+      })
+    }
+    return res
   }
 
   async function handleSubmitRename(event: FormEvent<HTMLFormElement>) {
@@ -383,14 +431,19 @@ export function DecksPage({
 
     setRenaming(true)
     try {
-      const res = await renameDeckSubtree(renamingNode.id, trimmed)
-      clearUndo()
+      const res = await renameSubtreeWithUndo(
+        renamingNode,
+        trimmed,
+        'Rename Deck',
+      )
       setRenamingNode(null)
       await onRefreshDecks()
       onNotify(
         res.renamed_count > 1
           ? `Renamed to "${res.new_name}" (+ ${res.renamed_count - 1} subdecks)`
           : `Renamed to "${res.new_name}"`,
+        'success',
+        res.renamed_count > 0 ? { canUndo: true } : undefined,
       )
     } catch (err: unknown) {
       setError(formatFriendlyError(err, 'Unable to rename deck.'))
@@ -418,14 +471,19 @@ export function DecksPage({
 
     setMoving(true)
     try {
-      const res = await renameDeckSubtree(movingNode.id, nextFullName)
-      clearUndo()
+      const res = await renameSubtreeWithUndo(
+        movingNode,
+        nextFullName,
+        'Move Deck',
+      )
       setMovingNode(null)
       await onRefreshDecks()
       onNotify(
         targetParent
           ? `Moved "${movingNode.leafName}" under "${targetParent.name}"`
           : `Moved "${res.new_name}" to top level`,
+        'success',
+        res.renamed_count > 0 ? { canUndo: true } : undefined,
       )
     } catch (err: unknown) {
       setError(formatFriendlyError(err, 'Unable to move deck.'))
@@ -472,8 +530,23 @@ export function DecksPage({
     try {
       const subtreeIds = getSubtreeDeckIds(deletingNode.deck, decks)
       const deletedName = deletingNode.fullName
+      const snapResult = await snapshotDeckSubtreeForDeletion(
+        userId,
+        subtreeIds,
+        DELETE_DECK_UNDO_CARD_CAP,
+      )
       await deleteDeckSubtree(userId, subtreeIds)
-      clearUndo()
+      if (snapResult.exceedsCap) {
+        clearUndo()
+      } else {
+        pushUndo({
+          label: 'Delete Deck',
+          deckId: deletingNode.id,
+          undo: async () => {
+            await restoreDeletedDeckSubtreeSnapshot(userId, snapResult.snapshot)
+          },
+        })
+      }
       setDeletingNode(null)
       await onRefreshDecks()
       onNotify(
@@ -481,6 +554,7 @@ export function DecksPage({
           ? `Deleted "${deletedName}" and ${subtreeIds.length - 1} subdecks`
           : `Deleted "${deletedName}"`,
         'info',
+        snapResult.exceedsCap ? undefined : { canUndo: true },
       )
     } catch (err: unknown) {
       setError(formatFriendlyError(err, 'Unable to delete deck.'))
@@ -558,13 +632,20 @@ export function DecksPage({
     setError(null)
     setDropping(true)
     try {
-      await renameDeckSubtree(dragged.id, nextFullName)
-      clearUndo()
+      const res = await renameSubtreeWithUndo(
+        dragged,
+        nextFullName,
+        'Move Deck',
+      )
       if (collapsedIds.has(targetNode.id)) {
         toggleCollapse(targetNode.id)
       }
       await onRefreshDecks()
-      onNotify(`Moved "${dragged.leafName}" under "${targetNode.fullName}"`)
+      onNotify(
+        `Moved "${dragged.leafName}" under "${targetNode.fullName}"`,
+        'success',
+        res.renamed_count > 0 ? { canUndo: true } : undefined,
+      )
     } catch (err: unknown) {
       setError(formatFriendlyError(err, 'Unable to move deck.'))
     } finally {
@@ -585,10 +666,17 @@ export function DecksPage({
     setError(null)
     setDropping(true)
     try {
-      await renameDeckSubtree(dragged.id, dragged.leafName)
-      clearUndo()
+      const res = await renameSubtreeWithUndo(
+        dragged,
+        dragged.leafName,
+        'Move Deck',
+      )
       await onRefreshDecks()
-      onNotify(`Moved "${dragged.leafName}" to top level`)
+      onNotify(
+        `Moved "${dragged.leafName}" to top level`,
+        'success',
+        res.renamed_count > 0 ? { canUndo: true } : undefined,
+      )
     } catch (err: unknown) {
       setError(formatFriendlyError(err, 'Unable to move deck to top level.'))
     } finally {
