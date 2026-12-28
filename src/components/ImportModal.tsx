@@ -169,6 +169,33 @@ function reconcileManualMapping(
   return nextMapping
 }
 
+function formatImportToast(summary: ImportNotesResult): string {
+  const pluralNote = (n: number) => `${n} ${n === 1 ? 'note' : 'notes'}`
+  const parts: string[] = []
+
+  if (summary.added > 0) {
+    parts.push(`Imported ${pluralNote(summary.added)}`)
+  }
+  if (summary.updated > 0) {
+    parts.push(
+      summary.added > 0
+        ? `${summary.updated} updated`
+        : `Updated ${pluralNote(summary.updated)}`,
+    )
+  }
+  if (summary.skipped > 0) {
+    parts.push(`${summary.skipped} skipped`)
+  }
+
+  if (parts.length === 0) {
+    return 'No notes imported'
+  }
+  if (summary.added === 0 && summary.updated === 0 && summary.skipped > 0) {
+    return `No notes imported (${summary.skipped} skipped)`
+  }
+  return parts.join(', ')
+}
+
 function toPlainPreview(raw: string): string {
   const stripped = DOMPurify.sanitize(raw, { ALLOWED_TAGS: [] })
   const text = stripped.replace(/\s+/g, ' ').trim()
@@ -206,7 +233,6 @@ export function ImportModal({
 
   const [importing, setImporting] = useState(false)
   const [error, setError] = useState<string | null>(null)
-  const [result, setResult] = useState<ImportNotesResult | null>(null)
 
   const pasteOverridesRef = useRef<ManualOverrides>(createInitialOverrides())
   const lastAppliedPasteRef = useRef<string>('')
@@ -268,7 +294,6 @@ export function ImportModal({
   const applyPastedText = useCallback((text: string, isFreshPaste: boolean) => {
     lastAppliedPasteRef.current = text
     setDebouncedPastedText(text)
-    setResult(null)
 
     if (text.trim().length === 0) {
       pasteOverridesRef.current = createInitialOverrides()
@@ -370,7 +395,6 @@ export function ImportModal({
     setInputSource(nextSource)
     saveImportSource(nextSource)
     setError(null)
-    setResult(null)
   }
 
   async function handleFileChange(event: ChangeEvent<HTMLInputElement>) {
@@ -379,7 +403,6 @@ export function ImportModal({
     if (!file) return
 
     setError(null)
-    setResult(null)
 
     try {
       const text = await file.text()
@@ -445,7 +468,6 @@ export function ImportModal({
   async function handlePasteFromClipboard() {
     if (importing || readingClipboard) return
     setError(null)
-    setResult(null)
 
     if (!navigator.clipboard?.readText) {
       setError(
@@ -490,7 +512,6 @@ export function ImportModal({
   function handleClearPaste() {
     if (importing) return
     setError(null)
-    setResult(null)
     setPastedText('')
     applyPastedText('', true)
     textareaRef.current?.focus()
@@ -499,14 +520,12 @@ export function ImportModal({
   function handleDeckChange(nextDeckId: string) {
     setSelectedDeckId(nextDeckId)
     pasteOverridesRef.current.deck = true
-    setResult(null)
   }
 
   function handleNoteTypeChange(nextNoteTypeId: string) {
     setSelectedNoteTypeId(nextNoteTypeId)
     pasteOverridesRef.current.noteType = true
     pasteOverridesRef.current.columnMapping = false
-    setResult(null)
 
     const nextNt = noteTypes.find((nt) => nt.id === nextNoteTypeId) ?? null
     setFileState((prev) => {
@@ -528,8 +547,6 @@ export function ImportModal({
   }
 
   function handleSeparatorChange(nextSep: SeparatorId) {
-    setResult(null)
-
     const updateSource = (prev: SourceParseState): SourceParseState => {
       if (prev.rawText === null) {
         return { ...prev, separator: nextSep }
@@ -552,7 +569,6 @@ export function ImportModal({
   }
 
   function handleAllowHtmlChange(nextAllowHtml: boolean) {
-    setResult(null)
     if (inputSource === 'file') {
       setFileState((prev) => ({ ...prev, allowHtml: nextAllowHtml }))
     } else {
@@ -562,7 +578,6 @@ export function ImportModal({
   }
 
   function handleColumnMappingChange(colIdx: number, fieldName: string) {
-    setResult(null)
     if (inputSource === 'file') {
       setFileState((prev) => ({
         ...prev,
@@ -580,7 +595,6 @@ export function ImportModal({
   async function handleRunImport() {
     if (!parsed || !selectedNoteType || isPasteParsing) return
     setError(null)
-    setResult(null)
 
     if (!effectiveDeckId) {
       setError('Create and select a Target Deck before importing.')
@@ -631,14 +645,11 @@ export function ImportModal({
         allDecks: decks,
       })
 
-      setResult(summary)
-      await onImported()
-      onNotify(
-        `Imported: ${summary.added} added · ${summary.updated} updated · ${summary.skipped} skipped`,
-      )
+      onNotify(formatImportToast(summary))
+      onClose()
+      void onImported()
     } catch (err: unknown) {
       setError(formatFriendlyError(err, 'Unable to complete import.'))
-    } finally {
       setImporting(false)
     }
   }
@@ -832,7 +843,6 @@ export function ImportModal({
                     onChange={(event) => {
                       setPastedText(event.target.value)
                       setError(null)
-                      setResult(null)
                     }}
                     className="min-h-[160px] w-full resize-none rounded-md border border-border bg-surface p-3 font-mono text-sm leading-relaxed text-text placeholder:text-text-muted/70 focus:border-accent focus:outline-none disabled:opacity-60 sm:min-h-[200px] sm:resize-y"
                   />
@@ -921,7 +931,6 @@ export function ImportModal({
                           value={duplicatePolicy}
                           onChange={(e) => {
                             setDuplicatePolicy(e.target.value as DuplicatePolicy)
-                            setResult(null)
                           }}
                           className="min-h-[44px] w-full rounded-md border border-border bg-surface px-2.5 text-sm text-text focus:border-accent focus:outline-none sm:min-h-[40px]"
                         >
@@ -1063,31 +1072,13 @@ export function ImportModal({
                   {error}
                 </div>
               )}
-
-              {result && (
-                <div
-                  role="status"
-                  className="rounded-md border border-rating-good/40 bg-rating-good/5 px-3.5 py-2.5 text-sm font-medium text-rating-good"
-                >
-                  Added: {result.added} · Updated: {result.updated} · Skipped:{' '}
-                  {result.skipped}
-                </div>
-              )}
             </>
           )}
         </div>
 
         {/* Modal footer */}
-        <div className="flex shrink-0 flex-wrap items-center justify-end gap-2 border-t border-border bg-surface-subtle/30 px-3.5 py-3 sm:px-5">
-          <button
-            type="button"
-            disabled={importing}
-            onClick={onClose}
-            className="min-h-[44px] rounded-md border border-border bg-surface px-4 text-sm font-medium text-text-muted transition-colors hover:bg-surface-subtle hover:text-text disabled:opacity-50 sm:min-h-[38px]"
-          >
-            {result ? 'Done' : 'Cancel'}
-          </button>
-          {decks.length > 0 && (
+        {decks.length > 0 && (
+          <div className="flex shrink-0 items-center justify-end border-t border-border bg-surface-subtle/30 px-3.5 py-3 sm:px-5">
             <button
               type="button"
               disabled={
@@ -1106,8 +1097,8 @@ export function ImportModal({
                   ? 'Parsing…'
                   : `Import ${parsed?.rows.length ?? 0} Rows`}
             </button>
-          )}
-        </div>
+          </div>
+        )}
       </div>
     </div>
   )
