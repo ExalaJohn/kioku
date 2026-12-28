@@ -1,0 +1,471 @@
+import { State } from 'ts-fsrs'
+import {
+  FSRS7_DEFAULT_WEIGHTS,
+  FSRS7_MODEL_BOUNDS,
+  FSRS7Algorithm,
+} from 'ts-fsrs/models/fsrs-7'
+import {
+  applyEasyDaysPostPass,
+  hydrateFsrsCard,
+  parseStepsForTsFsrs,
+} from './fsrs'
+import { supabase } from './supabase'
+import type {
+  Deck,
+  DeckPresetValues,
+  EasyDaysMap,
+  KiokuFsrsCard,
+} from '../types/kioku'
+
+const MS_PER_DAY = 86_400_000
+const FETCH_PAGE_SIZE = 1000
+const UPDATE_BATCH_SIZE = 100
+const DECK_IN_BATCH_THRESHOLD = 150
+
+export interface FsrsOptimizeHealthMetrics {
+  logLoss: number
+  rmse: number
+}
+
+export interface FsrsOptimizeHealthResult {
+  /** Out-of-sample cross-validation metrics from `evaluateWithTimeSeriesSplits`. */
+  timeSeriesCv: FsrsOptimizeHealthMetrics
+  /** Direct evaluation of Default vs Optimized FSRS-7 weight vectors via `FSRSBinding.evaluate`. */
+  comparison: {
+    defaultMetrics: FsrsOptimizeHealthMetrics
+    optimizedMetrics: FsrsOptimizeHealthMetrics
+  }
+}
+
+export type FsrsOptimizeResponse =
+  | {
+      status: 'ok'
+      parameters: number[]
+      reviewCount: number
+      itemCount: number
+      health: FsrsOptimizeHealthResult | null
+    }
+  | {
+      status: 'insufficient_data'
+      reviewCount: number
+      itemCount: number
+      message: string
+    }
+
+export interface OptimizePresetApiInput {
+  presetId: string
+  searchFilter?: string
+  checkHealth?: boolean
+  relearningSteps?: string
+  nextDayStartsAt?: number
+}
+
+export function formatOptimizedWeights(weights: readonly number[]): string {
+  return weights.map((w) => w.toFixed(4)).join(', ')
+}
+
+export function roundWeightsTo4Decimals(weights: readonly number[]): number[] {
+  return weights.map((w) => Number(w.toFixed(4)))
+}
+
+function getBrowserTimezone(): string {
+  try {
+    const tz = Intl.DateTimeFormat().resolvedOptions().timeZone
+    return tz && tz.trim().length > 0 ? tz : 'UTC'
+  } catch {
+    return 'UTC'
+  }
+}
+
+/**
+ * Calls `POST /api/fsrs/optimize` authenticated with the current Supabase session
+ * Bearer token so the serverless optimizer runs strictly under the user's RLS scope.
+ */
+export async function optimizePresetViaApi(
+  input: OptimizePresetApiInput,
+): Promise<FsrsOptimizeResponse> {
+  const { data: sessionData, error: sessionErr } =
+    await supabase.auth.getSession()
+  const accessToken = sessionData.session?.access_token
+  if (sessionErr || !accessToken) {
+    throw new Error('You must be signed in to optimize FSRS parameters.')
+  }
+
+  const numRelearningSteps =
+    typeof input.relearningSteps === 'string'
+      ? parseStepsForTsFsrs(input.relearningSteps).length
+      : undefined
+
+  const response = await fetch('/api/fsrs/optimize', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${accessToken}`,
+    },
+    body: JSON.stringify({
+      presetId: input.presetId,
+      searchFilter: input.searchFilter ?? '',
+      checkHealth: input.checkHealth ?? true,
+      timezone: getBrowserTimezone(),
+      nextDayStartsAt: input.nextDayStartsAt ?? 4,
+      ...(numRelearningSteps !== undefined ? { numRelearningSteps } : {}),
+    }),
+  })
+
+  let parsedBody: unknown = null
+  try {
+    parsedBody = await response.json()
+  } catch {
+    parsedBody = null
+  }
+
+  if (!response.ok) {
+    const errMsg =
+      typeof parsedBody === 'object' &&
+      parsedBody !== null &&
+      'error' in parsedBody &&
+      typeof (parsedBody as Record<string, unknown>).error === 'string'
+        ? String((parsedBody as Record<string, unknown>).error)
+        : `Optimizer request failed (HTTP ${response.status}).`
+    throw new Error(errMsg)
+  }
+
+  if (typeof parsedBody !== 'object' || parsedBody === null) {
+    throw new Error('Unexpected empty response from FSRS optimizer.')
+  }
+
+  const rec = parsedBody as Record<string, unknown>
+  if (rec.status === 'insufficient_data') {
+    return {
+      status: 'insufficient_data',
+      reviewCount: Number(rec.reviewCount) || 0,
+      itemCount: Number(rec.itemCount) || 0,
+      message:
+        typeof rec.message === 'string'
+          ? rec.message
+          : 'Not enough review history to optimize FSRS parameters.',
+    }
+  }
+
+  if (
+    rec.status === 'ok' &&
+    Array.isArray(rec.parameters) &&
+    rec.parameters.length === FSRS7_DEFAULT_WEIGHTS.length &&
+    rec.parameters.every((v) => typeof v === 'number' && Number.isFinite(v))
+  ) {
+    const rawHealth =
+      typeof rec.health === 'object' && rec.health !== null
+        ? (rec.health as FsrsOptimizeHealthResult)
+        : null
+    return {
+      status: 'ok',
+      parameters: rec.parameters as number[],
+      reviewCount: Number(rec.reviewCount) || 0,
+      itemCount: Number(rec.itemCount) || 0,
+      health: rawHealth,
+    }
+  }
+
+  throw new Error('Invalid payload returned from FSRS optimizer.')
+}
+
+export interface RescheduleProgress {
+  phase: 'loading' | 'updating'
+  processed: number
+  total: number
+  rescheduled: number
+}
+
+export interface RescheduleCardsInput {
+  userId: string
+  affectedDecks: ReadonlyArray<
+    Pick<Deck, 'id' | 'name' | 'desired_retention_override'>
+  >
+  presetValues: Pick<
+    DeckPresetValues,
+    'desired_retention' | 'fsrs_params' | 'max_interval' | 'easy_days'
+  >
+  onProgress?: (progress: RescheduleProgress) => void
+}
+
+export interface RescheduleCardsResult {
+  scannedReviewCards: number
+  rescheduledCount: number
+}
+
+function areWeightsEqual(
+  a: readonly number[] | null,
+  b: readonly number[] | null,
+): boolean {
+  if (a === null && b === null) return true
+  if (a === null || b === null) return false
+  if (a.length !== b.length) return false
+  for (let i = 0; i < a.length; i += 1) {
+    if (Math.abs(a[i] - b[i]) > 1e-9) return false
+  }
+  return true
+}
+
+function areEasyDaysEqual(a: EasyDaysMap, b: EasyDaysMap): boolean {
+  return (
+    a.mon === b.mon &&
+    a.tue === b.tue &&
+    a.wed === b.wed &&
+    a.thu === b.thu &&
+    a.fri === b.fri &&
+    a.sat === b.sat &&
+    a.sun === b.sun
+  )
+}
+
+/**
+ * Checks whether any scheduling parameter changed between baseline and saved
+ * values, distinguishing preset-wide changes from a `This deck`-only retention change.
+ */
+export function detectSchedulingChanges(input: {
+  prevPresetId: string
+  nextPresetId: string
+  prevPresetValues: Pick<
+    DeckPresetValues,
+    'desired_retention' | 'fsrs_params' | 'max_interval' | 'easy_days'
+  >
+  nextPresetValues: Pick<
+    DeckPresetValues,
+    'desired_retention' | 'fsrs_params' | 'max_interval' | 'easy_days'
+  >
+  prevDeckRetentionOverride: number | null
+  nextDeckRetentionOverride: number | null
+  applyToAllSubdecks: boolean
+}): {
+  anyChanged: boolean
+  presetSchedulingChanged: boolean
+  deckRetentionChanged: boolean
+} {
+  const presetSchedulingChanged =
+    input.prevPresetId !== input.nextPresetId ||
+    input.applyToAllSubdecks ||
+    Math.abs(
+      input.prevPresetValues.desired_retention -
+        input.nextPresetValues.desired_retention,
+    ) > 1e-9 ||
+    !areWeightsEqual(
+      input.prevPresetValues.fsrs_params,
+      input.nextPresetValues.fsrs_params,
+    ) ||
+    input.prevPresetValues.max_interval !==
+      input.nextPresetValues.max_interval ||
+    !areEasyDaysEqual(
+      input.prevPresetValues.easy_days,
+      input.nextPresetValues.easy_days,
+    )
+
+  const deckRetentionChanged =
+    input.prevDeckRetentionOverride !== input.nextDeckRetentionOverride
+
+  return {
+    anyChanged: presetSchedulingChanged || deckRetentionChanged,
+    presetSchedulingChanged,
+    deckRetentionChanged,
+  }
+}
+
+/**
+ * Recomputes next interval and `due` date from `lastReviewAt` for all
+ * Review-state (non-new, non-suspended, non-intraday-learning) cards in the
+ * affected deck(s) using their existing FSRS-7 memory state (`stability`,
+ * `stabilityFast`, `difficulty`) without altering memory state or inserting
+ * any `revlog` rows.
+ */
+export async function rescheduleReviewCardsForDecks(
+  input: RescheduleCardsInput,
+): Promise<RescheduleCardsResult> {
+  if (input.affectedDecks.length === 0) {
+    return { scannedReviewCards: 0, rescheduledCount: 0 }
+  }
+
+  const deckById = new Map(input.affectedDecks.map((d) => [d.id, d]))
+  const deckIds = Array.from(deckById.keys())
+  const useDeckInFilter = deckIds.length <= DECK_IN_BATCH_THRESHOLD
+
+  const weights =
+    input.presetValues.fsrs_params &&
+    input.presetValues.fsrs_params.length === FSRS7_DEFAULT_WEIGHTS.length &&
+    input.presetValues.fsrs_params.every((w) => Number.isFinite(w))
+      ? [...input.presetValues.fsrs_params]
+      : [...FSRS7_DEFAULT_WEIGHTS]
+
+  const maxInterval = Math.max(
+    1,
+    Math.min(36500, Math.round(input.presetValues.max_interval)),
+  )
+  const algorithm = new FSRS7Algorithm(weights, FSRS7_MODEL_BOUNDS)
+
+  const rawRowsToUpdate: Array<Record<string, unknown>> = []
+  let scannedReviewCards = 0
+  let offset = 0
+  const nowIso = new Date().toISOString()
+
+  input.onProgress?.({
+    phase: 'loading',
+    processed: 0,
+    total: 0,
+    rescheduled: 0,
+  })
+
+  while (true) {
+    let query = supabase
+      .from('cards')
+      .select('*')
+      .eq('user_id', input.userId)
+      .eq('suspended', false)
+      .order('id', { ascending: true })
+
+    if (useDeckInFilter) {
+      query = query.in('deck_id', deckIds)
+    }
+
+    const { data, error } = await query.range(
+      offset,
+      offset + FETCH_PAGE_SIZE - 1,
+    )
+
+    if (error) {
+      throw new Error(error.message)
+    }
+
+    const batch = (data ?? []) as Array<Record<string, unknown>>
+
+    for (const row of batch) {
+      const deckId = typeof row.deck_id === 'string' ? row.deck_id : ''
+      const deck = deckById.get(deckId)
+      if (!deck) continue
+
+      let fsrsCard: KiokuFsrsCard
+      try {
+        fsrsCard = hydrateFsrsCard(row.fsrs_state)
+      } catch {
+        continue
+      }
+
+      // Only reschedule Review-state cards (exclude New, Learning, Relearning)
+      if (fsrsCard.state !== State.Review || !fsrsCard.lastReviewAt) {
+        continue
+      }
+      if (
+        !Number.isFinite(fsrsCard.stability) ||
+        fsrsCard.stability <= 0 ||
+        !Number.isFinite(fsrsCard.difficulty)
+      ) {
+        continue
+      }
+
+      scannedReviewCards += 1
+
+      const effectiveRetention = Math.min(
+        0.99,
+        Math.max(
+          0.7,
+          deck.desired_retention_override ??
+            input.presetValues.desired_retention,
+        ),
+      )
+
+      const stabilityFast =
+        typeof fsrsCard.stabilityFast === 'number' &&
+        Number.isFinite(fsrsCard.stabilityFast) &&
+        fsrsCard.stabilityFast > 0
+          ? fsrsCard.stabilityFast
+          : fsrsCard.stability
+
+      const rawInterval = algorithm.next_interval(
+        {
+          stability: fsrsCard.stability,
+          stabilityFast,
+          difficulty: fsrsCard.difficulty,
+        },
+        effectiveRetention,
+      )
+
+      if (!Number.isFinite(rawInterval)) continue
+
+      const baseDays = Math.max(
+        1,
+        Math.min(maxInterval, Math.round(rawInterval)),
+      )
+      const baseDueAt = new Date(
+        fsrsCard.lastReviewAt.getTime() + baseDays * MS_PER_DAY,
+      )
+
+      // Apply Easy Days post-pass without mutating stability/difficulty/reps/lapses
+      const candidateCard: KiokuFsrsCard = {
+        ...fsrsCard,
+        dueAt: baseDueAt,
+        scheduledDays: baseDays,
+      }
+      const adjustedCard = applyEasyDaysPostPass(
+        candidateCard,
+        fsrsCard.lastReviewAt,
+        input.presetValues.easy_days,
+        maxInterval,
+      )
+
+      const nextDueIso = adjustedCard.dueAt.toISOString()
+      const prevDueIso =
+        typeof row.due === 'string' ? row.due : fsrsCard.dueAt.toISOString()
+
+      const dueChanged =
+        Math.abs(adjustedCard.dueAt.getTime() - Date.parse(prevDueIso)) >=
+        60_000
+      const intervalChanged =
+        adjustedCard.scheduledDays !== fsrsCard.scheduledDays
+
+      if (!dueChanged && !intervalChanged) {
+        continue
+      }
+
+      rawRowsToUpdate.push({
+        ...row,
+        due: nextDueIso,
+        fsrs_state: adjustedCard,
+        updated_at: nowIso,
+      })
+    }
+
+    input.onProgress?.({
+      phase: 'loading',
+      processed: scannedReviewCards,
+      total: rawRowsToUpdate.length,
+      rescheduled: 0,
+    })
+
+    if (batch.length < FETCH_PAGE_SIZE) break
+    offset += FETCH_PAGE_SIZE
+  }
+
+  let rescheduledCount = 0
+  const totalToUpdate = rawRowsToUpdate.length
+
+  for (let i = 0; i < totalToUpdate; i += UPDATE_BATCH_SIZE) {
+    const chunk = rawRowsToUpdate.slice(i, i + UPDATE_BATCH_SIZE)
+    const { error } = await supabase
+      .from('cards')
+      .upsert(chunk, { onConflict: 'id' })
+
+    if (error) {
+      throw new Error(error.message)
+    }
+
+    rescheduledCount += chunk.length
+    input.onProgress?.({
+      phase: 'updating',
+      processed: rescheduledCount,
+      total: totalToUpdate,
+      rescheduled: rescheduledCount,
+    })
+  }
+
+  return {
+    scannedReviewCards,
+    rescheduledCount,
+  }
+}

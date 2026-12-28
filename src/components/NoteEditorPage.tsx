@@ -5,7 +5,12 @@ import {
   useState,
   type FormEvent,
 } from 'react'
-import { createNoteWithCard, updateNoteAndCardDeck } from '../lib/db'
+import { computeExpectedCardOrds } from '../lib/ankiTemplates'
+import { createNoteWithCards, updateNoteAndSyncCards } from '../lib/db'
+import {
+  formatHierarchicalDeckOptionLabel,
+  getHierarchicalDeckOptions,
+} from '../lib/deckTree'
 import { DriveReauthError } from '../lib/driveBackup'
 import { formatFriendlyError } from '../lib/errors'
 import {
@@ -92,7 +97,7 @@ export function NoteEditorPage({
     () => editingTarget?.noteTypeId ?? lastNoteTypeId ?? noteTypes[0]?.id ?? '',
   )
   const [selectedDeckId, setSelectedDeckId] = useState<string>(
-    () => editingTarget?.deckId ?? lastDeckId ?? decks[0]?.id ?? '',
+    () => lastDeckId ?? decks[0]?.id ?? '',
   )
   const [fieldValues, setFieldValues] = useState<Record<string, string>>(
     () => (editingTarget ? { ...editingTarget.fields } : {}),
@@ -415,7 +420,7 @@ export function NoteEditorPage({
       return
     }
 
-    if (!effectiveDeckId) {
+    if (!isEditing && !effectiveDeckId) {
       setError('Create and select a Deck before saving a note.')
       return
     }
@@ -435,34 +440,73 @@ export function NoteEditorPage({
       return
     }
 
+    if (!isEditing) {
+      const expectedOrds = computeExpectedCardOrds(selectedNoteType, fieldsPayload)
+      if (expectedOrds.length === 0) {
+        setError(
+          selectedNoteType.kind === 'cloze'
+            ? 'No cloze 1 found on note. Wrap text like {{c1::answer}} or {{c1::answer::hint}}.'
+            : 'Front template is empty — no cards would be generated.',
+        )
+        return
+      }
+    }
+
     setSaving(true)
     try {
       // Auto-ingest any missing local media tags before saving the note
       await runAutoIngest(Object.values(fieldsPayload))
 
       if (editingTarget) {
-        await updateNoteAndCardDeck({
+        const res = await updateNoteAndSyncCards({
           userId,
           noteId: editingTarget.noteId,
-          cardId: editingTarget.cardId,
-          noteTypeId: selectedNoteType.id,
-          deckId: effectiveDeckId,
+          noteType: selectedNoteType,
           fields: fieldsPayload,
+          tags: editingTarget.tags,
+          allDecks: decks,
         })
         await onSaved()
-        onNotify('Note updated')
+        if (res.emptyCardCount > 0 && res.addedCount > 0) {
+          onNotify(
+            `Note updated · +${res.addedCount} new ${res.addedCount === 1 ? 'card' : 'cards'} · ${res.emptyCardCount} empty ${res.emptyCardCount === 1 ? 'card' : 'cards'} (open Browse → Empty Cards to clean up)`,
+            'info',
+          )
+        } else if (res.emptyCardCount > 0) {
+          onNotify(
+            `Note updated · ${res.emptyCardCount} empty ${res.emptyCardCount === 1 ? 'card' : 'cards'} left (open Browse → Empty Cards to clean up)`,
+            'info',
+          )
+        } else if (res.addedCount > 0) {
+          const overrideSuffix =
+            res.overriddenDeckNames.length > 0
+              ? ` (override → ${res.overriddenDeckNames.join(', ')})`
+              : ''
+          onNotify(
+            `Note updated · Generated ${res.addedCount} new ${res.addedCount === 1 ? 'card' : 'cards'}${overrideSuffix}`,
+          )
+        } else {
+          onNotify('Note updated')
+        }
         onCancelEdit()
       } else {
-        await createNoteWithCard({
+        const res = await createNoteWithCards({
           userId,
-          noteTypeId: selectedNoteType.id,
+          noteType: selectedNoteType,
           deckId: effectiveDeckId,
           fields: fieldsPayload,
+          tags: [],
+          allDecks: decks,
         })
         onRememberSelection(selectedNoteType.id, effectiveDeckId)
         setFieldValues({})
         setResetKey((prev) => prev + 1)
-        onNotify('Note saved')
+        const cardWord = res.createdCount === 1 ? 'card' : 'cards'
+        const overrideSuffix =
+          res.overriddenDeckNames.length > 0
+            ? ` (override → ${res.overriddenDeckNames.join(', ')})`
+            : ''
+        onNotify(`Note saved · ${res.createdCount} ${cardWord} created${overrideSuffix}`)
         await onSaved()
       }
     } catch (err: unknown) {
@@ -529,50 +573,88 @@ export function NoteEditorPage({
       </div>
 
       <form onSubmit={handleSubmit} className="space-y-4">
-        {/* Side-by-side Note Type + Deck bar */}
-        <div className="grid grid-cols-2 gap-3 rounded-md border border-border bg-surface p-3.5">
-          <div className="min-w-0">
-            <label
-              htmlFor="note-type-select"
-              className="mb-1.5 block text-[11px] font-medium tracking-wide text-text-muted uppercase"
-            >
-              Note Type
-            </label>
-            <select
-              id="note-type-select"
-              value={effectiveNoteTypeId}
-              onChange={(e) => handleNoteTypeChange(e.target.value)}
-              className="min-h-[44px] w-full truncate rounded-md border border-border bg-bg px-2.5 text-sm text-text focus:border-accent focus:outline-none sm:min-h-[38px] sm:px-3"
-            >
-              {noteTypes.map((nt) => (
-                <option key={nt.id} value={nt.id}>
-                  {nt.name}
-                </option>
-              ))}
-            </select>
+        {/* Top Control Bar: Add Note shows Note Type + Deck; Edit Note hides Deck (Anki parity) */}
+        {isEditing ? (
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-border bg-surface px-3.5 py-3">
+            <div>
+              <span className="block text-[11px] font-medium tracking-wide text-text-muted uppercase">
+                Note Type
+              </span>
+              <span className="text-sm font-medium text-text">
+                {selectedNoteType?.name ?? 'Unknown Type'}
+              </span>
+            </div>
+            <p className="text-xs text-text-muted">
+              Card decks are managed per card in Browse → Change Deck.
+            </p>
           </div>
+        ) : (
+          <div className="space-y-2.5 rounded-md border border-border bg-surface p-3.5">
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <div className="min-w-0">
+                <label
+                  htmlFor="note-type-select"
+                  className="mb-1.5 block text-[11px] font-medium tracking-wide text-text-muted uppercase"
+                >
+                  Note Type
+                </label>
+                <select
+                  id="note-type-select"
+                  value={effectiveNoteTypeId}
+                  onChange={(e) => handleNoteTypeChange(e.target.value)}
+                  className="min-h-[44px] w-full truncate rounded-md border border-border bg-bg px-2.5 text-sm text-text focus:border-accent focus:outline-none sm:min-h-[38px] sm:px-3"
+                >
+                  {noteTypes.map((nt) => (
+                    <option key={nt.id} value={nt.id}>
+                      {nt.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
 
-          <div className="min-w-0">
-            <label
-              htmlFor="deck-select"
-              className="mb-1.5 block text-[11px] font-medium tracking-wide text-text-muted uppercase"
-            >
-              Deck
-            </label>
-            <select
-              id="deck-select"
-              value={effectiveDeckId}
-              onChange={(e) => handleDeckChange(e.target.value)}
-              className="min-h-[44px] w-full truncate rounded-md border border-border bg-bg px-2.5 text-sm text-text focus:border-accent focus:outline-none sm:min-h-[38px] sm:px-3"
-            >
-              {decks.map((deck) => (
-                <option key={deck.id} value={deck.id}>
-                  {deck.name}
-                </option>
-              ))}
-            </select>
+              <div className="min-w-0">
+                <label
+                  htmlFor="deck-select"
+                  className="mb-1.5 block text-[11px] font-medium tracking-wide text-text-muted uppercase"
+                >
+                  Deck
+                </label>
+                <select
+                  id="deck-select"
+                  value={effectiveDeckId}
+                  onChange={(e) => handleDeckChange(e.target.value)}
+                  className="min-h-[44px] w-full truncate rounded-md border border-border bg-bg px-2.5 text-sm text-text focus:border-accent focus:outline-none sm:min-h-[38px] sm:px-3"
+                >
+                  {getHierarchicalDeckOptions(decks).map((opt) => (
+                    <option key={opt.id} value={opt.id}>
+                      {formatHierarchicalDeckOptionLabel(opt)}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </div>
+
+            {selectedNoteType &&
+              (() => {
+                const decksById = new Map(decks.map((d) => [d.id, d.name]))
+                const overrides = selectedNoteType.templates
+                  .filter(
+                    (tpl) =>
+                      tpl.deck_override_id && decksById.has(tpl.deck_override_id),
+                  )
+                  .map(
+                    (tpl) =>
+                      `${tpl.name} → ${decksById.get(tpl.deck_override_id!)}`,
+                  )
+                if (overrides.length === 0) return null
+                return (
+                  <p className="text-[11px] text-text-muted">
+                    Deck Override active: {overrides.join(' · ')}
+                  </p>
+                )
+              })()}
           </div>
-        </div>
+        )}
 
         {/* Desktop Linked Local Folders & Recent Captures Strip */}
         {localFoldersSupported && (

@@ -1,4 +1,5 @@
-import type { NoteType, UserFont } from '../types/kioku'
+import type { CardTemplate, NoteType, UserFont } from '../types/kioku'
+import { renderAnkiCardSides } from './ankiTemplates.ts'
 import { buildFontFaceCss, rewriteRelativeFontUrls } from './fontCss.ts'
 
 const THEME_PALETTES = {
@@ -7,59 +8,78 @@ const THEME_PALETTES = {
     surface: '#FCFBF8',
     surfaceSubtle: '#EDE9DF',
     text: '#1C1B18',
+    textMuted: '#6E6A61',
     border: '#DFD9CD',
     accent: '#C83E2B',
+    cloze: '#2B4C7E',
+    typeGoodBg: 'rgba(70, 115, 85, 0.22)',
+    typeBadBg: 'rgba(200, 62, 43, 0.24)',
+    typeMissedBg: '#EDE9DF',
   },
   dark: {
     colorScheme: 'dark',
     surface: '#1E1D1B',
     surfaceSubtle: '#262522',
     text: '#EDE9E0',
+    textMuted: '#9A9488',
     border: '#2F2D2A',
     accent: '#D94E3B',
+    cloze: '#749AD1',
+    typeGoodBg: 'rgba(102, 153, 119, 0.28)',
+    typeBadBg: 'rgba(223, 90, 71, 0.30)',
+    typeMissedBg: '#262522',
   },
 } as const
 
-function interpolateFields(
-  template: string,
-  fields: Record<string, string>,
-  frontSideHtml?: string,
-): string {
-  return template.replace(/\{\{\s*([^{}]+?)\s*\}\}/g, (_match, rawKey: string) => {
-    const key = rawKey.trim()
-    if (key === 'FrontSide' && frontSideHtml !== undefined) {
-      return frontSideHtml
-    }
-    if (Object.prototype.hasOwnProperty.call(fields, key)) {
-      return fields[key] ?? ''
-    }
-    return ''
-  })
+export interface RenderCardTemplateOptions {
+  ord?: number
+  tags?: readonly string[]
+  deckFullName?: string
+  cardTypeName?: string
+  typedAnswer?: string
+  overrideTemplate?: Pick<CardTemplate, 'qfmt' | 'afmt'>
 }
 
 /**
- * Replaces `{{FieldName}}` and `{{FrontSide}}` placeholders with the note's HTML fields.
+ * Renders either the Front or Back HTML for a card using the full Anki template
+ * engine (`{{Field}}`, `{{FrontSide}}`, conditionals, special fields, `{{cloze:...}}`, `{{type:...}}`).
  */
 export function renderCardTemplate(
-  noteType: Pick<NoteType, 'front_template' | 'back_template'>,
+  noteType: Pick<
+    NoteType,
+    'name' | 'kind' | 'templates' | 'fields' | 'front_template' | 'back_template'
+  >,
   fields: Record<string, string>,
   side: 'front' | 'back',
+  options?: RenderCardTemplateOptions,
 ): string {
-  const frontHtml = interpolateFields(noteType.front_template, fields)
-  if (side === 'front') {
-    return frontHtml
-  }
-  return interpolateFields(noteType.back_template, fields, frontHtml)
+  const rendered = renderAnkiCardSides(
+    {
+      noteType,
+      fields,
+      ord: options?.ord ?? 0,
+      tags: options?.tags,
+      deckFullName: options?.deckFullName,
+      cardTypeName: options?.cardTypeName,
+      typedAnswer: options?.typedAnswer,
+    },
+    options?.overrideTemplate,
+  )
+  return side === 'front' ? rendered.frontHtml : rendered.backHtml
 }
 
 export interface BuildCardDocumentParams {
-  noteType: Pick<NoteType, 'front_template' | 'back_template' | 'css'>
+  noteType: Pick<
+    NoteType,
+    'name' | 'kind' | 'templates' | 'fields' | 'front_template' | 'back_template' | 'css'
+  >
   fields: Record<string, string>
   side: 'front' | 'back'
   isDark: boolean
   frameId?: string
   userFonts?: readonly UserFont[]
   renderedHtml?: string
+  renderOptions?: RenderCardTemplateOptions
 }
 
 /**
@@ -70,6 +90,8 @@ export interface BuildCardDocumentParams {
  *   `{ type: 'kioku-inject-assets', fonts, images }` to register Drive `FontFace`s
  *   and populate `img[data-kioku-img]` elements without bloating `srcdoc`.
  * - Posts `{ type: 'kioku-play-sound', filename }` when `.kioku-sound-btn` is clicked.
+ * - Posts `{ type: 'kioku-typeans-change' | 'kioku-typeans-submit' | 'kioku-typeans-focus' | 'kioku-typeans-blur' }`
+ *   for `{{type:Field}}` inputs.
  */
 export function buildCardSrcDoc(params: BuildCardDocumentParams): string {
   const palette = params.isDark ? THEME_PALETTES.dark : THEME_PALETTES.light
@@ -77,7 +99,12 @@ export function buildCardSrcDoc(params: BuildCardDocumentParams): string {
   const bodyClass = nightClasses ? `card ${nightClasses}` : 'card'
   const renderedHtml =
     params.renderedHtml ??
-    renderCardTemplate(params.noteType, params.fields, params.side)
+    renderCardTemplate(
+      params.noteType,
+      params.fields,
+      params.side,
+      params.renderOptions,
+    )
   const fonts = params.userFonts ?? []
   const fontFaceCss = buildFontFaceCss(fonts).replace(/<\/style/gi, '<\\/style')
   const rewrittenCustomCss = rewriteRelativeFontUrls(
@@ -107,6 +134,7 @@ export function buildCardSrcDoc(params: BuildCardDocumentParams): string {
     --surface: ${palette.surface};
     --surface-subtle: ${palette.surfaceSubtle};
     --text: ${palette.text};
+    --text-muted: ${palette.textMuted};
     --border: ${palette.border};
     --accent: ${palette.accent};
   }
@@ -130,6 +158,65 @@ export function buildCardSrcDoc(params: BuildCardDocumentParams): string {
   }
   img[data-kioku-img]:not([src]) {
     opacity: 0;
+  }
+  .cloze {
+    font-weight: 700;
+    color: ${palette.cloze};
+  }
+  .kioku-typeans-wrap {
+    margin: 14px auto 4px;
+    max-width: 380px;
+  }
+  input#typeans {
+    width: 100%;
+    padding: 9px 12px;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    background: var(--surface);
+    color: var(--text);
+    font-family: inherit;
+    font-size: 16px;
+    line-height: 1.4;
+    outline: none;
+    transition: border-color 120ms ease;
+  }
+  input#typeans:focus {
+    border-color: var(--accent);
+  }
+  code#typeans.kioku-typeans-diff {
+    display: inline-block;
+    margin: 10px 0;
+    padding: 8px 14px;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    background: var(--surface);
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    font-size: 17px;
+    line-height: 1.7;
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+  .typeGood {
+    background: ${palette.typeGoodBg};
+    color: var(--text);
+    border-radius: 2px;
+    padding: 0 1px;
+  }
+  .typeBad {
+    background: ${palette.typeBadBg};
+    color: var(--text);
+    border-radius: 2px;
+    padding: 0 1px;
+  }
+  .typeMissed {
+    background: ${palette.typeMissedBg};
+    color: var(--text-muted);
+    border-radius: 2px;
+    padding: 0 1px;
+  }
+  #typearrow {
+    color: var(--text-muted);
+    font-size: 13px;
   }
   .kioku-sound-btn {
     display: inline-flex;
@@ -170,7 +257,17 @@ ${rewrittenCustomCss}
 
   window.addEventListener('message', function (event) {
     var data = event.data;
-    if (!data || data.type !== 'kioku-inject-assets') return;
+    if (!data) return;
+
+    if (data.type === 'kioku-focus-typeans') {
+      var typeInput = document.getElementById('typeans');
+      if (typeInput && typeInput.tagName === 'INPUT') {
+        try { typeInput.focus(); } catch (_err) {}
+      }
+      return;
+    }
+
+    if (data.type !== 'kioku-inject-assets') return;
 
     if (Array.isArray(data.fonts) && typeof FontFace === 'function' && document.fonts) {
       for (var i = 0; i < data.fonts.length; i += 1) {
@@ -221,7 +318,52 @@ ${rewrittenCustomCss}
     }
   });
 
+  var typeansWired = false;
+  function wireTypeAnswerInput() {
+    if (typeansWired) return;
+    var input = document.getElementById('typeans');
+    if (!input || input.tagName !== 'INPUT') return;
+    typeansWired = true;
+
+    input.addEventListener('input', function () {
+      if (window.parent) {
+        window.parent.postMessage({
+          type: 'kioku-typeans-change',
+          frameId: FRAME_ID,
+          value: input.value
+        }, '*');
+      }
+    });
+
+    input.addEventListener('keydown', function (event) {
+      if (event.key === 'Enter' && !event.shiftKey) {
+        event.preventDefault();
+        event.stopPropagation();
+        if (window.parent) {
+          window.parent.postMessage({
+            type: 'kioku-typeans-submit',
+            frameId: FRAME_ID,
+            value: input.value
+          }, '*');
+        }
+      }
+    });
+
+    input.addEventListener('focus', function () {
+      if (window.parent) {
+        window.parent.postMessage({ type: 'kioku-typeans-focus', frameId: FRAME_ID }, '*');
+      }
+    });
+
+    input.addEventListener('blur', function () {
+      if (window.parent) {
+        window.parent.postMessage({ type: 'kioku-typeans-blur', frameId: FRAME_ID }, '*');
+      }
+    });
+  }
+
   function notifyReady() {
+    wireTypeAnswerInput();
     if (window.parent) {
       window.parent.postMessage({ type: 'kioku-frame-ready', frameId: FRAME_ID }, '*');
     }

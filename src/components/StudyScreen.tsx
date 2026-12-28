@@ -6,23 +6,45 @@ import {
   useState,
   type TouchEvent,
 } from 'react'
-import { Rating, type Grade } from 'ts-fsrs'
+import { Rating, State, type Grade } from 'ts-fsrs'
+import {
+  getCardTypeName,
+  renderAnkiCardSides,
+} from '../lib/ankiTemplates'
 import {
   buildCardDocument,
   formatInterval,
   getNextFourAmLocal,
-  renderCardTemplate,
 } from '../lib/cardRenderer'
 import {
+  addTagToNote,
+  bulkSetCardsBuriedUntil,
   buryCard,
+  burySiblingCards,
   fetchDueStudyCards,
+  fetchUpcomingReviewLoadByDate,
+  removeTagFromNote,
   saveCardReview,
   suspendCard,
   undoCardReview,
 } from '../lib/db'
+import {
+  DEFAULT_AUTO_ADVANCE,
+  DEFAULT_EASY_DAYS,
+  DEFAULT_PRESET_VALUES,
+  fetchResolvedDeckContext,
+  type ResolvedDeckOptions,
+} from '../lib/deckOptions'
+import { getSubtreeDeckIds } from '../lib/deckTree'
 import { formatFriendlyError } from '../lib/errors'
 import { loadDriveFontBuffers, type DriveFontBuffer } from '../lib/fontCss'
-import { getFsrsScheduler, type KiokuScheduler } from '../lib/fsrs'
+import {
+  getFsrsScheduler,
+  getSchedulerForOptions,
+  previewCardWithOptions,
+  reviewCardWithOptions,
+  type KiokuScheduler,
+} from '../lib/fsrs'
 import {
   findMediaRecordInMap,
   getMediaBlob,
@@ -30,7 +52,12 @@ import {
   resolveCardMedia,
   resolveImageDataUrls,
 } from '../lib/mediaStore'
-import { classifyCardQueue, computeQueueCounts } from '../lib/queueCounts'
+import {
+  classifyCardQueue,
+  computeQueueCounts,
+  getStudyDayWindow,
+} from '../lib/queueCounts'
+import { buildStudyQueue, pickNextReadyCardIndex } from '../lib/studyQueue'
 import type {
   DeckWithCounts,
   StudyCard,
@@ -44,8 +71,10 @@ import { ThemeToggle } from './ThemeToggle'
 interface StudyScreenProps {
   userId: string
   deck: DeckWithCounts
+  allDecks: DeckWithCounts[]
   userFonts: UserFont[]
   isDark: boolean
+  simpleGradingMode: boolean
   onToggleTheme: () => void
   onExit: () => void
   onNotify: (text: string, tone?: 'success' | 'info') => void
@@ -62,7 +91,7 @@ const SWIPE_THRESHOLD_PX = 56
 const TAP_MAX_DISTANCE_PX = 12
 const TAP_MAX_DURATION_MS = 350
 
-const RATING_BUTTONS: ReadonlyArray<{
+const ALL_RATING_BUTTONS: ReadonlyArray<{
   command: 'rate-again' | 'rate-hard' | 'rate-good' | 'rate-easy'
   grade: Grade
   label: string
@@ -109,11 +138,53 @@ const RATING_BUTTONS: ReadonlyArray<{
   },
 ]
 
+function buildFallbackOptions(
+  deckId: string,
+  deckName: string,
+  studyDate: string,
+): ResolvedDeckOptions {
+  return {
+    ...DEFAULT_PRESET_VALUES,
+    auto_advance: { ...DEFAULT_AUTO_ADVANCE },
+    easy_days: { ...DEFAULT_EASY_DAYS },
+    deckId,
+    deckName,
+    presetId: '',
+    presetName: 'Default',
+    studyDate,
+    newLimit: DEFAULT_PRESET_VALUES.new_cards_per_day,
+    reviewLimit: DEFAULT_PRESET_VALUES.max_reviews_per_day,
+    desiredRetention: DEFAULT_PRESET_VALUES.desired_retention,
+  }
+}
+
+function formatTimerMmSs(elapsedMs: number): string {
+  const totalSec = Math.max(0, Math.floor(elapsedMs / 1000))
+  const mins = Math.floor(totalSec / 60)
+  const secs = totalSec % 60
+  return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`
+}
+
+function formatLocalDateYmd(date: Date): string {
+  const yyyy = date.getFullYear()
+  const mm = String(date.getMonth() + 1).padStart(2, '0')
+  const dd = String(date.getDate()).padStart(2, '0')
+  return `${yyyy}-${mm}-${dd}`
+}
+
+function shouldTriggerLeech(lapses: number, threshold: number): boolean {
+  if (threshold <= 0 || lapses < threshold) return false
+  if (lapses === threshold) return true
+  const step = Math.max(1, Math.floor(threshold / 2))
+  return (lapses - threshold) % step === 0
+}
+
 function computeSwipeCommand(
   dx: number,
   dy: number,
   isFlipped: boolean,
   canUndo: boolean,
+  simpleGradingMode: boolean,
 ): { command: StudyCommand; hint: SwipeHint } | null {
   const absX = Math.abs(dx)
   const absY = Math.abs(dy)
@@ -140,7 +211,7 @@ function computeSwipeCommand(
 
   if (absY >= SWIPE_THRESHOLD_PX && absY > absX * 1.25) {
     if (dy < 0) {
-      if (!isFlipped) return null
+      if (!isFlipped || simpleGradingMode) return null
       return {
         command: 'rate-easy',
         hint: {
@@ -178,6 +249,10 @@ interface ResolvedCardImagesState {
   back: Record<string, string>
 }
 
+interface ExtendedUndoSnapshot extends UndoReviewSnapshot {
+  removedSiblingCards?: StudyCard[]
+}
+
 function getNewBackSounds(
   frontSounds: readonly string[],
   backSounds: readonly string[],
@@ -208,24 +283,48 @@ function isEditableElement(target: EventTarget | null): boolean {
   )
 }
 
+function promoteReadyCard(queue: StudyCard[], now: Date): StudyCard[] {
+  const readyIdx = pickNextReadyCardIndex(queue, now)
+  if (readyIdx <= 0) return queue
+  const next = [...queue]
+  const [promoted] = next.splice(readyIdx, 1)
+  next.unshift(promoted)
+  return next
+}
+
 export function StudyScreen({
   userId,
   deck,
+  allDecks,
   userFonts,
   isDark,
+  simpleGradingMode,
   onToggleTheme,
   onExit,
   onNotify,
 }: StudyScreenProps) {
   const [queue, setQueue] = useState<StudyCard[]>([])
   const [countsAnchor, setCountsAnchor] = useState<Date>(() => new Date())
-  const [scheduler, setScheduler] = useState<KiokuScheduler | null>(null)
+  const [studyDate, setStudyDate] = useState<string>(
+    () => getStudyDayWindow().studyDate,
+  )
+  const [defaultScheduler, setDefaultScheduler] = useState<KiokuScheduler | null>(
+    null,
+  )
+  const [optionsByDeckId, setOptionsByDeckId] = useState<
+    Map<string, ResolvedDeckOptions>
+  >(() => new Map())
+  const [schedulersByDeckId, setSchedulersByDeckId] = useState<
+    Map<string, KiokuScheduler>
+  >(() => new Map())
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
 
   const [isFlipped, setIsFlipped] = useState(false)
-  const [previewIntervals, setPreviewIntervals] = useState<PreviewIntervals | null>(null)
-  const [lastUndo, setLastUndo] = useState<UndoReviewSnapshot | null>(null)
+  const [submittedTypedAnswer, setSubmittedTypedAnswer] = useState('')
+  const [previewIntervals, setPreviewIntervals] =
+    useState<PreviewIntervals | null>(null)
+  const [lastUndo, setLastUndo] = useState<ExtendedUndoSnapshot | null>(null)
   const [reviewedCount, setReviewedCount] = useState(0)
   const [busy, setBusy] = useState(false)
   const [swipeHint, setSwipeHint] = useState<SwipeHint | null>(null)
@@ -235,7 +334,13 @@ export function StudyScreen({
   const [resolvedImages, setResolvedImages] =
     useState<ResolvedCardImagesState | null>(null)
 
-  const touchStartRef = useRef<{ x: number; y: number; time: number } | null>(null)
+  // Timer & Auto Advance state
+  const [displayElapsedMs, setDisplayElapsedMs] = useState(0)
+  const [autoAdvancePaused, setAutoAdvancePaused] = useState(false)
+
+  const touchStartRef = useRef<{ x: number; y: number; time: number } | null>(
+    null,
+  )
   const lastTouchEndMsRef = useRef<number>(0)
   const frontIframeRef = useRef<HTMLIFrameElement>(null)
   const backIframeRef = useRef<HTMLIFrameElement>(null)
@@ -243,31 +348,130 @@ export function StudyScreen({
   const audioRef = useRef<HTMLAudioElement | null>(null)
   const audioObjectUrlRef = useRef<string | null>(null)
   const playRequestIdRef = useRef(0)
+  const isAudioPlayingRef = useRef(false)
+  const audioIdleCallbacksRef = useRef<Set<() => void>>(new Set())
   const lastAutoPlayedSideRef = useRef<string | null>(null)
+  const typedAnswerRef = useRef('')
+  const typeansFocusedRef = useRef(false)
+  const reviewLoadByDateRef = useRef<Map<string, number>>(new Map())
+  const questionStartedAtMsRef = useRef<number>(0)
+  const frozenAnswerElapsedMsRef = useRef<number | null>(null)
+  const dispatchCommandRef = useRef<(cmd: StudyCommand) => Promise<void>>(
+    async () => undefined,
+  )
 
   const currentCard = queue[0] ?? null
   const canUndoAction = isFlipped || lastUndo !== null
 
+  const currentCardOptions = useMemo<ResolvedDeckOptions>(() => {
+    if (currentCard) {
+      const cardOpts = optionsByDeckId.get(currentCard.deck_id)
+      if (cardOpts) return cardOpts
+    }
+    const deckOpts = optionsByDeckId.get(deck.id)
+    if (deckOpts) return deckOpts
+    return buildFallbackOptions(deck.id, deck.name, studyDate)
+  }, [currentCard, optionsByDeckId, deck.id, deck.name, studyDate])
+
+  const currentCardScheduler = useMemo<KiokuScheduler | null>(() => {
+    if (currentCard) {
+      return schedulersByDeckId.get(currentCard.deck_id) ?? defaultScheduler
+    }
+    return schedulersByDeckId.get(deck.id) ?? defaultScheduler
+  }, [currentCard, schedulersByDeckId, deck.id, defaultScheduler])
+
+  const autoAdvanceConfigured =
+    currentCardOptions.auto_advance.questionSeconds > 0 ||
+    currentCardOptions.auto_advance.answerSeconds > 0
+
+  const ratingButtons = useMemo(() => {
+    if (simpleGradingMode) {
+      return [
+        ALL_RATING_BUTTONS[0],
+        { ...ALL_RATING_BUTTONS[2], shortcut: '2' },
+      ]
+    }
+    return ALL_RATING_BUTTONS
+  }, [simpleGradingMode])
+
   const queueCounts = useMemo(
-    () => computeQueueCounts(queue, countsAnchor),
-    [queue, countsAnchor],
+    () => computeQueueCounts(queue, countsAnchor, studyDate),
+    [queue, countsAnchor, studyDate],
   )
 
+  // Initial session load: resolve options, daily limits, per-deck FSRS-7 schedulers, and build ordered queue
   useEffect(() => {
     let cancelled = false
+    const now = new Date()
+    const subtreeIds = getSubtreeDeckIds(deck, allDecks)
 
-    Promise.all([getFsrsScheduler(), fetchDueStudyCards(userId, deck.id)])
-      .then(([loadedScheduler, dueCards]) => {
-        if (!cancelled) {
-          setScheduler(loadedScheduler)
-          setQueue(dueCards)
-          setCountsAnchor(new Date())
-          setError(null)
-        }
+    Promise.all([
+      getFsrsScheduler(),
+      fetchDueStudyCards(userId, deck, allDecks),
+      fetchResolvedDeckContext(userId, allDecks, now).catch(() => null),
+      fetchUpcomingReviewLoadByDate(userId, subtreeIds, now).catch(
+        () => new Map<string, number>(),
+      ),
+    ])
+      .then(async ([baseScheduler, dueCards, resolvedCtx, reviewLoad]) => {
+        if (cancelled) return
+
+        const effectiveStudyDate =
+          resolvedCtx?.studyDate ?? getStudyDayWindow(now).studyDate
+        const resolvedOptsMap =
+          resolvedCtx?.optionsByDeckId ?? new Map<string, ResolvedDeckOptions>()
+
+        // Build per-deck FSRS-7 schedulers for every deck in this subtree
+        const schedMap = new Map<string, KiokuScheduler>()
+        const deckIdsNeeded = new Set<string>([
+          deck.id,
+          ...subtreeIds,
+          ...dueCards.map((c) => c.deck_id),
+        ])
+
+        await Promise.all(
+          Array.from(deckIdsNeeded).map(async (dId) => {
+            const opts = resolvedOptsMap.get(dId)
+            if (opts) {
+              const s = await getSchedulerForOptions(opts)
+              schedMap.set(dId, s)
+            } else {
+              schedMap.set(dId, baseScheduler)
+            }
+          }),
+        )
+
+        if (cancelled) return
+
+        const orderedQueue = resolvedCtx
+          ? buildStudyQueue({
+              cards: dueCards,
+              selectedDeck: deck,
+              allDecks,
+              optionsByDeckId: resolvedOptsMap,
+              studiedTodayByDeckId: resolvedCtx.studiedTodayByDeckId,
+              schedulersByDeckId: schedMap,
+              now,
+            })
+          : dueCards
+
+        reviewLoadByDateRef.current = reviewLoad
+        setStudyDate(effectiveStudyDate)
+        setDefaultScheduler(baseScheduler)
+        setOptionsByDeckId(resolvedOptsMap)
+        setSchedulersByDeckId(schedMap)
+        setQueue(orderedQueue)
+        setCountsAnchor(now)
+        questionStartedAtMsRef.current = Date.now()
+        frozenAnswerElapsedMsRef.current = null
+        setDisplayElapsedMs(0)
+        setError(null)
       })
       .catch((err: unknown) => {
         if (!cancelled) {
-          setError(formatFriendlyError(err, 'Unable to load due cards for this deck.'))
+          setError(
+            formatFriendlyError(err, 'Unable to load due cards for this deck.'),
+          )
         }
       })
       .finally(() => {
@@ -279,7 +483,16 @@ export function StudyScreen({
     return () => {
       cancelled = true
     }
-  }, [userId, deck.id])
+  }, [userId, deck, allDecks])
+
+  const notifyAudioIdle = useCallback(() => {
+    isAudioPlayingRef.current = false
+    const callbacks = Array.from(audioIdleCallbacksRef.current)
+    audioIdleCallbacksRef.current.clear()
+    for (const cb of callbacks) {
+      cb()
+    }
+  }, [])
 
   const stopCurrentAudio = useCallback(() => {
     playRequestIdRef.current += 1
@@ -294,48 +507,69 @@ export function StudyScreen({
       URL.revokeObjectURL(audioObjectUrlRef.current)
       audioObjectUrlRef.current = null
     }
-  }, [])
+    notifyAudioIdle()
+  }, [notifyAudioIdle])
 
-  const playSoundByFilename = useCallback(
-    async (filename: string) => {
-      const trimmed = filename.trim()
-      if (!trimmed) return
+  const playSoundSequence = useCallback(
+    async (filenames: readonly string[]) => {
+      const cleaned = filenames.map((f) => f.trim()).filter(Boolean)
+      if (cleaned.length === 0) return
 
       stopCurrentAudio()
       const requestId = playRequestIdRef.current
+      isAudioPlayingRef.current = true
 
       try {
         const mediaMap = await loadUserMediaMap(userId)
-        const record = findMediaRecordInMap(mediaMap, trimmed)
-        if (!record) return
+        for (const filename of cleaned) {
+          if (requestId !== playRequestIdRef.current) return
+          const record = findMediaRecordInMap(mediaMap, filename)
+          if (!record) continue
 
-        const blob = await getMediaBlob(record.drive_file_id)
-        if (requestId !== playRequestIdRef.current) return
+          const blob = await getMediaBlob(record.drive_file_id)
+          if (requestId !== playRequestIdRef.current) return
 
-        const objectUrl = URL.createObjectURL(blob)
-        const audio = new Audio(objectUrl)
-        audioRef.current = audio
-        audioObjectUrlRef.current = objectUrl
+          await new Promise<void>((resolve) => {
+            const objectUrl = URL.createObjectURL(blob)
+            const audio = new Audio(objectUrl)
+            audioRef.current = audio
+            audioObjectUrlRef.current = objectUrl
 
-        const cleanupUrl = () => {
-          if (audioObjectUrlRef.current === objectUrl) {
-            URL.revokeObjectURL(objectUrl)
-            audioObjectUrlRef.current = null
-          }
-          if (audioRef.current === audio) {
-            audioRef.current = null
-          }
+            const finish = () => {
+              if (audioObjectUrlRef.current === objectUrl) {
+                URL.revokeObjectURL(objectUrl)
+                audioObjectUrlRef.current = null
+              }
+              if (audioRef.current === audio) {
+                audioRef.current = null
+              }
+              resolve()
+            }
+
+            audio.addEventListener('ended', finish, { once: true })
+            audio.addEventListener('error', finish, { once: true })
+
+            audio.play().catch(() => {
+              finish()
+            })
+          })
         }
-
-        audio.addEventListener('ended', cleanupUrl, { once: true })
-        audio.addEventListener('error', cleanupUrl, { once: true })
-
-        await audio.play()
       } catch {
         // Gracefully ignore browser autoplay rejections and transient playback errors
+      } finally {
+        if (requestId === playRequestIdRef.current) {
+          notifyAudioIdle()
+        }
       }
     },
-    [userId, stopCurrentAudio],
+    [userId, stopCurrentAudio, notifyAudioIdle],
+  )
+
+  const playSoundByFilename = useCallback(
+    async (filename: string) => {
+      await playSoundSequence([filename])
+    },
+    [playSoundSequence],
   )
 
   useEffect(() => {
@@ -361,21 +595,25 @@ export function StudyScreen({
     }
   }, [userFonts])
 
+  const renderedSides = useMemo(() => {
+    if (!currentCard) return null
+    return renderAnkiCardSides({
+      noteType: currentCard.noteType,
+      fields: currentCard.note.fields,
+      ord: currentCard.ord,
+      tags: currentCard.note.tags,
+      deckFullName: currentCard.deckName,
+      typedAnswer: submittedTypedAnswer,
+    })
+  }, [currentCard, submittedTypedAnswer])
+
   // Prepare lightweight HTML (img placeholders + sound buttons) for the active card
   useEffect(() => {
-    if (!currentCard) return
+    if (!currentCard || !renderedSides) return
 
     let cancelled = false
-    const rawFront = renderCardTemplate(
-      currentCard.noteType,
-      currentCard.note.fields,
-      'front',
-    )
-    const rawBack = renderCardTemplate(
-      currentCard.noteType,
-      currentCard.note.fields,
-      'back',
-    )
+    const rawFront = renderedSides.frontHtml
+    const rawBack = renderedSides.backHtml
 
     Promise.all([
       resolveCardMedia(userId, rawFront),
@@ -411,7 +649,7 @@ export function StudyScreen({
     return () => {
       cancelled = true
     }
-  }, [userId, currentCard])
+  }, [userId, currentCard, renderedSides])
 
   const currentCardResolvedMedia =
     currentCard && resolvedMedia?.cardId === currentCard.id
@@ -466,14 +704,11 @@ export function StudyScreen({
       if (!targetWindow) return
 
       const sideImages =
-        resolvedImages?.cardId === currentCard.id
-          ? resolvedImages[side]
-          : {}
+        resolvedImages?.cardId === currentCard.id ? resolvedImages[side] : {}
       const hasImages = Object.keys(sideImages).length > 0
       const hasFonts = driveFontBuffers.length > 0
       if (!hasFonts && !hasImages) return
 
-      // Clone via Uint8Array view without transferring so cached parent ArrayBuffers never detach
       const fontsPayload = driveFontBuffers.map((font) => ({
         familyName: font.familyName,
         bytes: new Uint8Array(font.buffer),
@@ -491,7 +726,6 @@ export function StudyScreen({
     [currentCard, driveFontBuffers, resolvedImages],
   )
 
-  // Re-inject assets into any already-ready iframe whenever fonts or card images finish loading
   useEffect(() => {
     if (!currentCard) return
     if (readyFramesRef.current.has(frontFrameId)) {
@@ -502,7 +736,6 @@ export function StudyScreen({
     }
   }, [currentCard, frontFrameId, backFrameId, injectAssetsIntoFrame])
 
-  // Listen for iframe messages: kioku-frame-ready (asset injection) and kioku-play-sound
   useEffect(() => {
     function handleMessage(event: MessageEvent) {
       const fromFront =
@@ -517,6 +750,7 @@ export function StudyScreen({
         type?: unknown
         frameId?: unknown
         filename?: unknown
+        value?: unknown
       } | null
       if (!payload) return
 
@@ -540,6 +774,36 @@ export function StudyScreen({
         payload.filename.trim()
       ) {
         void playSoundByFilename(payload.filename)
+        return
+      }
+
+      if (fromFront && payload.type === 'kioku-typeans-focus') {
+        typeansFocusedRef.current = true
+        return
+      }
+
+      if (fromFront && payload.type === 'kioku-typeans-blur') {
+        typeansFocusedRef.current = false
+        return
+      }
+
+      if (
+        fromFront &&
+        payload.type === 'kioku-typeans-change' &&
+        typeof payload.value === 'string'
+      ) {
+        typedAnswerRef.current = payload.value
+        return
+      }
+
+      if (
+        fromFront &&
+        payload.type === 'kioku-typeans-submit' &&
+        typeof payload.value === 'string'
+      ) {
+        typedAnswerRef.current = payload.value
+        typeansFocusedRef.current = false
+        void dispatchCommandRef.current('flip')
       }
     }
 
@@ -549,19 +813,30 @@ export function StudyScreen({
     }
   }, [frontFrameId, backFrameId, injectAssetsIntoFrame, playSoundByFilename])
 
-  const currentSideReplaySound = useMemo(() => {
-    if (!currentCardResolvedMedia) return null
+  // Replay sounds respecting `skip_question_on_replay`
+  const currentSideReplaySounds = useMemo<string[]>(() => {
+    if (!currentCardResolvedMedia) return []
+    const { frontSounds, backSounds } = currentCardResolvedMedia
     if (!isFlipped) {
-      return currentCardResolvedMedia.frontSounds[0] ?? null
+      return [...frontSounds]
     }
-    const newBackSounds = getNewBackSounds(
-      currentCardResolvedMedia.frontSounds,
-      currentCardResolvedMedia.backSounds,
-    )
-    return newBackSounds[0] ?? currentCardResolvedMedia.backSounds[0] ?? null
-  }, [currentCardResolvedMedia, isFlipped])
+    const newBackSounds = getNewBackSounds(frontSounds, backSounds)
+    if (currentCardOptions.skip_question_on_replay) {
+      if (newBackSounds.length > 0) return newBackSounds
+      if (backSounds.length > 0) return [...backSounds]
+      return [...frontSounds]
+    }
+    if (frontSounds.length > 0 || newBackSounds.length > 0) {
+      return [...frontSounds, ...newBackSounds]
+    }
+    return [...backSounds]
+  }, [
+    currentCardResolvedMedia,
+    isFlipped,
+    currentCardOptions.skip_question_on_replay,
+  ])
 
-  // Auto-play the first sound on each newly revealed card side
+  // Auto-play audio on card reveal unless `dont_play_audio_automatically` is true
   useEffect(() => {
     if (!currentCard || !currentCardResolvedMedia) return
 
@@ -569,15 +844,20 @@ export function StudyScreen({
     if (lastAutoPlayedSideRef.current === sideKey) return
     lastAutoPlayedSideRef.current = sideKey
 
-    const soundToAutoPlay = isFlipped
-      ? (getNewBackSounds(
+    if (currentCardOptions.dont_play_audio_automatically) {
+      stopCurrentAudio()
+      return
+    }
+
+    const soundsToAutoPlay = isFlipped
+      ? getNewBackSounds(
           currentCardResolvedMedia.frontSounds,
           currentCardResolvedMedia.backSounds,
-        )[0] ?? null)
-      : (currentCardResolvedMedia.frontSounds[0] ?? null)
+        )
+      : currentCardResolvedMedia.frontSounds
 
-    if (soundToAutoPlay) {
-      void playSoundByFilename(soundToAutoPlay)
+    if (soundsToAutoPlay.length > 0) {
+      void playSoundSequence(soundsToAutoPlay)
     } else {
       stopCurrentAudio()
     }
@@ -585,11 +865,44 @@ export function StudyScreen({
     currentCard,
     currentCardResolvedMedia,
     isFlipped,
-    playSoundByFilename,
+    currentCardOptions.dont_play_audio_automatically,
+    playSoundSequence,
     stopCurrentAudio,
   ])
 
-  // Only legacy Supabase Storage fonts belong in the iframe key (Drive fonts inject via postMessage)
+  // Live on-screen elapsed timer (`mm:ss`) when `show_timer` is enabled
+  useEffect(() => {
+    if (!currentCard || !currentCardOptions.show_timer) {
+      return
+    }
+
+    const maxMs = currentCardOptions.max_answer_seconds * 1000
+    const updateTick = () => {
+      const rawMs =
+        isFlipped &&
+        currentCardOptions.stop_timer_on_answer &&
+        frozenAnswerElapsedMsRef.current !== null
+          ? frozenAnswerElapsedMsRef.current
+          : Date.now() - questionStartedAtMsRef.current
+      setDisplayElapsedMs(Math.min(Math.max(0, rawMs), maxMs))
+    }
+
+    updateTick()
+    if (isFlipped && currentCardOptions.stop_timer_on_answer) {
+      return
+    }
+
+    const timerId = window.setInterval(updateTick, 250)
+    return () => window.clearInterval(timerId)
+  }, [
+    currentCard,
+    isFlipped,
+    currentCardOptions.show_timer,
+    currentCardOptions.stop_timer_on_answer,
+    currentCardOptions.max_answer_seconds,
+  ])
+
+  // Only legacy Supabase Storage fonts belong in the iframe key
   const legacyFontsKey = useMemo(
     () =>
       userFonts
@@ -600,12 +913,8 @@ export function StudyScreen({
   )
 
   const frontSrcDoc = useMemo(() => {
-    if (!currentCard) return ''
-    const rawFront = renderCardTemplate(
-      currentCard.noteType,
-      currentCard.note.fields,
-      'front',
-    )
+    if (!currentCard || !renderedSides) return ''
+    const rawFront = renderedSides.frontHtml
     if (!currentCardResolvedMedia && hasPotentialMedia(rawFront)) {
       return ''
     }
@@ -619,15 +928,18 @@ export function StudyScreen({
       userFonts,
       renderedHtml,
     })
-  }, [currentCard, currentCardResolvedMedia, isDark, frontFrameId, userFonts])
+  }, [
+    currentCard,
+    renderedSides,
+    currentCardResolvedMedia,
+    isDark,
+    frontFrameId,
+    userFonts,
+  ])
 
   const backSrcDoc = useMemo(() => {
-    if (!currentCard) return ''
-    const rawBack = renderCardTemplate(
-      currentCard.noteType,
-      currentCard.note.fields,
-      'back',
-    )
+    if (!currentCard || !renderedSides) return ''
+    const rawBack = renderedSides.backHtml
     if (!currentCardResolvedMedia && hasPotentialMedia(rawBack)) {
       return ''
     }
@@ -641,51 +953,83 @@ export function StudyScreen({
       userFonts,
       renderedHtml,
     })
-  }, [currentCard, currentCardResolvedMedia, isDark, backFrameId, userFonts])
+  }, [
+    currentCard,
+    renderedSides,
+    currentCardResolvedMedia,
+    isDark,
+    backFrameId,
+    userFonts,
+  ])
+
+  const resetCardTimer = useCallback(() => {
+    questionStartedAtMsRef.current = Date.now()
+    frozenAnswerElapsedMsRef.current = null
+    setDisplayElapsedMs(0)
+  }, [])
 
   /**
-   * Central study command dispatcher shared by UI buttons, desktop keyboard
-   * shortcuts, and mobile touch gestures.
+   * Central study command dispatcher shared by UI buttons, keyboard shortcuts,
+   * touch gestures, and Auto Advance.
    */
   const dispatchCommand = useCallback(
     async (command: StudyCommand) => {
-      if (loading || busy || !scheduler) return
+      if (loading || busy || !currentCardScheduler) return
 
       setError(null)
 
       if (command === 'flip') {
         if (!currentCard || isFlipped) return
         const now = new Date()
+
+        if (currentCardOptions.stop_timer_on_answer) {
+          frozenAnswerElapsedMsRef.current = Math.max(
+            0,
+            Date.now() - questionStartedAtMsRef.current,
+          )
+        }
+
         const intervals: PreviewIntervals = {
           [Rating.Again]: '',
           [Rating.Hard]: '',
           [Rating.Good]: '',
           [Rating.Easy]: '',
         }
-        for (const item of scheduler.preview({
-          card: currentCard.fsrs_state,
+        for (const item of previewCardWithOptions(
+          currentCardScheduler,
+          currentCard.fsrs_state,
           now,
-        })) {
+          currentCardOptions,
+          reviewLoadByDateRef.current,
+        )) {
           intervals[item.grade] = formatInterval(now, item.card.dueAt)
         }
+        typeansFocusedRef.current = false
+        setSubmittedTypedAnswer(typedAnswerRef.current)
         setPreviewIntervals(intervals)
         setIsFlipped(true)
         return
       }
 
       if (command === 'undo') {
-        // Step 1: If the Answer side is showing, unflip back to Question without touching Supabase or rollback stack.
+        // Step 1: If Answer is showing, unflip back to Question without touching DB.
         if (isFlipped) {
+          frozenAnswerElapsedMsRef.current = null
           setIsFlipped(false)
           setPreviewIntervals(null)
           return
         }
 
-        // Step 2: On the Question side, roll back the last reviewed card if one exists.
+        // Step 2: On Question side, roll back the last reviewed card if one exists.
         if (!lastUndo) return
         setBusy(true)
         try {
-          const rolledBackCard = scheduler.rollback({
+          const undoScheduler =
+            schedulersByDeckId.get(lastUndo.studyCard.deck_id) ??
+            defaultScheduler ??
+            currentCardScheduler
+
+          const rolledBackCard = undoScheduler.rollback({
             card: lastUndo.updatedFsrsCard,
             revlog: lastUndo.revlog,
           })
@@ -695,25 +1039,55 @@ export function StudyScreen({
             cardId: lastUndo.studyCard.id,
             restoredCard: rolledBackCard,
             revlogId: lastUndo.revlogId,
+            unsuspend: Boolean(lastUndo.suspendedByLeech),
           })
+
+          if (lastUndo.addedLeechTag) {
+            await removeTagFromNote(userId, lastUndo.studyCard.note.id, 'leech')
+          }
+
+          if (
+            lastUndo.buriedSiblingIds &&
+            lastUndo.buriedSiblingIds.length > 0
+          ) {
+            await bulkSetCardsBuriedUntil(
+              userId,
+              lastUndo.buriedSiblingIds,
+              null,
+            )
+          }
 
           const restoredStudyCard: StudyCard = {
             ...lastUndo.studyCard,
             fsrs_state: rolledBackCard,
             due: rolledBackCard.dueAt.toISOString(),
+            suspended: false,
+            note: lastUndo.addedLeechTag
+              ? {
+                  ...lastUndo.studyCard.note,
+                  tags: lastUndo.studyCard.note.tags.filter(
+                    (t) => t.toLowerCase() !== 'leech',
+                  ),
+                }
+              : lastUndo.studyCard.note,
           }
 
           setQueue((prev) => {
             const withoutRequeued = lastUndo.requeued
               ? prev.filter((item) => item.id !== lastUndo.studyCard.id)
               : prev
-            return [restoredStudyCard, ...withoutRequeued]
+            const restoredSiblings = lastUndo.removedSiblingCards ?? []
+            return [restoredStudyCard, ...withoutRequeued, ...restoredSiblings]
           })
           setCountsAnchor(new Date())
           setLastUndo(null)
+          typedAnswerRef.current = ''
+          typeansFocusedRef.current = false
+          setSubmittedTypedAnswer('')
           setIsFlipped(false)
           setPreviewIntervals(null)
           setReviewedCount((prev) => Math.max(0, prev - 1))
+          resetCardTimer()
           onNotify('Undid last review', 'info')
         } catch (err: unknown) {
           setError(formatFriendlyError(err, 'Unable to undo the last review.'))
@@ -729,11 +1103,15 @@ export function StudyScreen({
         try {
           const now = new Date()
           const buriedUntil = getNextFourAmLocal(now)
-          await buryCard(userId, currentCard.id, buriedUntil)
-          setQueue((prev) => prev.slice(1))
+          await buryCard(userId, currentCard.id, buriedUntil, studyDate)
+          setQueue((prev) => promoteReadyCard(prev.slice(1), now))
           setCountsAnchor(now)
+          typedAnswerRef.current = ''
+          typeansFocusedRef.current = false
+          setSubmittedTypedAnswer('')
           setIsFlipped(false)
           setPreviewIntervals(null)
+          resetCardTimer()
           onNotify('Card buried until 4:00 AM', 'info')
         } catch (err: unknown) {
           setError(formatFriendlyError(err, 'Unable to bury this card.'))
@@ -747,11 +1125,16 @@ export function StudyScreen({
         if (!currentCard) return
         setBusy(true)
         try {
+          const now = new Date()
           await suspendCard(userId, currentCard.id)
-          setQueue((prev) => prev.slice(1))
-          setCountsAnchor(new Date())
+          setQueue((prev) => promoteReadyCard(prev.slice(1), now))
+          setCountsAnchor(now)
+          typedAnswerRef.current = ''
+          typeansFocusedRef.current = false
+          setSubmittedTypedAnswer('')
           setIsFlipped(false)
           setPreviewIntervals(null)
+          resetCardTimer()
           onNotify('Card suspended', 'info')
         } catch (err: unknown) {
           setError(formatFriendlyError(err, 'Unable to suspend this card.'))
@@ -783,28 +1166,113 @@ export function StudyScreen({
       setBusy(true)
       try {
         const now = new Date()
-        const result = scheduler.review({
-          card: currentCard.fsrs_state,
+        const wasReviewCard = currentCard.fsrs_state.state === State.Review
+
+        const rawElapsedMs =
+          frozenAnswerElapsedMsRef.current ??
+          Math.max(0, Date.now() - questionStartedAtMsRef.current)
+        const cappedDurationMs = Math.min(
+          Math.max(0, Math.round(rawElapsedMs)),
+          currentCardOptions.max_answer_seconds * 1000,
+        )
+
+        const result = reviewCardWithOptions(
+          currentCardScheduler,
+          currentCard.fsrs_state,
           grade,
           now,
-        })
+          currentCardOptions,
+          reviewLoadByDateRef.current,
+        )
 
         const revlogId = await saveCardReview({
           userId,
           cardId: currentCard.id,
           updatedCard: result.card,
           revlog: result.revlog,
+          durationMs: cappedDurationMs,
         })
+
+        // Update local review load map for Easy Days tie-breaking in this session
+        if (result.card.state === State.Review) {
+          const dueKey = formatLocalDateYmd(result.card.dueAt)
+          reviewLoadByDateRef.current.set(
+            dueKey,
+            (reviewLoadByDateRef.current.get(dueKey) ?? 0) + 1,
+          )
+        }
+
+        // Lapses & Leech handling when a Review card is rated Again
+        let addedLeechTag = false
+        let suspendedByLeech = false
+        if (wasReviewCard && grade === Rating.Again) {
+          const newLapses = result.card.lapses ?? 0
+          if (
+            shouldTriggerLeech(newLapses, currentCardOptions.leech_threshold)
+          ) {
+            addedLeechTag = await addTagToNote(
+              userId,
+              currentCard.note.id,
+              'leech',
+            )
+            if (currentCardOptions.leech_action === 'suspend') {
+              await suspendCard(userId, currentCard.id)
+              suspendedByLeech = true
+              onNotify('Card marked as a leech and suspended', 'info')
+            } else {
+              onNotify('Card marked as a leech', 'info')
+            }
+          }
+        }
+
+        // Sibling burying immediately after grading
+        const buriedSiblingIds = await burySiblingCards(
+          userId,
+          currentCard.note_id,
+          currentCard.id,
+          studyDate,
+          currentCardOptions,
+          now,
+        )
+        const buriedSiblingIdSet = new Set(buriedSiblingIds)
+
+        const updatedTags = addedLeechTag
+          ? [...currentCard.note.tags, 'leech']
+          : currentCard.note.tags
 
         const updatedStudyCard: StudyCard = {
           ...currentCard,
           fsrs_state: result.card,
           due: result.card.dueAt.toISOString(),
           buried_until: null,
+          buried_until_date: null,
+          suspended: suspendedByLeech,
+          note: {
+            ...currentCard.note,
+            tags: updatedTags,
+          },
         }
 
         // Keep Learning/Relearning cards due before next 4:00 AM rollover in the live session queue
-        const requeued = classifyCardQueue(updatedStudyCard, now) !== null
+        const requeued =
+          !suspendedByLeech &&
+          classifyCardQueue(updatedStudyCard, now, studyDate) !== null
+
+        let removedSiblings: StudyCard[] = []
+        setQueue((prev) => {
+          const rest = prev.slice(1)
+          if (buriedSiblingIdSet.size > 0) {
+            removedSiblings = rest.filter((c) => buriedSiblingIdSet.has(c.id))
+          }
+          const filteredRest =
+            buriedSiblingIdSet.size > 0
+              ? rest.filter((c) => !buriedSiblingIdSet.has(c.id))
+              : rest
+          const nextQueue = requeued
+            ? [...filteredRest, updatedStudyCard]
+            : filteredRest
+          return promoteReadyCard(nextQueue, now)
+        })
 
         setLastUndo({
           studyCard: currentCard,
@@ -812,24 +1280,146 @@ export function StudyScreen({
           revlogId,
           revlog: result.revlog,
           requeued,
+          buriedSiblingIds,
+          removedSiblingCards: removedSiblings,
+          addedLeechTag,
+          suspendedByLeech,
         })
 
-        setQueue((prev) => {
-          const rest = prev.slice(1)
-          return requeued ? [...rest, updatedStudyCard] : rest
-        })
         setCountsAnchor(now)
+        typedAnswerRef.current = ''
+        typeansFocusedRef.current = false
+        setSubmittedTypedAnswer('')
         setIsFlipped(false)
         setPreviewIntervals(null)
         setReviewedCount((prev) => prev + 1)
+        resetCardTimer()
       } catch (err: unknown) {
-        setError(formatFriendlyError(err, 'Unable to save review. Please try again.'))
+        setError(
+          formatFriendlyError(err, 'Unable to save review. Please try again.'),
+        )
       } finally {
         setBusy(false)
       }
     },
-    [loading, busy, scheduler, currentCard, isFlipped, lastUndo, userId, onNotify],
+    [
+      loading,
+      busy,
+      currentCardScheduler,
+      currentCard,
+      currentCardOptions,
+      isFlipped,
+      lastUndo,
+      schedulersByDeckId,
+      defaultScheduler,
+      studyDate,
+      userId,
+      resetCardTimer,
+      onNotify,
+    ],
   )
+
+  useEffect(() => {
+    dispatchCommandRef.current = dispatchCommand
+  }, [dispatchCommand])
+
+  // Auto Advance engine (cleanly cancels on manual actions, pause, flip, card change, or unmount)
+  useEffect(() => {
+    if (
+      loading ||
+      busy ||
+      !currentCard ||
+      autoAdvancePaused ||
+      !autoAdvanceConfigured
+    ) {
+      return
+    }
+
+    const aa = currentCardOptions.auto_advance
+    const delaySec = isFlipped ? aa.answerSeconds : aa.questionSeconds
+
+    if (!delaySec || delaySec <= 0) {
+      return
+    }
+
+    let cancelled = false
+    let timeoutId: number | null = null
+
+    const runAction = () => {
+      if (cancelled) return
+      if (!isFlipped) {
+        if (aa.questionAction === 'show_answer') {
+          void dispatchCommandRef.current('flip')
+        } else if (aa.questionAction === 'bury_card') {
+          void dispatchCommandRef.current('bury')
+        } else {
+          onNotify('Time to show answer', 'info')
+        }
+        return
+      }
+
+      switch (aa.answerAction) {
+        case 'bury_card':
+          void dispatchCommandRef.current('bury')
+          break
+        case 'answer_again':
+          void dispatchCommandRef.current('rate-again')
+          break
+        case 'answer_hard':
+          void dispatchCommandRef.current(
+            simpleGradingMode ? 'rate-good' : 'rate-hard',
+          )
+          break
+        case 'answer_good':
+          void dispatchCommandRef.current('rate-good')
+          break
+        case 'answer_easy':
+          void dispatchCommandRef.current(
+            simpleGradingMode ? 'rate-good' : 'rate-easy',
+          )
+          break
+        case 'show_reminder':
+          onNotify('Time to rate card', 'info')
+          break
+      }
+    }
+
+    const startCountdown = () => {
+      if (cancelled) return
+      timeoutId = window.setTimeout(runAction, Math.round(delaySec * 1000))
+    }
+
+    const idleCallbacks = audioIdleCallbacksRef.current
+    let idleCb: (() => void) | null = null
+    if (aa.waitForAudio && isAudioPlayingRef.current) {
+      idleCb = () => {
+        startCountdown()
+      }
+      idleCallbacks.add(idleCb)
+    } else {
+      startCountdown()
+    }
+
+    return () => {
+      cancelled = true
+      if (timeoutId !== null) {
+        window.clearTimeout(timeoutId)
+      }
+      if (idleCb) {
+        idleCallbacks.delete(idleCb)
+      }
+    }
+  }, [
+    loading,
+    busy,
+    currentCard,
+    isFlipped,
+    autoAdvancePaused,
+    autoAdvanceConfigured,
+    currentCardOptions.auto_advance,
+    simpleGradingMode,
+    onNotify,
+  ])
 
   // Desktop keyboard shortcuts wired to the central command handler
   useEffect(() => {
@@ -837,13 +1427,42 @@ export function StudyScreen({
       if (event.repeat || event.ctrlKey || event.metaKey || event.altKey) {
         return
       }
-      if (isEditableElement(event.target)) {
+      if (typeansFocusedRef.current || isEditableElement(event.target)) {
         return
       }
 
-      if (event.code === 'Space' || event.key === ' ') {
+      // Shift+A toggles Auto Advance pause/resume when configured
+      if (event.shiftKey && event.key.toLowerCase() === 'a') {
+        if (autoAdvanceConfigured) {
+          event.preventDefault()
+          setAutoAdvancePaused((prev) => {
+            const next = !prev
+            onNotify(
+              next ? 'Auto Advance paused' : 'Auto Advance resumed',
+              'info',
+            )
+            return next
+          })
+        }
+        return
+      }
+
+      if (event.shiftKey) return
+
+      const isInteractiveControl =
+        event.target instanceof HTMLButtonElement ||
+        event.target instanceof HTMLAnchorElement
+
+      if (
+        (event.code === 'Space' || event.key === ' ' || event.key === 'Enter') &&
+        !isInteractiveControl
+      ) {
         event.preventDefault()
-        void dispatchCommand('flip')
+        if (!isFlipped) {
+          void dispatchCommand('flip')
+        } else {
+          void dispatchCommand('rate-good')
+        }
         return
       }
 
@@ -852,13 +1471,17 @@ export function StudyScreen({
           void dispatchCommand('rate-again')
           break
         case '2':
-          void dispatchCommand('rate-hard')
+          void dispatchCommand(simpleGradingMode ? 'rate-good' : 'rate-hard')
           break
         case '3':
-          void dispatchCommand('rate-good')
+          if (!simpleGradingMode) {
+            void dispatchCommand('rate-good')
+          }
           break
         case '4':
-          void dispatchCommand('rate-easy')
+          if (!simpleGradingMode) {
+            void dispatchCommand('rate-easy')
+          }
           break
         case 'z':
           void dispatchCommand('undo')
@@ -870,8 +1493,8 @@ export function StudyScreen({
           void dispatchCommand('suspend')
           break
         case 'r':
-          if (currentSideReplaySound) {
-            void playSoundByFilename(currentSideReplaySound)
+          if (currentSideReplaySounds.length > 0) {
+            void playSoundSequence(currentSideReplaySounds)
           }
           break
       }
@@ -881,7 +1504,15 @@ export function StudyScreen({
     return () => {
       window.removeEventListener('keydown', handleKeyDown)
     }
-  }, [dispatchCommand, currentSideReplaySound, playSoundByFilename])
+  }, [
+    dispatchCommand,
+    isFlipped,
+    simpleGradingMode,
+    autoAdvanceConfigured,
+    currentSideReplaySounds,
+    playSoundSequence,
+    onNotify,
+  ])
 
   // Mobile touch gesture handlers wired to the central command handler
   function handleTouchStart(event: TouchEvent<HTMLDivElement>) {
@@ -906,7 +1537,13 @@ export function StudyScreen({
     const dx = touch.clientX - start.x
     const dy = touch.clientY - start.y
 
-    const detected = computeSwipeCommand(dx, dy, isFlipped, canUndoAction)
+    const detected = computeSwipeCommand(
+      dx,
+      dy,
+      isFlipped,
+      canUndoAction,
+      simpleGradingMode,
+    )
     setSwipeHint(detected?.hint ?? null)
   }
 
@@ -923,7 +1560,13 @@ export function StudyScreen({
     const dy = touch.clientY - start.y
     const duration = Date.now() - start.time
 
-    const detected = computeSwipeCommand(dx, dy, isFlipped, canUndoAction)
+    const detected = computeSwipeCommand(
+      dx,
+      dy,
+      isFlipped,
+      canUndoAction,
+      simpleGradingMode,
+    )
     if (detected) {
       void dispatchCommand(detected.command)
       return
@@ -939,7 +1582,6 @@ export function StudyScreen({
   }
 
   function handleCanvasClick() {
-    // Prevent duplicate trigger after mobile touch tap
     if (Date.now() - lastTouchEndMsRef.current < 500) {
       return
     }
@@ -947,6 +1589,32 @@ export function StudyScreen({
       void dispatchCommand('flip')
     }
   }
+
+  const shortcutLegend = useMemo(() => {
+    const parts: string[] = []
+    if (isFlipped) {
+      if (simpleGradingMode) {
+        parts.push('1 Again', '2 / Space / Enter Good')
+      } else {
+        parts.push('1 Again', '2 Hard', '3 / Space / Enter Good', '4 Easy')
+      }
+    } else {
+      parts.push('Space / Enter Show Answer')
+    }
+    parts.push('Z Undo', 'B Bury', 'S Suspend')
+    if (currentSideReplaySounds.length > 0) {
+      parts.push('R Replay Audio')
+    }
+    if (autoAdvanceConfigured) {
+      parts.push('Shift+A Auto Advance')
+    }
+    return parts.join(' · ')
+  }, [
+    isFlipped,
+    simpleGradingMode,
+    currentSideReplaySounds.length,
+    autoAdvanceConfigured,
+  ])
 
   return (
     <div className="flex min-h-dvh flex-col bg-bg text-text">
@@ -971,11 +1639,45 @@ export function StudyScreen({
           </div>
 
           <div className="flex shrink-0 items-center gap-1">
+            {currentCard && currentCardOptions.show_timer && (
+              <span
+                aria-label="Elapsed answer time"
+                className="mr-1 rounded-sm border border-border bg-bg px-2 py-1 font-mono text-[11px] tabular-nums text-text-muted"
+              >
+                {formatTimerMmSs(displayElapsedMs)}
+              </span>
+            )}
+
+            {currentCard && autoAdvanceConfigured && (
+              <button
+                type="button"
+                onClick={() => setAutoAdvancePaused((prev) => !prev)}
+                title="Toggle Auto Advance (Shift+A)"
+                className={`mr-0.5 inline-flex min-h-[34px] items-center gap-1 rounded-sm border px-2 text-[11px] font-medium transition-colors ${
+                  autoAdvancePaused
+                    ? 'border-border bg-bg text-text-muted hover:text-text'
+                    : 'border-accent/45 bg-accent/10 text-accent hover:bg-accent/15'
+                }`}
+              >
+                <span
+                  aria-hidden="true"
+                  className={`h-1.5 w-1.5 rounded-full ${
+                    autoAdvancePaused ? 'bg-text-muted' : 'bg-accent'
+                  }`}
+                />
+                <span className="hidden sm:inline">
+                  {autoAdvancePaused ? 'Auto Paused' : 'Auto'}
+                </span>
+              </button>
+            )}
+
             <button
               type="button"
               disabled={!canUndoAction || busy}
               onClick={() => void dispatchCommand('undo')}
-              title={isFlipped ? 'Flip back to question (Z)' : 'Undo last review (Z)'}
+              title={
+                isFlipped ? 'Flip back to question (Z)' : 'Undo last review (Z)'
+              }
               className="min-h-[44px] rounded-md px-2 text-xs font-medium text-text-muted transition-colors hover:bg-surface-subtle hover:text-text disabled:cursor-not-allowed disabled:opacity-35 sm:min-h-[36px] sm:px-2.5"
             >
               Undo
@@ -1059,9 +1761,17 @@ export function StudyScreen({
         ) : (
           <div className="flex flex-1 flex-col">
             {/* Quiet metadata outside the iframe border so card background stays uninterrupted */}
-            <div className="mb-1.5 flex items-center justify-between px-0.5 text-[11px] text-text-muted">
-              <span>{currentCard.noteType.name}</span>
-              <span>{isFlipped ? 'Answer' : 'Question'}</span>
+            <div className="mb-1.5 flex items-center justify-between gap-2 px-0.5 text-[11px] text-text-muted">
+              <span className="truncate">
+                {currentCard.noteType.name} ·{' '}
+                {getCardTypeName(currentCard.noteType, currentCard.ord)}
+                {currentCard.deck_id !== deck.id
+                  ? ` · ${currentCard.deckName}`
+                  : ''}
+              </span>
+              <span className="shrink-0">
+                {isFlipped ? 'Answer' : 'Question'}
+              </span>
             </div>
 
             <div
@@ -1130,9 +1840,7 @@ export function StudyScreen({
         {/* Quiet desktop shortcut legend */}
         {currentCard && (
           <p className="mt-2.5 hidden text-center text-[11px] text-text-muted sm:block">
-            {isFlipped
-              ? `1 Again · 2 Hard · 3 Good · 4 Easy · Z Undo · B Bury · S Suspend${currentSideReplaySound ? ' · R Replay Audio' : ''}`
-              : `Space Show Answer · Z Undo · B Bury · S Suspend${currentSideReplaySound ? ' · R Replay Audio' : ''}`}
+            {shortcutLegend}
           </p>
         )}
       </main>
@@ -1151,8 +1859,12 @@ export function StudyScreen({
                 Show Answer
               </button>
             ) : (
-              <div className="grid grid-cols-4 gap-2">
-                {RATING_BUTTONS.map((btn) => (
+              <div
+                className={`grid gap-2 ${
+                  simpleGradingMode ? 'grid-cols-2' : 'grid-cols-4'
+                }`}
+              >
+                {ratingButtons.map((btn) => (
                   <button
                     key={btn.command}
                     type="button"

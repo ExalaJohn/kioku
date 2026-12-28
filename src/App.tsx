@@ -11,6 +11,7 @@ import { DecksPage } from './components/DecksPage'
 import { HankoMark } from './components/HankoMark'
 import { NoteEditorPage } from './components/NoteEditorPage'
 import { NoteTypesPage } from './components/NoteTypesPage'
+import { SettingsModal } from './components/SettingsModal'
 import { StudyScreen } from './components/StudyScreen'
 import { ThemeToggle } from './components/ThemeToggle'
 import { Toast, type ToastMessage } from './components/Toast'
@@ -19,6 +20,7 @@ import {
   fetchDecksWithCounts,
   fetchNoteTypes,
 } from './lib/db'
+import { ensureDefaultDeckPreset } from './lib/deckOptions'
 import {
   clearDriveCallbackJob,
   getOrStartDriveCallbackJob,
@@ -31,6 +33,10 @@ import { getFsrsScheduler } from './lib/fsrs'
 import { clearUserMediaCache, refreshUserMediaMap } from './lib/mediaStore'
 import { supabase } from './lib/supabase'
 import { useTheme } from './lib/theme'
+import {
+  fetchUserSettings,
+  readCachedSimpleGradingMode,
+} from './lib/userSettings'
 import type {
   AppTab,
   DeckWithCounts,
@@ -156,6 +162,10 @@ function AuthenticatedApp({
   const [browseNavKey, setBrowseNavKey] = useState(0)
   const [editingTarget, setEditingTarget] = useState<EditingNoteTarget | null>(null)
   const [studyingDeckId, setStudyingDeckId] = useState<string | null>(null)
+  const [showSettingsModal, setShowSettingsModal] = useState(false)
+  const [simpleGradingMode, setSimpleGradingMode] = useState<boolean>(() =>
+    readCachedSimpleGradingMode(userId),
+  )
   const [showBackupsModal, setShowBackupsModal] = useState<boolean>(() =>
     hasPendingDriveCallback(),
   )
@@ -275,14 +285,19 @@ function AuthenticatedApp({
 
     Promise.all([
       ensureDefaultBasicNoteType(userId),
+      ensureDefaultDeckPreset(userId).catch(() => null),
       fetchDecksWithCounts(userId),
       listUserFonts(userId).catch(() => [] as UserFont[]),
+      fetchUserSettings(userId).catch(() => null),
     ])
-      .then(([loadedNoteTypes, loadedDecks, loadedFonts]) => {
+      .then(([loadedNoteTypes, _defaultPreset, loadedDecks, loadedFonts, loadedSettings]) => {
         if (!cancelled) {
           setNoteTypes(loadedNoteTypes)
           setDecks(loadedDecks)
           setUserFonts(loadedFonts)
+          if (loadedSettings) {
+            setSimpleGradingMode(loadedSettings.simple_grading_mode)
+          }
           setLoadError(null)
         }
       })
@@ -368,13 +383,25 @@ function AuthenticatedApp({
           key={studyingDeck.id}
           userId={userId}
           deck={studyingDeck}
+          allDecks={decks}
           userFonts={userFonts}
           isDark={isDark}
+          simpleGradingMode={simpleGradingMode}
           onToggleTheme={onToggleTheme}
           onExit={handleExitStudy}
           onNotify={showToast}
         />
-        {showBackupsModal && (
+        {showSettingsModal && (
+        <SettingsModal
+          userId={userId}
+          simpleGradingMode={simpleGradingMode}
+          onSimpleGradingModeChange={setSimpleGradingMode}
+          onClose={() => setShowSettingsModal(false)}
+          onNotify={showToast}
+        />
+      )}
+
+      {showBackupsModal && (
           <BackupsModal
             userId={userId}
             oauthState={driveOAuthState}
@@ -440,6 +467,7 @@ function AuthenticatedApp({
               email={session.user.email}
               signingOut={signingOut}
               onSignOut={handleSignOut}
+              onOpenSettings={() => setShowSettingsModal(true)}
               onOpenBackups={() => setShowBackupsModal(true)}
             />
           </div>
@@ -487,7 +515,7 @@ function AuthenticatedApp({
 
         {activeTab === 'add' && (
           <NoteEditorPage
-            key={editingTarget ? `edit-${editingTarget.cardId}` : 'add-mode'}
+            key={editingTarget ? `edit-${editingTarget.noteId}` : 'add-mode'}
             userId={userId}
             decks={decks}
             noteTypes={noteTypes}
@@ -505,8 +533,10 @@ function AuthenticatedApp({
         {activeTab === 'note-types' && (
           <NoteTypesPage
             userId={userId}
+            decks={decks}
             noteTypes={noteTypes}
             userFonts={userFonts}
+            isDark={isDark}
             loading={loadingData}
             onRefreshNoteTypes={refreshNoteTypes}
             onRefreshDecks={refreshDecks}
@@ -515,6 +545,16 @@ function AuthenticatedApp({
           />
         )}
       </main>
+
+      {showSettingsModal && (
+        <SettingsModal
+          userId={userId}
+          simpleGradingMode={simpleGradingMode}
+          onSimpleGradingModeChange={setSimpleGradingMode}
+          onClose={() => setShowSettingsModal(false)}
+          onNotify={showToast}
+        />
+      )}
 
       {showBackupsModal && (
         <BackupsModal

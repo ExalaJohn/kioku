@@ -6,6 +6,10 @@ import {
   type SeparatorId,
 } from '../lib/ankiText'
 import { fetchExportableNotes, fetchNoteTypeIdsInScope } from '../lib/db'
+import {
+  formatHierarchicalDeckOptionLabel,
+  getHierarchicalDeckOptions,
+} from '../lib/deckTree'
 import { formatFriendlyError } from '../lib/errors'
 import type { DeckWithCounts, NoteType } from '../types/kioku'
 
@@ -72,7 +76,7 @@ export function ExportModal({
   useEffect(() => {
     let cancelled = false
 
-    fetchNoteTypeIdsInScope(userId, scopeDeckId)
+    fetchNoteTypeIdsInScope(userId, scopeDeckId, decks)
       .then((ids) => {
         if (!cancelled) {
           setScopeState({ scopeKey: scopeDeckId, noteTypeIds: ids, error: null })
@@ -94,7 +98,7 @@ export function ExportModal({
     return () => {
       cancelled = true
     }
-  }, [userId, scopeDeckId])
+  }, [userId, scopeDeckId, decks])
 
   async function handleExport() {
     if (!selectedNoteType) return
@@ -106,6 +110,7 @@ export function ExportModal({
         userId,
         scopeDeckId,
         selectedNoteType.id,
+        decks,
       )
 
       if (notes.length === 0) {
@@ -208,9 +213,9 @@ export function ExportModal({
               className="min-h-[44px] w-full rounded-md border border-border bg-bg px-3 text-sm text-text focus:border-accent focus:outline-none sm:min-h-[38px]"
             >
               <option value="all">All Decks</option>
-              {decks.map((deck) => (
-                <option key={deck.id} value={deck.id}>
-                  {deck.name}
+              {getHierarchicalDeckOptions(decks).map((opt) => (
+                <option key={opt.id} value={opt.id}>
+                  {formatHierarchicalDeckOptionLabel(opt)}
                 </option>
               ))}
             </select>

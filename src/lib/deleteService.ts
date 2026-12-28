@@ -47,14 +47,20 @@ export async function deleteNotes(
 }
 
 /**
- * Deletes a deck following strict Anki rules:
- * 1. Fetch distinct `note_id` values from `cards` in this deck.
- * 2. Delete all `cards` in this deck.
+ * Deletes a deck and all descendant subdecks (`deckIds`) following strict Anki rules:
+ * 1. Fetch distinct `note_id` values from `cards` across the entire deck subtree.
+ * 2. Delete all `cards` in those decks.
  * 3. Delete only those `notes` that now have zero remaining `cards` across all decks.
- * 4. Delete the `decks` row.
+ * 4. Delete all `decks` rows in the subtree.
  * NEVER touches `revlog` or `note_types`.
  */
-export async function deleteDeck(userId: string, deckId: string): Promise<void> {
+export async function deleteDeckSubtree(
+  userId: string,
+  deckIds: readonly string[],
+): Promise<void> {
+  const uniqueDeckIds = Array.from(new Set(deckIds.filter(Boolean)))
+  if (uniqueDeckIds.length === 0) return
+
   const affectedNoteIdSet = new Set<string>()
   let offset = 0
 
@@ -63,7 +69,7 @@ export async function deleteDeck(userId: string, deckId: string): Promise<void> 
       .from('cards')
       .select('note_id')
       .eq('user_id', userId)
-      .eq('deck_id', deckId)
+      .in('deck_id', uniqueDeckIds)
       .range(offset, offset + PAGE_SIZE - 1)
 
     if (error) {
@@ -81,14 +87,16 @@ export async function deleteDeck(userId: string, deckId: string): Promise<void> 
     offset += PAGE_SIZE
   }
 
-  const { error: deleteCardsError } = await supabase
-    .from('cards')
-    .delete()
-    .eq('user_id', userId)
-    .eq('deck_id', deckId)
+  for (const chunk of chunkArray(uniqueDeckIds, DELETE_BATCH_SIZE)) {
+    const { error: deleteCardsError } = await supabase
+      .from('cards')
+      .delete()
+      .eq('user_id', userId)
+      .in('deck_id', chunk)
 
-  if (deleteCardsError) {
-    throw new Error(deleteCardsError.message)
+    if (deleteCardsError) {
+      throw new Error(deleteCardsError.message)
+    }
   }
 
   const affectedNoteIds = Array.from(affectedNoteIdSet)
@@ -130,15 +138,21 @@ export async function deleteDeck(userId: string, deckId: string): Promise<void> 
     }
   }
 
-  const { error: deleteDeckError } = await supabase
-    .from('decks')
-    .delete()
-    .eq('user_id', userId)
-    .eq('id', deckId)
+  for (const chunk of chunkArray(uniqueDeckIds, DELETE_BATCH_SIZE)) {
+    const { error: deleteDeckError } = await supabase
+      .from('decks')
+      .delete()
+      .eq('user_id', userId)
+      .in('id', chunk)
 
-  if (deleteDeckError) {
-    throw new Error(deleteDeckError.message)
+    if (deleteDeckError) {
+      throw new Error(deleteDeckError.message)
+    }
   }
+}
+
+export async function deleteDeck(userId: string, deckId: string): Promise<void> {
+  await deleteDeckSubtree(userId, [deckId])
 }
 
 async function fetchNoteIdsForNoteType(

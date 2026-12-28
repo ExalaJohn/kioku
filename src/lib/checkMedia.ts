@@ -22,6 +22,7 @@ export interface AuditNoteTypeRow {
   name: string
   front_template: string | null
   back_template: string | null
+  templates?: unknown
   css: string | null
 }
 
@@ -277,10 +278,22 @@ export function buildMediaCheckReportFromData(input: {
     }
   }
 
-  // 2. Scan every Note Type's front_template, back_template, and css
+  // 2. Scan every Note Type's templates (qfmt/afmt), legacy front/back_template, and css
   for (const nt of noteTypes) {
-    const templates = [nt.front_template, nt.back_template]
-    for (const tpl of templates) {
+    const templateStrings: Array<string | null> = [
+      nt.front_template,
+      nt.back_template,
+    ]
+    if (Array.isArray(nt.templates)) {
+      for (const item of nt.templates) {
+        if (item && typeof item === 'object') {
+          const rec = item as { qfmt?: unknown; afmt?: unknown }
+          if (typeof rec.qfmt === 'string') templateStrings.push(rec.qfmt)
+          if (typeof rec.afmt === 'string') templateStrings.push(rec.afmt)
+        }
+      }
+    }
+    for (const tpl of templateStrings) {
       if (!tpl) continue
       for (const ref of extractMediaReferences(tpl)) {
         recordReference(ref.filename, ref.kind, { noteTypeName: nt.name }, false)
@@ -389,7 +402,7 @@ export async function runMediaCheck(userId: string): Promise<MediaCheckReport> {
     fetchAllUserPages<AuditNoteRow>('notes', 'id, fields', userId),
     fetchAllUserPages<AuditNoteTypeRow>(
       'note_types',
-      'id, name, front_template, back_template, css',
+      'id, name, front_template, back_template, templates, css',
       userId,
     ),
     fetchAllUserPages<AuditUserFontRow>(

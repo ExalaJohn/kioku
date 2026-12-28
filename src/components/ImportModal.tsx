@@ -19,6 +19,10 @@ import {
   type DuplicatePolicy,
   type ImportNotesResult,
 } from '../lib/db'
+import {
+  formatHierarchicalDeckOptionLabel,
+  getHierarchicalDeckOptions,
+} from '../lib/deckTree'
 import { formatFriendlyError } from '../lib/errors'
 import type { DeckWithCounts, NoteType } from '../types/kioku'
 
@@ -624,6 +628,7 @@ export function ImportModal({
         noteType: selectedNoteType,
         mappedRows,
         duplicatePolicy,
+        allDecks: decks,
       })
 
       setResult(summary)
@@ -852,9 +857,9 @@ export function ImportModal({
                           onChange={(e) => handleDeckChange(e.target.value)}
                           className="min-h-[44px] w-full rounded-md border border-border bg-surface px-2.5 text-sm text-text focus:border-accent focus:outline-none sm:min-h-[40px]"
                         >
-                          {decks.map((deck) => (
-                            <option key={deck.id} value={deck.id}>
-                              {deck.name}
+                          {getHierarchicalDeckOptions(decks).map((opt) => (
+                            <option key={opt.id} value={opt.id}>
+                              {formatHierarchicalDeckOptionLabel(opt)}
                             </option>
                           ))}
                         </select>

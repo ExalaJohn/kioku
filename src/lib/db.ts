@@ -1,8 +1,42 @@
+import {
+  computeExpectedCardOrds,
+  getCardTemplateForOrd,
+  getCardTypeName,
+  stripHtmlToPlainText,
+} from './ankiTemplates'
 import { getNextFourAmLocal } from './cardRenderer'
-import { createNewFsrsCard, getFsrsScheduler, hydrateFsrsCard } from './fsrs'
-import { classifyCardQueue, computeQueueCounts, type QueueCardLike } from './queueCounts'
+import {
+  getAncestorDeckNames,
+  getSubtreeDeckIds,
+  normalizeDeckName,
+} from './deckTree'
+import {
+  ensureDefaultDeckPreset,
+  fetchDeckPresets,
+  fetchResolvedDeckContext,
+  type ResolvedDeckOptions,
+} from './deckOptions'
+import {
+  BASE_CARD_CSS,
+  buildNoteTypeFromPreset,
+  DEFAULT_NOTE_TYPE_PRESETS,
+  generateTemplateId,
+} from './defaultNoteTypes'
+import { getFsrsScheduler, hydrateFsrsCard } from './fsrs'
+import {
+  classifyCardQueue,
+  computeQueueCounts,
+  getStudyDayWindow,
+  isCardBuried,
+  isInterdayLearningCard,
+  readFsrsBucketKind,
+  type QueueCardLike,
+  type QueueCounts,
+} from './queueCounts'
+import { computeEffectiveDeckTreeCounts } from './studyQueue'
 import { supabase } from './supabase'
 import type {
+  CardTemplate,
   CardWithNote,
   Deck,
   DeckWithCounts,
@@ -10,6 +44,7 @@ import type {
   KiokuFsrsRevlog,
   Note,
   NoteType,
+  NoteTypeKind,
   StudyCard,
 } from '../types/kioku'
 
@@ -18,30 +53,35 @@ export const DEFAULT_BASIC_NOTE_TYPE = {
   fields: ['Front', 'Back'],
   front_template: '{{Front}}',
   back_template: '{{FrontSide}}\n<hr id="answer">\n{{Back}}',
-  css: `.card {
-  font-family: 'Noto Sans JP', system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
-  font-size: 20px;
-  line-height: 1.6;
-  text-align: center;
-  color: var(--text);
-  background-color: var(--surface);
-  padding: 24px;
-}
-
-hr#answer {
-  border: none;
-  border-top: 1px solid var(--border);
-  margin: 20px 0;
-}`,
+  css: BASE_CARD_CSS,
 } as const
 
+const NOTE_TYPE_SELECT_COLS =
+  'id, user_id, name, kind, fields, templates, front_template, back_template, css, created_at'
+
+const DECK_SELECT_COLS =
+  'id, user_id, name, preset_id, new_limit_override, review_limit_override, desired_retention_override, created_at'
+
 const defaultNoteTypeBootstrapInFlight = new Map<string, Promise<NoteType[]>>()
+
+const PAGE_SIZE = 1000
+const BULK_UPDATE_BATCH_SIZE = 100
+const IMPORT_INSERT_BATCH_SIZE = 100
+const IMPORT_UPDATE_CONCURRENCY = 20
 
 function normalizeFieldsArray(raw: unknown): string[] {
   if (!Array.isArray(raw)) {
     return []
   }
   return raw.filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
+}
+
+function normalizeTagsArray(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return []
+  return raw
+    .filter((item): item is string => typeof item === 'string')
+    .map((t) => t.trim())
+    .filter(Boolean)
 }
 
 function normalizeNoteFields(raw: unknown): Record<string, string> {
@@ -55,14 +95,78 @@ function normalizeNoteFields(raw: unknown): Record<string, string> {
   return result
 }
 
-function normalizeNoteType(row: Record<string, unknown>): NoteType {
+function normalizeTemplatesArray(
+  raw: unknown,
+  kind: NoteTypeKind,
+  fallbackFront: string,
+  fallbackBack: string,
+): CardTemplate[] {
+  if (Array.isArray(raw) && raw.length > 0) {
+    const parsed: CardTemplate[] = raw
+      .filter((item): item is Record<string, unknown> =>
+        typeof item === 'object' && item !== null && !Array.isArray(item),
+      )
+      .map((item, idx) => {
+        const rawOrd =
+          typeof item.ord === 'number' && Number.isInteger(item.ord)
+            ? item.ord
+            : idx
+        const rawOverride =
+          typeof item.deck_override_id === 'string' &&
+          item.deck_override_id.trim().length > 0
+            ? item.deck_override_id.trim()
+            : null
+        return {
+          id:
+            typeof item.id === 'string' && item.id.trim().length > 0
+              ? item.id
+              : generateTemplateId(),
+          name:
+            typeof item.name === 'string' && item.name.trim().length > 0
+              ? item.name.trim()
+              : kind === 'cloze'
+                ? 'Cloze'
+                : `Card ${idx + 1}`,
+          ord: rawOrd,
+          qfmt: typeof item.qfmt === 'string' ? item.qfmt : fallbackFront,
+          afmt: typeof item.afmt === 'string' ? item.afmt : fallbackBack,
+          deck_override_id: rawOverride,
+        }
+      })
+
+    if (parsed.length > 0) {
+      parsed.sort((a, b) => a.ord - b.ord)
+      return parsed.map((tpl, idx) => ({ ...tpl, ord: idx }))
+    }
+  }
+
+  return [
+    {
+      id: generateTemplateId(),
+      name: kind === 'cloze' ? 'Cloze' : 'Card 1',
+      ord: 0,
+      qfmt: fallbackFront,
+      afmt: fallbackBack,
+      deck_override_id: null,
+    },
+  ]
+}
+
+export function normalizeNoteType(row: Record<string, unknown>): NoteType {
+  const kind: NoteTypeKind = row.kind === 'cloze' ? 'cloze' : 'standard'
+  const rawFront = typeof row.front_template === 'string' ? row.front_template : ''
+  const rawBack = typeof row.back_template === 'string' ? row.back_template : ''
+  const templates = normalizeTemplatesArray(row.templates, kind, rawFront, rawBack)
+
   return {
     id: String(row.id),
     user_id: String(row.user_id),
     name: String(row.name),
+    kind,
     fields: normalizeFieldsArray(row.fields),
-    front_template: typeof row.front_template === 'string' ? row.front_template : '',
-    back_template: typeof row.back_template === 'string' ? row.back_template : '',
+    templates,
+    front_template: templates[0]?.qfmt ?? rawFront,
+    back_template: templates[0]?.afmt ?? rawBack,
     css: typeof row.css === 'string' ? row.css : '',
     created_at: typeof row.created_at === 'string' ? row.created_at : '',
   }
@@ -73,74 +177,283 @@ function unwrapSingleRelation<T>(value: T | T[] | null | undefined): T | null {
   return Array.isArray(value) ? (value[0] ?? null) : value
 }
 
+export function resolveCardDeckId(
+  template: Pick<CardTemplate, 'deck_override_id'> | undefined,
+  fallbackDeckId: string,
+  validDeckIds: ReadonlySet<string>,
+): { deckId: string; isOverride: boolean } {
+  const overrideId = template?.deck_override_id ?? null
+  if (overrideId && validDeckIds.has(overrideId)) {
+    return { deckId: overrideId, isOverride: true }
+  }
+  return { deckId: fallbackDeckId, isOverride: false }
+}
+
+function normalizeDeckRow(row: Record<string, unknown>): Deck {
+  const rawRetention = row.desired_retention_override
+  const parsedRetention =
+    rawRetention === null || rawRetention === undefined
+      ? null
+      : Number(rawRetention)
+  return {
+    id: String(row.id),
+    user_id: String(row.user_id),
+    name: String(row.name),
+    preset_id: typeof row.preset_id === 'string' ? row.preset_id : null,
+    new_limit_override:
+      typeof row.new_limit_override === 'number' ? row.new_limit_override : null,
+    review_limit_override:
+      typeof row.review_limit_override === 'number'
+        ? row.review_limit_override
+        : null,
+    desired_retention_override:
+      parsedRetention !== null && Number.isFinite(parsedRetention)
+        ? parsedRetention
+        : null,
+    created_at: typeof row.created_at === 'string' ? row.created_at : '',
+  }
+}
+
 export async function fetchDecksWithCounts(userId: string): Promise<DeckWithCounts[]> {
+  const now = new Date()
+  const { studyDate } = getStudyDayWindow(now)
+
   const [decksRes, cardsRes] = await Promise.all([
     supabase
       .from('decks')
-      .select('id, user_id, name, created_at')
+      .select(DECK_SELECT_COLS)
       .eq('user_id', userId)
       .order('created_at', { ascending: true }),
-    supabase
-      .from('cards')
-      .select('id, deck_id, due, suspended, buried_until, fsrs_state')
-      .eq('user_id', userId),
+    (async () => {
+      const allCards: Array<{
+        deck_id: string
+        due: string | null
+        suspended: boolean
+        buried_until: string | null
+        buried_until_date: string | null
+        fsrs_state: unknown
+      }> = []
+      let offset = 0
+      while (true) {
+        const { data, error } = await supabase
+          .from('cards')
+          .select(
+            'id, deck_id, due, suspended, buried_until, buried_until_date, fsrs_state',
+          )
+          .eq('user_id', userId)
+          .order('id', { ascending: true })
+          .range(offset, offset + PAGE_SIZE - 1)
+        if (error) throw new Error(error.message)
+        const batch = data ?? []
+        for (const c of batch) {
+          allCards.push({
+            deck_id: String(c.deck_id),
+            due: typeof c.due === 'string' ? c.due : null,
+            suspended: Boolean(c.suspended),
+            buried_until: typeof c.buried_until === 'string' ? c.buried_until : null,
+            buried_until_date:
+              typeof c.buried_until_date === 'string' ? c.buried_until_date : null,
+            fsrs_state: c.fsrs_state,
+          })
+        }
+        if (batch.length < PAGE_SIZE) break
+        offset += PAGE_SIZE
+      }
+      return allCards
+    })(),
   ])
 
   if (decksRes.error) {
     throw new Error(decksRes.error.message)
   }
-  if (cardsRes.error) {
-    throw new Error(cardsRes.error.message)
-  }
 
-  const now = new Date()
+  const normalizedDecks = (decksRes.data ?? []).map((deck) =>
+    normalizeDeckRow(deck as unknown as Record<string, unknown>),
+  )
+
   const cardsByDeck = new Map<string, QueueCardLike[]>()
+  const buriedCountByDeck = new Map<string, number>()
 
-  for (const card of cardsRes.data ?? []) {
-    const deckId = String(card.deck_id)
-    const list = cardsByDeck.get(deckId) ?? []
+  for (const card of cardsRes) {
+    const list = cardsByDeck.get(card.deck_id) ?? []
     list.push({
-      due: typeof card.due === 'string' ? card.due : null,
-      suspended: Boolean(card.suspended),
-      buried_until: typeof card.buried_until === 'string' ? card.buried_until : null,
+      due: card.due,
+      suspended: card.suspended,
+      buried_until: card.buried_until,
+      buried_until_date: card.buried_until_date,
       fsrs_state: card.fsrs_state,
     })
-    cardsByDeck.set(deckId, list)
+    cardsByDeck.set(card.deck_id, list)
+
+    if (!card.suspended && isCardBuried(card, now, studyDate)) {
+      buriedCountByDeck.set(
+        card.deck_id,
+        (buriedCountByDeck.get(card.deck_id) ?? 0) + 1,
+      )
+    }
   }
 
-  return (decksRes.data ?? []).map((deck) => {
-    const deckCards = cardsByDeck.get(String(deck.id)) ?? []
+  const rawCountsByDeckId = new Map<string, QueueCounts>()
+  for (const deck of normalizedDecks) {
+    const deckCards = cardsByDeck.get(deck.id) ?? []
+    rawCountsByDeckId.set(deck.id, computeQueueCounts(deckCards, now, studyDate))
+  }
+
+  let effectiveCountsByDeckId: Map<string, QueueCounts> | null = null
+  if (normalizedDecks.length > 0) {
+    try {
+      const ctx = await fetchResolvedDeckContext(userId, normalizedDecks, now)
+      effectiveCountsByDeckId = computeEffectiveDeckTreeCounts(
+        normalizedDecks,
+        rawCountsByDeckId,
+        ctx.allowancesByDeckId,
+      )
+    } catch {
+      effectiveCountsByDeckId = null
+    }
+  }
+
+  return normalizedDecks.map((deck) => {
+    const deckCards = cardsByDeck.get(deck.id) ?? []
+    const queueCounts =
+      effectiveCountsByDeckId?.get(deck.id) ??
+      rawCountsByDeckId.get(deck.id) ?? {
+        newCount: 0,
+        learnCount: 0,
+        reviewCount: 0,
+        totalActionable: 0,
+      }
     return {
-      ...(deck as Deck),
-      queueCounts: computeQueueCounts(deckCards, now),
+      ...deck,
+      queueCounts,
       totalCount: deckCards.length,
+      buriedCount: buriedCountByDeck.get(deck.id) ?? 0,
     }
   })
 }
 
-export async function createDeck(userId: string, name: string): Promise<Deck> {
-  const trimmed = name.trim()
-  if (!trimmed) {
-    throw new Error('Deck name cannot be empty.')
+/**
+ * Creates a deck or nested `::` subdeck, automatically creating any missing
+ * ancestor deck rows first so every level is a real `decks` row with its own UUID,
+ * and attaching the user's `Default` preset if none is provided.
+ */
+export async function createDeck(
+  userId: string,
+  rawName: string,
+  presetId?: string | null,
+): Promise<{ deck: Deck; createdAncestors: string[] }> {
+  const normalized = normalizeDeckName(rawName)
+  const resolvedPresetId =
+    presetId ?? (await ensureDefaultDeckPreset(userId)).id
+
+  const { data: existingRows, error: fetchError } = await supabase
+    .from('decks')
+    .select(DECK_SELECT_COLS)
+    .eq('user_id', userId)
+
+  if (fetchError) {
+    throw new Error(fetchError.message)
   }
+
+  const existingByLower = new Map<string, Deck>()
+  for (const row of existingRows ?? []) {
+    const normalizedRow = normalizeDeckRow(row as unknown as Record<string, unknown>)
+    existingByLower.set(normalizedRow.name.toLowerCase(), normalizedRow)
+  }
+
+  if (existingByLower.has(normalized.toLowerCase())) {
+    throw new Error(`A deck named "${normalized}" already exists.`)
+  }
+
+  // Canonicalize ancestor casing against existing decks and create any missing ancestors
+  const segments = normalized.split('::')
+  const canonicalSegments = [...segments]
+  const createdAncestors: string[] = []
+
+  const ancestors = getAncestorDeckNames(normalized)
+  for (let i = 0; i < ancestors.length; i += 1) {
+    const candidatePath = canonicalSegments.slice(0, i + 1).join('::')
+    const existing = existingByLower.get(candidatePath.toLowerCase())
+    if (existing) {
+      const existingParts = existing.name.split('::')
+      for (let j = 0; j < existingParts.length; j += 1) {
+        canonicalSegments[j] = existingParts[j]
+      }
+    } else {
+      const { data: ancRow, error: ancErr } = await supabase
+        .from('decks')
+        .insert({
+          user_id: userId,
+          name: candidatePath,
+          preset_id: resolvedPresetId,
+        })
+        .select(DECK_SELECT_COLS)
+        .single()
+
+      if (ancErr || !ancRow) {
+        throw new Error(ancErr?.message ?? `Failed to create parent deck "${candidatePath}".`)
+      }
+
+      const createdAnc = normalizeDeckRow(ancRow as unknown as Record<string, unknown>)
+      existingByLower.set(createdAnc.name.toLowerCase(), createdAnc)
+      createdAncestors.push(createdAnc.name)
+    }
+  }
+
+  const finalFullName = canonicalSegments.join('::')
 
   const { data, error } = await supabase
     .from('decks')
-    .insert({ user_id: userId, name: trimmed })
-    .select('id, user_id, name, created_at')
+    .insert({
+      user_id: userId,
+      name: finalFullName,
+      preset_id: resolvedPresetId,
+    })
+    .select(DECK_SELECT_COLS)
     .single()
+
+  if (error || !data) {
+    throw new Error(error?.message ?? 'Failed to create deck.')
+  }
+
+  return {
+    deck: normalizeDeckRow(data as unknown as Record<string, unknown>),
+    createdAncestors,
+  }
+}
+
+/**
+ * Atomically renames or moves a deck and all of its descendants via Postgres RPC.
+ * Preserves deck UUIDs so Card Type `deck_override_id` references remain intact.
+ */
+export async function renameDeckSubtree(
+  deckId: string,
+  newName: string,
+): Promise<{ new_name: string; renamed_count: number }> {
+  const normalized = normalizeDeckName(newName)
+
+  const { data, error } = await supabase.rpc('rename_deck_subtree', {
+    p_deck_id: deckId,
+    p_new_name: normalized,
+  })
 
   if (error) {
     throw new Error(error.message)
   }
 
-  return data as Deck
+  const payload = (data ?? {}) as { new_name?: unknown; renamed_count?: unknown }
+  return {
+    new_name:
+      typeof payload.new_name === 'string' ? payload.new_name : normalized,
+    renamed_count:
+      typeof payload.renamed_count === 'number' ? payload.renamed_count : 1,
+  }
 }
 
 export async function fetchNoteTypes(userId: string): Promise<NoteType[]> {
   const { data, error } = await supabase
     .from('note_types')
-    .select('id, user_id, name, fields, front_template, back_template, css, created_at')
+    .select(NOTE_TYPE_SELECT_COLS)
     .eq('user_id', userId)
     .order('created_at', { ascending: true })
 
@@ -167,17 +480,22 @@ export function ensureDefaultBasicNoteType(userId: string): Promise<NoteType[]> 
       return existing
     }
 
+    const basicPreset = DEFAULT_NOTE_TYPE_PRESETS[0]
+    const payload = buildNoteTypeFromPreset(basicPreset)
+
     const { data, error } = await supabase
       .from('note_types')
       .insert({
         user_id: userId,
-        name: DEFAULT_BASIC_NOTE_TYPE.name,
-        fields: [...DEFAULT_BASIC_NOTE_TYPE.fields],
-        front_template: DEFAULT_BASIC_NOTE_TYPE.front_template,
-        back_template: DEFAULT_BASIC_NOTE_TYPE.back_template,
-        css: DEFAULT_BASIC_NOTE_TYPE.css,
+        name: payload.name,
+        kind: payload.kind,
+        fields: payload.fields,
+        templates: payload.templates,
+        front_template: payload.front_template,
+        back_template: payload.back_template,
+        css: payload.css,
       })
-      .select('id, user_id, name, fields, front_template, back_template, css, created_at')
+      .select(NOTE_TYPE_SELECT_COLS)
       .single()
 
     if (error) {
@@ -195,9 +513,9 @@ export function ensureDefaultBasicNoteType(userId: string): Promise<NoteType[]> 
 
 export interface NoteTypeInput {
   name: string
+  kind: NoteTypeKind
   fields: string[]
-  front_template: string
-  back_template: string
+  templates: CardTemplate[]
   css: string
 }
 
@@ -205,17 +523,31 @@ export async function createNoteType(
   userId: string,
   input: NoteTypeInput,
 ): Promise<NoteType> {
+  const orderedTemplates = input.templates
+    .slice()
+    .sort((a, b) => a.ord - b.ord)
+    .map((tpl, idx) => ({
+      id: tpl.id || generateTemplateId(),
+      name: tpl.name.trim() || (input.kind === 'cloze' ? 'Cloze' : `Card ${idx + 1}`),
+      ord: idx,
+      qfmt: tpl.qfmt,
+      afmt: tpl.afmt,
+      deck_override_id: tpl.deck_override_id ?? null,
+    }))
+
   const { data, error } = await supabase
     .from('note_types')
     .insert({
       user_id: userId,
       name: input.name.trim(),
+      kind: input.kind,
       fields: input.fields,
-      front_template: input.front_template,
-      back_template: input.back_template,
+      templates: orderedTemplates,
+      front_template: orderedTemplates[0]?.qfmt ?? '',
+      back_template: orderedTemplates[0]?.afmt ?? '',
       css: input.css,
     })
-    .select('id, user_id, name, fields, front_template, back_template, css, created_at')
+    .select(NOTE_TYPE_SELECT_COLS)
     .single()
 
   if (error) {
@@ -230,18 +562,32 @@ export async function updateNoteType(
   noteTypeId: string,
   input: NoteTypeInput,
 ): Promise<NoteType> {
+  const orderedTemplates = input.templates
+    .slice()
+    .sort((a, b) => a.ord - b.ord)
+    .map((tpl, idx) => ({
+      id: tpl.id || generateTemplateId(),
+      name: tpl.name.trim() || (input.kind === 'cloze' ? 'Cloze' : `Card ${idx + 1}`),
+      ord: idx,
+      qfmt: tpl.qfmt,
+      afmt: tpl.afmt,
+      deck_override_id: tpl.deck_override_id ?? null,
+    }))
+
   const { data, error } = await supabase
     .from('note_types')
     .update({
       name: input.name.trim(),
+      kind: input.kind,
       fields: input.fields,
-      front_template: input.front_template,
-      back_template: input.back_template,
+      templates: orderedTemplates,
+      front_template: orderedTemplates[0]?.qfmt ?? '',
+      back_template: orderedTemplates[0]?.afmt ?? '',
       css: input.css,
     })
     .eq('user_id', userId)
     .eq('id', noteTypeId)
-    .select('id, user_id, name, fields, front_template, back_template, css, created_at')
+    .select(NOTE_TYPE_SELECT_COLS)
     .single()
 
   if (error) {
@@ -251,32 +597,367 @@ export async function updateNoteType(
   return normalizeNoteType(data as Record<string, unknown>)
 }
 
-export interface CreateNoteWithCardInput {
+/**
+ * Counts existing cards for a specific Note Type and card `ord`.
+ */
+export async function countCardsForCardType(
+  userId: string,
+  noteTypeId: string,
+  ord: number,
+): Promise<number> {
+  const { count, error } = await supabase
+    .from('cards')
+    .select('id, notes!inner(note_type_id)', { count: 'exact', head: true })
+    .eq('user_id', userId)
+    .eq('ord', ord)
+    .eq('notes.note_type_id', noteTypeId)
+
+  if (error) {
+    throw new Error(error.message)
+  }
+
+  return count ?? 0
+}
+
+/**
+ * Atomically deletes a Card Type (`ord`) and re-indexes remaining cards & templates.
+ */
+export async function deleteCardTypeAndReindex(
+  noteTypeId: string,
+  deletedOrd: number,
+): Promise<{ deleted_cards: number; templates: CardTemplate[] }> {
+  const { data, error } = await supabase.rpc('delete_card_type_and_reindex', {
+    p_note_type_id: noteTypeId,
+    p_deleted_ord: deletedOrd,
+  })
+
+  if (error) {
+    throw new Error(error.message)
+  }
+
+  const payload = (data ?? {}) as {
+    deleted_cards?: unknown
+    templates?: unknown
+  }
+
+  return {
+    deleted_cards:
+      typeof payload.deleted_cards === 'number' ? payload.deleted_cards : 0,
+    templates: normalizeTemplatesArray(payload.templates, 'standard', '', ''),
+  }
+}
+
+/**
+ * Atomically reorders Card Types and remaps `cards.ord` without unique key collisions.
+ */
+export async function reorderCardTypes(
+  noteTypeId: string,
+  oldToNew: Record<number, number>,
+): Promise<CardTemplate[]> {
+  const jsonMap: Record<string, number> = {}
+  for (const [oldOrd, newOrd] of Object.entries(oldToNew)) {
+    jsonMap[String(oldOrd)] = newOrd
+  }
+
+  const { data, error } = await supabase.rpc('reorder_card_types', {
+    p_note_type_id: noteTypeId,
+    p_old_to_new: jsonMap,
+  })
+
+  if (error) {
+    throw new Error(error.message)
+  }
+
+  return normalizeTemplatesArray(data, 'standard', '', '')
+}
+
+/**
+ * Moves all existing cards of a given Note Type + `ord` to `targetDeckId`.
+ */
+export async function moveCardTypeCardsToDeck(
+  userId: string,
+  noteTypeId: string,
+  ord: number,
+  targetDeckId: string,
+): Promise<number> {
+  const cardIds: string[] = []
+  let offset = 0
+
+  while (true) {
+    const { data, error } = await supabase
+      .from('cards')
+      .select('id, notes!inner(note_type_id)')
+      .eq('user_id', userId)
+      .eq('ord', ord)
+      .eq('notes.note_type_id', noteTypeId)
+      .order('id', { ascending: true })
+      .range(offset, offset + PAGE_SIZE - 1)
+
+    if (error) {
+      throw new Error(error.message)
+    }
+
+    const batch = data ?? []
+    for (const row of batch) {
+      if (row.id) cardIds.push(String(row.id))
+    }
+
+    if (batch.length < PAGE_SIZE) break
+    offset += PAGE_SIZE
+  }
+
+  if (cardIds.length === 0) return 0
+
+  await bulkChangeCardsDeck(userId, cardIds, targetDeckId)
+  return cardIds.length
+}
+
+/**
+ * Retroactively scans all existing notes of `noteType` (paginated) and generates
+ * any missing cards whose Front template now evaluates non-empty.
+ * Routing rule (Anki parity):
+ * 1. If the Card Type has a valid `deck_override_id`, route there.
+ * 2. Otherwise, use the `deck_id` of the note's existing sibling card with the lowest `ord`.
+ * 3. Only if the note has 0 cards, fall back to the first available deck.
+ */
+export async function generateMissingCardsForNoteType(
+  userId: string,
+  noteType: NoteType,
+  allDecks: readonly Pick<Deck, 'id' | 'name'>[],
+): Promise<{ createdCount: number }> {
+  if (allDecks.length === 0) {
+    return { createdCount: 0 }
+  }
+
+  const validDeckIds = new Set(allDecks.map((d) => d.id))
+  const fallbackDefaultDeckId = allDecks[0].id
+  const scheduler = await getFsrsScheduler()
+
+  // Fetch all notes of this note type
+  const notes: Note[] = []
+  let offset = 0
+  while (true) {
+    const { data, error } = await supabase
+      .from('notes')
+      .select('id, user_id, note_type_id, fields, tags, created_at')
+      .eq('user_id', userId)
+      .eq('note_type_id', noteType.id)
+      .order('id', { ascending: true })
+      .range(offset, offset + PAGE_SIZE - 1)
+
+    if (error) throw new Error(error.message)
+    const batch = data ?? []
+    for (const row of batch) {
+      notes.push({
+        id: String(row.id),
+        user_id: String(row.user_id),
+        note_type_id: String(row.note_type_id),
+        fields: normalizeNoteFields(row.fields),
+        tags: normalizeTagsArray(row.tags),
+        created_at: typeof row.created_at === 'string' ? row.created_at : '',
+      })
+    }
+    if (batch.length < PAGE_SIZE) break
+    offset += PAGE_SIZE
+  }
+
+  if (notes.length === 0) {
+    return { createdCount: 0 }
+  }
+
+  // Fetch existing cards for these notes
+  const existingByNote = new Map<
+    string,
+    Array<{ ord: number; deck_id: string }>
+  >()
+  const noteIds = notes.map((n) => n.id)
+  for (let i = 0; i < noteIds.length; i += BULK_UPDATE_BATCH_SIZE) {
+    const chunk = noteIds.slice(i, i + BULK_UPDATE_BATCH_SIZE)
+    const { data, error } = await supabase
+      .from('cards')
+      .select('note_id, ord, deck_id')
+      .eq('user_id', userId)
+      .in('note_id', chunk)
+
+    if (error) throw new Error(error.message)
+    for (const row of data ?? []) {
+      const nId = String(row.note_id)
+      const list = existingByNote.get(nId) ?? []
+      list.push({
+        ord: typeof row.ord === 'number' ? row.ord : 0,
+        deck_id: String(row.deck_id),
+      })
+      existingByNote.set(nId, list)
+    }
+  }
+
+  const now = new Date()
+  const nowIso = now.toISOString()
+  const rowsToInsert: Array<{
+    user_id: string
+    note_id: string
+    deck_id: string
+    ord: number
+    fsrs_state: KiokuFsrsCard
+    due: string
+  }> = []
+
+  for (const note of notes) {
+    const existingCards = existingByNote.get(note.id) ?? []
+    const existingOrds = new Set(existingCards.map((c) => c.ord))
+
+    // Sibling card with the lowest ord determines fallback deck for non-overridden cards
+    existingCards.sort((a, b) => a.ord - b.ord)
+    const siblingDeckId =
+      existingCards[0]?.deck_id && validDeckIds.has(existingCards[0].deck_id)
+        ? existingCards[0].deck_id
+        : fallbackDefaultDeckId
+
+    const expectedOrds = computeExpectedCardOrds(noteType, note.fields, note.tags)
+    for (const ord of expectedOrds) {
+      if (existingOrds.has(ord)) continue
+      const tpl = getCardTemplateForOrd(noteType, ord)
+      const { deckId } = resolveCardDeckId(tpl, siblingDeckId, validDeckIds)
+      rowsToInsert.push({
+        user_id: userId,
+        note_id: note.id,
+        deck_id: deckId,
+        ord,
+        fsrs_state: scheduler.newCard({ now }),
+        due: nowIso,
+      })
+    }
+  }
+
+  let createdCount = 0
+  for (let i = 0; i < rowsToInsert.length; i += IMPORT_INSERT_BATCH_SIZE) {
+    const batch = rowsToInsert.slice(i, i + IMPORT_INSERT_BATCH_SIZE)
+    const { error } = await supabase.from('cards').insert(batch)
+    if (error) throw new Error(error.message)
+    createdCount += batch.length
+  }
+
+  return { createdCount }
+}
+
+/**
+ * Fetches one sample existing note for a Note Type (for live preview in Note Types editor).
+ */
+export async function fetchSampleNoteForNoteType(
+  userId: string,
+  noteTypeId: string,
+): Promise<Note | null> {
+  const { data, error } = await supabase
+    .from('notes')
+    .select('id, user_id, note_type_id, fields, tags, created_at')
+    .eq('user_id', userId)
+    .eq('note_type_id', noteTypeId)
+    .order('created_at', { ascending: false })
+    .limit(1)
+    .maybeSingle()
+
+  if (error || !data) return null
+
+  return {
+    id: String(data.id),
+    user_id: String(data.user_id),
+    note_type_id: String(data.note_type_id),
+    fields: normalizeNoteFields(data.fields),
+    tags: normalizeTagsArray(data.tags),
+    created_at: typeof data.created_at === 'string' ? data.created_at : '',
+  }
+}
+
+export interface CreateNoteWithCardsInput {
   userId: string
-  noteTypeId: string
+  noteType: NoteType
   deckId: string
   fields: Record<string, string>
+  tags?: string[]
+  allDecks: readonly Pick<Deck, 'id' | 'name'>[]
+}
+
+export interface CreateNoteWithCardsResult {
+  noteId: string
+  cardIds: string[]
+  createdCount: number
+  overriddenDeckNames: string[]
 }
 
 /**
  * Strictly follows Anki data architecture:
- * 1. Inserts 1 row into `notes` linked ONLY to `note_type_id` (never `deck_id`).
- * 2. Inserts 1 row into `cards` linked to `note_id` and `deck_id`, with `fsrs_state`
- *    initialized via `scheduler.newCard({ now })` and `due` set to `now`.
+ * 1. Evaluates `computeExpectedCardOrds` and blocks save if 0 cards would be generated.
+ * 2. Inserts 1 row into `notes` linked ONLY to `note_type_id` (never `deck_id`).
+ * 3. Inserts 1 row into `cards` per valid `ord`, routing each card to its template's
+ *    `deck_override_id` (if set and deck exists) or the chosen `deckId`.
  */
-export async function createNoteWithCard(input: CreateNoteWithCardInput): Promise<{
-  noteId: string
-  cardId: string
-}> {
+const RANDOM_INSERTION_SPAN_MS = 365 * 86_400_000
+
+async function buildDeckInsertionOrderMap(
+  userId: string,
+  allDecks: readonly Pick<Deck, 'id' | 'name'>[],
+): Promise<Map<string, 'sequential' | 'random'>> {
+  const map = new Map<string, 'sequential' | 'random'>()
+  try {
+    const presets = await fetchDeckPresets(userId)
+    const presetsById = new Map(presets.map((p) => [p.id, p]))
+    const defaultPreset = presets.find((p) => p.is_default) ?? presets[0] ?? null
+    for (const d of allDecks) {
+      const presetId = 'preset_id' in d ? (d as Deck).preset_id : null
+      const preset = (presetId ? presetsById.get(presetId) : undefined) ?? defaultPreset
+      map.set(d.id, preset?.insertion_order === 'random' ? 'random' : 'sequential')
+    }
+  } catch {
+    // Default safely to sequential if presets aren't available
+  }
+  return map
+}
+
+function computeNewCardDueIso(
+  now: Date,
+  insertionOrder: 'sequential' | 'random' | undefined,
+): string {
+  if (insertionOrder === 'random') {
+    const offsetMs = Math.floor(Math.random() * RANDOM_INSERTION_SPAN_MS)
+    return new Date(now.getTime() - offsetMs).toISOString()
+  }
+  return now.toISOString()
+}
+
+export async function createNoteWithCards(
+  input: CreateNoteWithCardsInput,
+): Promise<CreateNoteWithCardsResult> {
+  const tags = input.tags ?? []
+  const expectedOrds = computeExpectedCardOrds(
+    input.noteType,
+    input.fields,
+    tags,
+  )
+
+  if (expectedOrds.length === 0) {
+    if (input.noteType.kind === 'cloze') {
+      throw new Error(
+        'No cloze 1 found on note. Wrap text like {{c1::answer}} or {{c1::answer::hint}}.',
+      )
+    }
+    throw new Error('Front template is empty — no cards would be generated.')
+  }
+
+  const validDeckIds = new Set(input.allDecks.map((d) => d.id))
+  const deckNameById = new Map(input.allDecks.map((d) => [d.id, d.name]))
   const now = new Date()
-  const fsrsState = await createNewFsrsCard(now)
+  const [scheduler, insertionOrderByDeck] = await Promise.all([
+    getFsrsScheduler(),
+    buildDeckInsertionOrderMap(input.userId, input.allDecks),
+  ])
 
   const { data: noteRow, error: noteError } = await supabase
     .from('notes')
     .insert({
       user_id: input.userId,
-      note_type_id: input.noteTypeId,
+      note_type_id: input.noteType.id,
       fields: input.fields,
+      tags,
     })
     .select('id')
     .single()
@@ -286,46 +967,75 @@ export async function createNoteWithCard(input: CreateNoteWithCardInput): Promis
   }
 
   const noteId = String(noteRow.id)
+  const overriddenNames = new Set<string>()
 
-  const { data: cardRow, error: cardError } = await supabase
-    .from('cards')
-    .insert({
+  const cardRows = expectedOrds.map((ord) => {
+    const tpl = getCardTemplateForOrd(input.noteType, ord)
+    const resolved = resolveCardDeckId(tpl, input.deckId, validDeckIds)
+    if (resolved.isOverride && resolved.deckId !== input.deckId) {
+      const name = deckNameById.get(resolved.deckId)
+      if (name) overriddenNames.add(name)
+    }
+    return {
       user_id: input.userId,
       note_id: noteId,
-      deck_id: input.deckId,
-      fsrs_state: fsrsState,
-      due: now.toISOString(),
-    })
-    .select('id')
-    .single()
+      deck_id: resolved.deckId,
+      ord,
+      fsrs_state: scheduler.newCard({ now }),
+      due: computeNewCardDueIso(now, insertionOrderByDeck.get(resolved.deckId)),
+    }
+  })
 
-  if (cardError || !cardRow) {
-    // Clean up orphaned note if card creation failed
+  const { data: insertedCards, error: cardsError } = await supabase
+    .from('cards')
+    .insert(cardRows)
+    .select('id')
+
+  if (cardsError || !insertedCards) {
     await supabase.from('notes').delete().eq('user_id', input.userId).eq('id', noteId)
-    throw new Error(cardError?.message ?? 'Failed to create card for note.')
+    throw new Error(cardsError?.message ?? 'Failed to create cards for note.')
   }
 
   return {
     noteId,
-    cardId: String(cardRow.id),
+    cardIds: insertedCards.map((c) => String(c.id)),
+    createdCount: insertedCards.length,
+    overriddenDeckNames: Array.from(overriddenNames),
   }
 }
 
-export interface UpdateNoteAndCardInput {
+export interface UpdateNoteAndSyncCardsInput {
   userId: string
   noteId: string
-  cardId: string
-  noteTypeId: string
-  deckId: string
+  noteType: NoteType
   fields: Record<string, string>
+  tags?: string[]
+  allDecks: readonly Pick<Deck, 'id' | 'name'>[]
 }
 
-export async function updateNoteAndCardDeck(input: UpdateNoteAndCardInput): Promise<void> {
+export interface UpdateNoteAndSyncCardsResult {
+  addedCount: number
+  emptyCardCount: number
+  overriddenDeckNames: string[]
+}
+
+/**
+ * Updates an existing note (NO deck change — notes have no deck) and:
+ * - Inserts any newly valid cards (`ord` not yet present) routed to `deck_override_id`
+ *   or the lowest-`ord` sibling card's `deck_id`.
+ * - NEVER deletes existing cards whose Front became empty (preserving FSRS history),
+ *   returning `emptyCardCount` so the UI can remind the user about Empty Cards.
+ */
+export async function updateNoteAndSyncCards(
+  input: UpdateNoteAndSyncCardsInput,
+): Promise<UpdateNoteAndSyncCardsResult> {
+  const tags = input.tags ?? []
+
   const { error: noteError } = await supabase
     .from('notes')
     .update({
-      note_type_id: input.noteTypeId,
       fields: input.fields,
+      tags,
     })
     .eq('user_id', input.userId)
     .eq('id', input.noteId)
@@ -334,17 +1044,269 @@ export async function updateNoteAndCardDeck(input: UpdateNoteAndCardInput): Prom
     throw new Error(noteError.message)
   }
 
-  const { error: cardError } = await supabase
+  const { data: existingCardsData, error: existingErr } = await supabase
     .from('cards')
-    .update({
-      deck_id: input.deckId,
-      updated_at: new Date().toISOString(),
-    })
+    .select('id, ord, deck_id')
     .eq('user_id', input.userId)
-    .eq('id', input.cardId)
+    .eq('note_id', input.noteId)
+    .order('ord', { ascending: true })
 
-  if (cardError) {
-    throw new Error(cardError.message)
+  if (existingErr) {
+    throw new Error(existingErr.message)
+  }
+
+  const existingCards = (existingCardsData ?? []).map((row) => ({
+    id: String(row.id),
+    ord: typeof row.ord === 'number' ? row.ord : 0,
+    deck_id: String(row.deck_id),
+  }))
+
+  const expectedOrds = computeExpectedCardOrds(input.noteType, input.fields, tags)
+  const expectedOrdSet = new Set(expectedOrds)
+  const existingOrdSet = new Set(existingCards.map((c) => c.ord))
+
+  const emptyCardCount = existingCards.filter(
+    (c) => !expectedOrdSet.has(c.ord),
+  ).length
+
+  const missingOrds = expectedOrds.filter((ord) => !existingOrdSet.has(ord))
+  const overriddenNames = new Set<string>()
+  let addedCount = 0
+
+  if (missingOrds.length > 0 && input.allDecks.length > 0) {
+    const validDeckIds = new Set(input.allDecks.map((d) => d.id))
+    const deckNameById = new Map(input.allDecks.map((d) => [d.id, d.name]))
+
+    existingCards.sort((a, b) => a.ord - b.ord)
+    const siblingDeckId =
+      existingCards[0]?.deck_id && validDeckIds.has(existingCards[0].deck_id)
+        ? existingCards[0].deck_id
+        : input.allDecks[0].id
+
+    const now = new Date()
+    const nowIso = now.toISOString()
+    const scheduler = await getFsrsScheduler()
+
+    const newRows = missingOrds.map((ord) => {
+      const tpl = getCardTemplateForOrd(input.noteType, ord)
+      const resolved = resolveCardDeckId(tpl, siblingDeckId, validDeckIds)
+      if (resolved.isOverride && resolved.deckId !== siblingDeckId) {
+        const name = deckNameById.get(resolved.deckId)
+        if (name) overriddenNames.add(name)
+      }
+      return {
+        user_id: input.userId,
+        note_id: input.noteId,
+        deck_id: resolved.deckId,
+        ord,
+        fsrs_state: scheduler.newCard({ now }),
+        due: nowIso,
+      }
+    })
+
+    const { error: insertErr } = await supabase.from('cards').insert(newRows)
+    if (insertErr) {
+      throw new Error(insertErr.message)
+    }
+    addedCount = newRows.length
+  }
+
+  return {
+    addedCount,
+    emptyCardCount,
+    overriddenDeckNames: Array.from(overriddenNames),
+  }
+}
+
+/**
+ * Duplicates a note from Browse: copies note type, fields, and tags, and
+ * generates fresh New cards — routing overridden Card Types to `deck_override_id`
+ * and non-overridden cards to the clicked card's `deck_id`.
+ */
+export async function duplicateNoteFromCard(
+  userId: string,
+  sourceCard: CardWithNote,
+  noteType: NoteType,
+  allDecks: readonly Pick<Deck, 'id' | 'name'>[],
+): Promise<CreateNoteWithCardsResult> {
+  return createNoteWithCards({
+    userId,
+    noteType,
+    deckId: sourceCard.deck_id,
+    fields: { ...sourceCard.note.fields },
+    tags: [...sourceCard.note.tags],
+    allDecks,
+  })
+}
+
+export interface EmptyCardEntry {
+  cardId: string
+  noteId: string
+  ord: number
+  deckId: string
+  deckName: string
+  noteTypeName: string
+  cardTypeName: string
+  snippet: string
+}
+
+/**
+ * Scans all notes and cards in paginated batches to find any existing cards
+ * whose `ord` is no longer in `computeExpectedCardOrds(noteType, note.fields)`.
+ */
+export async function scanEmptyCards(
+  userId: string,
+  decks: readonly Pick<Deck, 'id' | 'name'>[],
+  noteTypes: readonly NoteType[],
+): Promise<EmptyCardEntry[]> {
+  const deckNameById = new Map(decks.map((d) => [d.id, d.name]))
+  const noteTypeById = new Map(noteTypes.map((nt) => [nt.id, nt]))
+
+  const notesById = new Map<string, Note>()
+  let offset = 0
+  while (true) {
+    const { data, error } = await supabase
+      .from('notes')
+      .select('id, user_id, note_type_id, fields, tags, created_at')
+      .eq('user_id', userId)
+      .order('id', { ascending: true })
+      .range(offset, offset + PAGE_SIZE - 1)
+
+    if (error) throw new Error(error.message)
+    const batch = data ?? []
+    for (const row of batch) {
+      const note: Note = {
+        id: String(row.id),
+        user_id: String(row.user_id),
+        note_type_id: String(row.note_type_id),
+        fields: normalizeNoteFields(row.fields),
+        tags: normalizeTagsArray(row.tags),
+        created_at: typeof row.created_at === 'string' ? row.created_at : '',
+      }
+      notesById.set(note.id, note)
+    }
+    if (batch.length < PAGE_SIZE) break
+    offset += PAGE_SIZE
+  }
+
+  // Precompute expected ord sets per note
+  const expectedOrdsByNoteId = new Map<string, Set<number>>()
+  for (const note of notesById.values()) {
+    const nt = noteTypeById.get(note.note_type_id)
+    if (!nt) continue
+    expectedOrdsByNoteId.set(
+      note.id,
+      new Set(computeExpectedCardOrds(nt, note.fields, note.tags)),
+    )
+  }
+
+  const emptyEntries: EmptyCardEntry[] = []
+  offset = 0
+  while (true) {
+    const { data, error } = await supabase
+      .from('cards')
+      .select('id, note_id, deck_id, ord')
+      .eq('user_id', userId)
+      .order('id', { ascending: true })
+      .range(offset, offset + PAGE_SIZE - 1)
+
+    if (error) throw new Error(error.message)
+    const batch = data ?? []
+
+    for (const row of batch) {
+      const noteId = String(row.note_id)
+      const note = notesById.get(noteId)
+      if (!note) continue
+      const nt = noteTypeById.get(note.note_type_id)
+      if (!nt) continue
+
+      const ord = typeof row.ord === 'number' ? row.ord : 0
+      const expectedSet = expectedOrdsByNoteId.get(noteId)
+      if (expectedSet && expectedSet.has(ord)) continue
+
+      const firstField = nt.fields[0]
+      const rawSnippet =
+        (firstField ? note.fields[firstField] : Object.values(note.fields)[0]) ?? ''
+      const snippet = stripHtmlToPlainText(rawSnippet).slice(0, 80) || '(Empty note)'
+      const deckId = String(row.deck_id)
+
+      emptyEntries.push({
+        cardId: String(row.id),
+        noteId,
+        ord,
+        deckId,
+        deckName: deckNameById.get(deckId) ?? 'Unknown Deck',
+        noteTypeName: nt.name,
+        cardTypeName: getCardTypeName(nt, ord),
+        snippet,
+      })
+    }
+
+    if (batch.length < PAGE_SIZE) break
+    offset += PAGE_SIZE
+  }
+
+  return emptyEntries
+}
+
+/**
+ * Deletes the specified empty cards, and optionally deletes any affected notes
+ * that have zero remaining cards across all decks. Never touches `revlog`.
+ */
+export async function deleteEmptyCards(
+  userId: string,
+  entries: readonly Pick<EmptyCardEntry, 'cardId' | 'noteId'>[],
+  deleteOrphanedNotes: boolean,
+): Promise<{ deletedCards: number; deletedNotes: number }> {
+  const uniqueCardIds = Array.from(new Set(entries.map((e) => e.cardId).filter(Boolean)))
+  if (uniqueCardIds.length === 0) {
+    return { deletedCards: 0, deletedNotes: 0 }
+  }
+
+  for (let i = 0; i < uniqueCardIds.length; i += BULK_UPDATE_BATCH_SIZE) {
+    const chunk = uniqueCardIds.slice(i, i + BULK_UPDATE_BATCH_SIZE)
+    const { error } = await supabase
+      .from('cards')
+      .delete()
+      .eq('user_id', userId)
+      .in('id', chunk)
+    if (error) throw new Error(error.message)
+  }
+
+  let deletedNotes = 0
+  if (deleteOrphanedNotes) {
+    const affectedNoteIds = Array.from(new Set(entries.map((e) => e.noteId).filter(Boolean)))
+    const stillReferenced = new Set<string>()
+
+    for (let i = 0; i < affectedNoteIds.length; i += BULK_UPDATE_BATCH_SIZE) {
+      const chunk = affectedNoteIds.slice(i, i + BULK_UPDATE_BATCH_SIZE)
+      const { data, error } = await supabase
+        .from('cards')
+        .select('note_id')
+        .eq('user_id', userId)
+        .in('note_id', chunk)
+      if (error) throw new Error(error.message)
+      for (const row of data ?? []) {
+        if (row.note_id) stillReferenced.add(String(row.note_id))
+      }
+    }
+
+    const orphaned = affectedNoteIds.filter((id) => !stillReferenced.has(id))
+    for (let i = 0; i < orphaned.length; i += BULK_UPDATE_BATCH_SIZE) {
+      const chunk = orphaned.slice(i, i + BULK_UPDATE_BATCH_SIZE)
+      const { error } = await supabase
+        .from('notes')
+        .delete()
+        .eq('user_id', userId)
+        .in('id', chunk)
+      if (error) throw new Error(error.message)
+      deletedNotes += chunk.length
+    }
+  }
+
+  return {
+    deletedCards: uniqueCardIds.length,
+    deletedNotes,
   }
 }
 
@@ -356,6 +1318,14 @@ export async function fetchBrowseCards(
 ): Promise<CardWithNote[]> {
   const decksById = new Map(decks.map((d) => [d.id, d.name]))
   const noteTypesById = new Map(noteTypes.map((nt) => [nt.id, nt]))
+  const filterDeckIds =
+    deckId === 'all'
+      ? null
+      : (() => {
+          const target = decks.find((d) => d.id === deckId)
+          return target ? getSubtreeDeckIds(target, decks) : [deckId]
+        })()
+
   const results: CardWithNote[] = []
   let offset = 0
 
@@ -364,9 +1334,9 @@ export async function fetchBrowseCards(
       .from('cards')
       .select(
         `
-        id, user_id, note_id, deck_id, fsrs_state, due, suspended, buried_until, created_at,
+        id, user_id, note_id, deck_id, ord, fsrs_state, due, suspended, buried_until, buried_until_date, created_at,
         notes!inner (
-          id, user_id, note_type_id, fields, created_at
+          id, user_id, note_type_id, fields, tags, created_at
         )
       `,
       )
@@ -374,8 +1344,8 @@ export async function fetchBrowseCards(
       .order('created_at', { ascending: false })
       .range(offset, offset + PAGE_SIZE - 1)
 
-    if (deckId !== 'all') {
-      query = query.eq('deck_id', deckId)
+    if (filterDeckIds !== null) {
+      query = query.in('deck_id', filterDeckIds)
     }
 
     const { data, error } = await query
@@ -396,26 +1366,35 @@ export async function fetchBrowseCards(
         user_id: String(noteRaw.user_id),
         note_type_id: String(noteRaw.note_type_id),
         fields: normalizeNoteFields(noteRaw.fields),
+        tags: normalizeTagsArray(noteRaw.tags),
         created_at: typeof noteRaw.created_at === 'string' ? noteRaw.created_at : '',
       }
 
       const noteType = noteTypesById.get(note.note_type_id)
       const cardDeckId = String(row.deck_id)
+      const ord = typeof row.ord === 'number' ? row.ord : 0
 
       results.push({
         id: String(row.id),
         user_id: String(row.user_id),
         note_id: String(row.note_id),
         deck_id: cardDeckId,
+        ord,
         fsrs_state: hydrateFsrsCard(row.fsrs_state),
         due: String(row.due),
         suspended: Boolean(row.suspended),
         buried_until: typeof row.buried_until === 'string' ? row.buried_until : null,
+        buried_until_date:
+          typeof row.buried_until_date === 'string' ? row.buried_until_date : null,
         created_at: typeof row.created_at === 'string' ? row.created_at : '',
         note,
         deckName: decksById.get(cardDeckId) ?? 'Unknown Deck',
         noteTypeName: noteType?.name ?? 'Unknown Type',
+        noteTypeKind: noteType?.kind ?? 'standard',
         noteTypeFields: noteType?.fields ?? Object.keys(note.fields),
+        cardTypeName: noteType
+          ? getCardTypeName(noteType, ord)
+          : `Card ${ord + 1}`,
       })
     }
 
@@ -425,8 +1404,6 @@ export async function fetchBrowseCards(
 
   return results
 }
-
-const BULK_UPDATE_BATCH_SIZE = 100
 
 export async function bulkChangeCardsDeck(
   userId: string,
@@ -480,12 +1457,17 @@ export async function bulkSetCardsBuriedUntil(
   const uniqueIds = Array.from(new Set(cardIds.filter(Boolean)))
   const nowIso = new Date().toISOString()
   const buriedValue = buriedUntil ? buriedUntil.toISOString() : null
+  const buriedDateValue = buriedUntil ? getStudyDayWindow().studyDate : null
 
   for (let i = 0; i < uniqueIds.length; i += BULK_UPDATE_BATCH_SIZE) {
     const chunk = uniqueIds.slice(i, i + BULK_UPDATE_BATCH_SIZE)
     const { error } = await supabase
       .from('cards')
-      .update({ buried_until: buriedValue, updated_at: nowIso })
+      .update({
+        buried_until: buriedValue,
+        buried_until_date: buriedDateValue,
+        updated_at: nowIso,
+      })
       .eq('user_id', userId)
       .in('id', chunk)
 
@@ -496,88 +1478,155 @@ export async function bulkSetCardsBuriedUntil(
 }
 
 /**
- * Queries actionable cards in the selected deck where `suspended` is false and
- * (`buried_until` is null or `buried_until <= now`), ordered by `due` ascending,
- * joined with their `notes` and `note_types`.
- * Includes New cards, Learning/Relearning cards due before next 4:00 AM local,
- * and Review cards with `due <= now`.
+ * Queries actionable cards across `selectedDeck` AND all of its descendant subdecks
+ * (`deck_id IN getSubtreeDeckIds(selectedDeck, allDecks)`).
+ * Each returned `StudyCard` carries its actual `deckName` from `card.deck_id`
+ * so `{{Deck}}` and `{{Subdeck}}` always resolve accurately.
  */
 export async function fetchDueStudyCards(
   userId: string,
-  deckId: string,
+  selectedDeck: Pick<Deck, 'id' | 'name'>,
+  allDecks: readonly Pick<Deck, 'id' | 'name'>[],
 ): Promise<StudyCard[]> {
   const now = new Date()
   const nowIso = now.toISOString()
+  const { studyDate } = getStudyDayWindow(now)
   const nextRolloverIso = getNextFourAmLocal(now).toISOString()
-
-  const { data, error } = await supabase
-    .from('cards')
-    .select(
-      `
-      id, user_id, note_id, deck_id, fsrs_state, due, suspended, buried_until, created_at,
-      notes!inner (
-        id, user_id, note_type_id, fields, created_at,
-        note_types!inner (
-          id, user_id, name, fields, front_template, back_template, css, created_at
-        )
-      )
-    `,
-    )
-    .eq('user_id', userId)
-    .eq('deck_id', deckId)
-    .eq('suspended', false)
-    .or(`buried_until.is.null,buried_until.lte.${nowIso}`)
-    .lt('due', nextRolloverIso)
-    .order('due', { ascending: true })
-
-  if (error) {
-    throw new Error(error.message)
-  }
+  const subtreeDeckIds = getSubtreeDeckIds(selectedDeck, allDecks)
+  const deckNameById = new Map(allDecks.map((d) => [d.id, d.name]))
 
   const studyCards: StudyCard[] = []
+  let offset = 0
 
-  for (const rawRow of data ?? []) {
-    const row = rawRow as Record<string, unknown>
-    const noteRaw = unwrapSingleRelation(
-      row.notes as Record<string, unknown> | Record<string, unknown>[] | null,
-    )
-    if (!noteRaw) continue
+  while (true) {
+    const { data, error } = await supabase
+      .from('cards')
+      .select(
+        `
+        id, user_id, note_id, deck_id, ord, fsrs_state, due, suspended, buried_until, buried_until_date, created_at,
+        notes!inner (
+          id, user_id, note_type_id, fields, tags, created_at,
+          note_types!inner (
+            id, user_id, name, kind, fields, templates, front_template, back_template, css, created_at
+          )
+        )
+      `,
+      )
+      .eq('user_id', userId)
+      .in('deck_id', subtreeDeckIds)
+      .eq('suspended', false)
+      .or(`buried_until.is.null,buried_until.lte.${nowIso}`)
+      .lt('due', nextRolloverIso)
+      .order('due', { ascending: true })
+      .range(offset, offset + PAGE_SIZE - 1)
 
-    const noteTypeRaw = unwrapSingleRelation(
-      noteRaw.note_types as Record<string, unknown> | Record<string, unknown>[] | null,
-    )
-    if (!noteTypeRaw) continue
-
-    const note: Note = {
-      id: String(noteRaw.id),
-      user_id: String(noteRaw.user_id),
-      note_type_id: String(noteRaw.note_type_id),
-      fields: normalizeNoteFields(noteRaw.fields),
-      created_at: typeof noteRaw.created_at === 'string' ? noteRaw.created_at : '',
+    if (error) {
+      throw new Error(error.message)
     }
 
-    const noteType = normalizeNoteType(noteTypeRaw)
-    const hydratedFsrs = hydrateFsrsCard(row.fsrs_state)
-    const candidate: StudyCard = {
-      id: String(row.id),
-      user_id: String(row.user_id),
-      note_id: String(row.note_id),
-      deck_id: String(row.deck_id),
-      fsrs_state: hydratedFsrs,
-      due: String(row.due),
-      suspended: Boolean(row.suspended),
-      buried_until: typeof row.buried_until === 'string' ? row.buried_until : null,
-      created_at: typeof row.created_at === 'string' ? row.created_at : '',
-      note,
-      noteType,
+    const batch = data ?? []
+    for (const rawRow of batch) {
+      const row = rawRow as Record<string, unknown>
+      const noteRaw = unwrapSingleRelation(
+        row.notes as Record<string, unknown> | Record<string, unknown>[] | null,
+      )
+      if (!noteRaw) continue
+
+      const noteTypeRaw = unwrapSingleRelation(
+        noteRaw.note_types as Record<string, unknown> | Record<string, unknown>[] | null,
+      )
+      if (!noteTypeRaw) continue
+
+      const note: Note = {
+        id: String(noteRaw.id),
+        user_id: String(noteRaw.user_id),
+        note_type_id: String(noteRaw.note_type_id),
+        fields: normalizeNoteFields(noteRaw.fields),
+        tags: normalizeTagsArray(noteRaw.tags),
+        created_at: typeof noteRaw.created_at === 'string' ? noteRaw.created_at : '',
+      }
+
+      const noteType = normalizeNoteType(noteTypeRaw)
+      const hydratedFsrs = hydrateFsrsCard(row.fsrs_state)
+      const cardDeckId = String(row.deck_id)
+      const ord = typeof row.ord === 'number' ? row.ord : 0
+
+      const candidate: StudyCard = {
+        id: String(row.id),
+        user_id: String(row.user_id),
+        note_id: String(row.note_id),
+        deck_id: cardDeckId,
+        deckName: deckNameById.get(cardDeckId) ?? selectedDeck.name,
+        ord,
+        fsrs_state: hydratedFsrs,
+        due: String(row.due),
+        suspended: Boolean(row.suspended),
+        buried_until: typeof row.buried_until === 'string' ? row.buried_until : null,
+        buried_until_date:
+          typeof row.buried_until_date === 'string' ? row.buried_until_date : null,
+        created_at: typeof row.created_at === 'string' ? row.created_at : '',
+        note,
+        noteType,
+      }
+
+      if (classifyCardQueue(candidate, now, studyDate) !== null) {
+        studyCards.push(candidate)
+      }
     }
 
-    if (classifyCardQueue(candidate, now) !== null) {
-      studyCards.push(candidate)
-    }
+    if (batch.length < PAGE_SIZE) break
+    offset += PAGE_SIZE
   }
 
   return studyCards
+}
+
+/**
+ * Counts existing Review cards scheduled per local `YYYY-MM-DD` over the next
+ * year so Easy Days can break ties toward lighter review days.
+ */
+export async function fetchUpcomingReviewLoadByDate(
+  userId: string,
+  deckIds: readonly string[],
+  now: Date = new Date(),
+): Promise<Map<string, number>> {
+  const load = new Map<string, number>()
+  if (deckIds.length === 0) return load
+
+  const startIso = now.toISOString()
+  const endIso = new Date(now.getTime() + 365 * 86_400_000).toISOString()
+  let offset = 0
+
+  while (true) {
+    const { data, error } = await supabase
+      .from('cards')
+      .select('id, due, fsrs_state')
+      .eq('user_id', userId)
+      .in('deck_id', [...deckIds])
+      .eq('suspended', false)
+      .gte('due', startIso)
+      .lte('due', endIso)
+      .order('id', { ascending: true })
+      .range(offset, offset + PAGE_SIZE - 1)
+
+    if (error) {
+      throw new Error(error.message)
+    }
+
+    const batch = data ?? []
+    for (const row of batch) {
+      if (readFsrsBucketKind(row.fsrs_state) !== 'review') continue
+      const dueDate = new Date(String(row.due))
+      if (Number.isNaN(dueDate.getTime())) continue
+      const key = `${dueDate.getFullYear()}-${String(dueDate.getMonth() + 1).padStart(2, '0')}-${String(dueDate.getDate()).padStart(2, '0')}`
+      load.set(key, (load.get(key) ?? 0) + 1)
+    }
+
+    if (batch.length < PAGE_SIZE) break
+    offset += PAGE_SIZE
+  }
+
+  return load
 }
 
 export interface SaveCardReviewInput {
@@ -585,13 +1634,9 @@ export interface SaveCardReviewInput {
   cardId: string
   updatedCard: KiokuFsrsCard
   revlog: KiokuFsrsRevlog
+  durationMs?: number
 }
 
-/**
- * Updates `cards` (`due`, `fsrs_state`, `buried_until`, `updated_at`) and appends
- * a row into `revlog` (`card_id`, `rating`, `fsrs_log`, `reviewed_at`),
- * returning the newly inserted `revlog` row ID for Undo.
- */
 export async function saveCardReview(input: SaveCardReviewInput): Promise<string> {
   const nowIso = new Date().toISOString()
 
@@ -601,6 +1646,7 @@ export async function saveCardReview(input: SaveCardReviewInput): Promise<string
       fsrs_state: input.updatedCard,
       due: input.updatedCard.dueAt.toISOString(),
       buried_until: null,
+      buried_until_date: null,
       updated_at: nowIso,
     })
     .eq('user_id', input.userId)
@@ -610,13 +1656,18 @@ export async function saveCardReview(input: SaveCardReviewInput): Promise<string
     throw new Error(cardError.message)
   }
 
+  const fsrsLogPayload =
+    typeof input.durationMs === 'number' && Number.isFinite(input.durationMs)
+      ? { ...input.revlog, duration_ms: Math.max(0, Math.round(input.durationMs)) }
+      : input.revlog
+
   const { data: revlogRow, error: revlogError } = await supabase
     .from('revlog')
     .insert({
       user_id: input.userId,
       card_id: input.cardId,
       rating: input.revlog.rating,
-      fsrs_log: input.revlog,
+      fsrs_log: fsrsLogPayload,
       reviewed_at: input.revlog.reviewTime.toISOString(),
     })
     .select('id')
@@ -634,21 +1685,22 @@ export interface UndoCardReviewInput {
   cardId: string
   restoredCard: KiokuFsrsCard
   revlogId: string
+  unsuspend?: boolean
 }
 
-/**
- * Restores the rolled-back card state in `cards` (`due`, `fsrs_state`, `updated_at`)
- * and deletes the single undone `revlog` row (the sole permitted deletion on `revlog`
- * per PROJECT_RULES.md).
- */
 export async function undoCardReview(input: UndoCardReviewInput): Promise<void> {
+  const updatePayload: Record<string, unknown> = {
+    fsrs_state: input.restoredCard,
+    due: input.restoredCard.dueAt.toISOString(),
+    updated_at: new Date().toISOString(),
+  }
+  if (input.unsuspend) {
+    updatePayload.suspended = false
+  }
+
   const { error: cardError } = await supabase
     .from('cards')
-    .update({
-      fsrs_state: input.restoredCard,
-      due: input.restoredCard.dueAt.toISOString(),
-      updated_at: new Date().toISOString(),
-    })
+    .update(updatePayload)
     .eq('user_id', input.userId)
     .eq('id', input.cardId)
 
@@ -671,11 +1723,13 @@ export async function buryCard(
   userId: string,
   cardId: string,
   buriedUntil: Date,
+  studyDate: string = getStudyDayWindow().studyDate,
 ): Promise<void> {
   const { error } = await supabase
     .from('cards')
     .update({
       buried_until: buriedUntil.toISOString(),
+      buried_until_date: studyDate,
       updated_at: new Date().toISOString(),
     })
     .eq('user_id', userId)
@@ -683,6 +1737,199 @@ export async function buryCard(
 
   if (error) {
     throw new Error(error.message)
+  }
+}
+
+/**
+ * Buries eligible sibling cards sharing `noteId` (`id !== excludeCardId`) by setting
+ * `buried_until_date = studyDate` according to the resolved preset's burying options.
+ * Returns the IDs of cards that were buried so the live queue can remove them immediately.
+ */
+export async function burySiblingCards(
+  userId: string,
+  noteId: string,
+  excludeCardId: string,
+  studyDate: string,
+  options: Pick<
+    ResolvedDeckOptions,
+    | 'bury_new_siblings'
+    | 'bury_review_siblings'
+    | 'bury_interday_learning_siblings'
+  >,
+  now: Date = new Date(),
+): Promise<string[]> {
+  if (
+    !options.bury_new_siblings &&
+    !options.bury_review_siblings &&
+    !options.bury_interday_learning_siblings
+  ) {
+    return []
+  }
+
+  const { data, error } = await supabase
+    .from('cards')
+    .select('id, suspended, buried_until, buried_until_date, due, fsrs_state')
+    .eq('user_id', userId)
+    .eq('note_id', noteId)
+    .neq('id', excludeCardId)
+    .eq('suspended', false)
+
+  if (error) {
+    throw new Error(error.message)
+  }
+
+  const idsToBury: string[] = []
+  for (const row of data ?? []) {
+    const like: QueueCardLike = {
+      due: typeof row.due === 'string' ? row.due : null,
+      suspended: Boolean(row.suspended),
+      buried_until: typeof row.buried_until === 'string' ? row.buried_until : null,
+      buried_until_date:
+        typeof row.buried_until_date === 'string' ? row.buried_until_date : null,
+      fsrs_state: row.fsrs_state,
+    }
+    if (isCardBuried(like, now, studyDate)) continue
+
+    const bucket = readFsrsBucketKind(like.fsrs_state)
+    const shouldBury =
+      (bucket === 'new' && options.bury_new_siblings) ||
+      (bucket === 'review' && options.bury_review_siblings) ||
+      (bucket === 'learn' &&
+        options.bury_interday_learning_siblings &&
+        isInterdayLearningCard(like, now))
+
+    if (shouldBury) {
+      idsToBury.push(String(row.id))
+    }
+  }
+
+  if (idsToBury.length === 0) return []
+
+  const { error: updateErr } = await supabase
+    .from('cards')
+    .update({
+      buried_until_date: studyDate,
+      updated_at: new Date().toISOString(),
+    })
+    .eq('user_id', userId)
+    .in('id', idsToBury)
+
+  if (updateErr) {
+    throw new Error(updateErr.message)
+  }
+
+  return idsToBury
+}
+
+/**
+ * Unburies all buried cards across a deck subtree (`buried_until_date = null, buried_until = null`).
+ */
+export async function unburyDeckSubtree(
+  userId: string,
+  deckIds: readonly string[],
+): Promise<number> {
+  const uniqueIds = Array.from(new Set(deckIds.filter(Boolean)))
+  if (uniqueIds.length === 0) return 0
+
+  const nowIso = new Date().toISOString()
+  let unburiedCount = 0
+
+  for (let i = 0; i < uniqueIds.length; i += BULK_UPDATE_BATCH_SIZE) {
+    const chunk = uniqueIds.slice(i, i + BULK_UPDATE_BATCH_SIZE)
+    const { data, error } = await supabase
+      .from('cards')
+      .update({
+        buried_until_date: null,
+        buried_until: null,
+        updated_at: nowIso,
+      })
+      .eq('user_id', userId)
+      .in('deck_id', chunk)
+      .or('buried_until_date.not.is.null,buried_until.not.is.null')
+      .select('id')
+
+    if (error) {
+      throw new Error(error.message)
+    }
+    unburiedCount += (data ?? []).length
+  }
+
+  return unburiedCount
+}
+
+/**
+ * Appends `tag` to `notes.tags` (case-insensitive deduplicated), returning `true`
+ * if the tag was newly added.
+ */
+export async function addTagToNote(
+  userId: string,
+  noteId: string,
+  tag: string,
+): Promise<boolean> {
+  const cleanTag = tag.trim()
+  if (!cleanTag) return false
+
+  const { data, error } = await supabase
+    .from('notes')
+    .select('tags')
+    .eq('user_id', userId)
+    .eq('id', noteId)
+    .single()
+
+  if (error) {
+    throw new Error(error.message)
+  }
+
+  const existing = normalizeTagsArray(data?.tags)
+  if (existing.some((t) => t.toLowerCase() === cleanTag.toLowerCase())) {
+    return false
+  }
+
+  const nextTags = [...existing, cleanTag]
+  const { error: updateErr } = await supabase
+    .from('notes')
+    .update({ tags: nextTags })
+    .eq('user_id', userId)
+    .eq('id', noteId)
+
+  if (updateErr) {
+    throw new Error(updateErr.message)
+  }
+
+  return true
+}
+
+export async function removeTagFromNote(
+  userId: string,
+  noteId: string,
+  tag: string,
+): Promise<void> {
+  const cleanTag = tag.trim().toLowerCase()
+  if (!cleanTag) return
+
+  const { data, error } = await supabase
+    .from('notes')
+    .select('tags')
+    .eq('user_id', userId)
+    .eq('id', noteId)
+    .single()
+
+  if (error) {
+    throw new Error(error.message)
+  }
+
+  const existing = normalizeTagsArray(data?.tags)
+  const nextTags = existing.filter((t) => t.toLowerCase() !== cleanTag)
+  if (nextTags.length === existing.length) return
+
+  const { error: updateErr } = await supabase
+    .from('notes')
+    .update({ tags: nextTags })
+    .eq('user_id', userId)
+    .eq('id', noteId)
+
+  if (updateErr) {
+    throw new Error(updateErr.message)
   }
 }
 
@@ -709,6 +1956,7 @@ export interface ImportNotesBatchInput {
   noteType: NoteType
   mappedRows: Record<string, string>[]
   duplicatePolicy: DuplicatePolicy
+  allDecks?: readonly Pick<Deck, 'id' | 'name'>[]
 }
 
 export interface ImportNotesResult {
@@ -716,10 +1964,6 @@ export interface ImportNotesResult {
   updated: number
   skipped: number
 }
-
-const IMPORT_INSERT_BATCH_SIZE = 100
-const IMPORT_UPDATE_CONCURRENCY = 20
-const PAGE_SIZE = 1000
 
 async function fetchExistingNoteKeyMap(
   userId: string,
@@ -762,8 +2006,8 @@ async function fetchExistingNoteKeyMap(
 
 /**
  * Batch-imports mapped note rows into `notes` (linked ONLY to `note_type_id`)
- * and initializes matching `cards` rows with `ts-fsrs` `scheduler.newCard({ now })`
- * in batches of 100, respecting Skip / Update / Import anyway duplicate policies.
+ * and initializes all valid `cards` per note via `computeExpectedCardOrds`
+ * (routing overridden Card Types to `deck_override_id`).
  */
 export async function importNotesBatch(
   input: ImportNotesBatchInput,
@@ -778,7 +2022,12 @@ export async function importNotesBatch(
         )
       : new Map<string, string>()
 
-  const toInsert: Record<string, string>[] = []
+  const validDeckIds = new Set(
+    (input.allDecks ?? [{ id: input.deckId, name: '' }]).map((d) => d.id),
+  )
+  validDeckIds.add(input.deckId)
+
+  const toInsert: Array<{ fields: Record<string, string>; ords: number[] }> = []
   const toUpdate = new Map<string, Record<string, string>>()
   const seenInsertKeys = new Set<string>()
   let skipped = 0
@@ -799,6 +2048,12 @@ export async function importNotesBatch(
       continue
     }
 
+    const expectedOrds = computeExpectedCardOrds(input.noteType, fullFields)
+    if (expectedOrds.length === 0) {
+      skipped += 1
+      continue
+    }
+
     const key = firstFieldName ? (fullFields[firstFieldName] ?? '').trim() : ''
 
     if (input.duplicatePolicy === 'skip' && key) {
@@ -807,7 +2062,7 @@ export async function importNotesBatch(
         continue
       }
       seenInsertKeys.add(key)
-      toInsert.push(fullFields)
+      toInsert.push({ fields: fullFields, ords: expectedOrds })
       continue
     }
 
@@ -818,39 +2073,44 @@ export async function importNotesBatch(
         continue
       }
       if (seenInsertKeys.has(key)) {
-        // Later row with same key in the same import overwrites the queued insert
         const existingIdx = toInsert.findIndex(
-          (item) => (item[firstFieldName] ?? '').trim() === key,
+          (item) => (item.fields[firstFieldName] ?? '').trim() === key,
         )
         if (existingIdx !== -1) {
-          toInsert[existingIdx] = fullFields
+          toInsert[existingIdx] = { fields: fullFields, ords: expectedOrds }
           continue
         }
       }
       seenInsertKeys.add(key)
-      toInsert.push(fullFields)
+      toInsert.push({ fields: fullFields, ords: expectedOrds })
       continue
     }
 
-    toInsert.push(fullFields)
+    toInsert.push({ fields: fullFields, ords: expectedOrds })
   }
 
   let added = 0
   if (toInsert.length > 0) {
-    const scheduler = await getFsrsScheduler()
+    const [scheduler, insertionOrderByDeck] = await Promise.all([
+      getFsrsScheduler(),
+      buildDeckInsertionOrderMap(
+        input.userId,
+        input.allDecks ?? [{ id: input.deckId, name: '' }],
+      ),
+    ])
 
     for (let i = 0; i < toInsert.length; i += IMPORT_INSERT_BATCH_SIZE) {
       const batch = toInsert.slice(i, i + IMPORT_INSERT_BATCH_SIZE)
       const now = new Date()
-      const nowIso = now.toISOString()
 
       const { data: insertedNotes, error: notesError } = await supabase
         .from('notes')
         .insert(
-          batch.map((fields) => ({
+          batch.map((item) => ({
             user_id: input.userId,
             note_type_id: input.noteType.id,
-            fields,
+            fields: item.fields,
+            tags: [],
           })),
         )
         .select('id')
@@ -860,17 +2120,34 @@ export async function importNotesBatch(
       }
 
       const insertedIds = insertedNotes.map((row) => String(row.id))
-      const cardRows = insertedIds.map((noteId) => ({
-        user_id: input.userId,
-        note_id: noteId,
-        deck_id: input.deckId,
-        fsrs_state: scheduler.newCard({ now }),
-        due: nowIso,
-      }))
+      const cardRows: Array<{
+        user_id: string
+        note_id: string
+        deck_id: string
+        ord: number
+        fsrs_state: KiokuFsrsCard
+        due: string
+      }> = []
+
+      for (let idx = 0; idx < insertedIds.length; idx += 1) {
+        const noteId = insertedIds[idx]
+        const ords = batch[idx]?.ords ?? [0]
+        for (const ord of ords) {
+          const tpl = getCardTemplateForOrd(input.noteType, ord)
+          const { deckId } = resolveCardDeckId(tpl, input.deckId, validDeckIds)
+          cardRows.push({
+            user_id: input.userId,
+            note_id: noteId,
+            deck_id: deckId,
+            ord,
+            fsrs_state: scheduler.newCard({ now }),
+            due: computeNewCardDueIso(now, insertionOrderByDeck.get(deckId)),
+          })
+        }
+      }
 
       const { error: cardsError } = await supabase.from('cards').insert(cardRows)
       if (cardsError) {
-        // Clean up orphaned notes from this failed batch
         await supabase
           .from('notes')
           .delete()
@@ -909,11 +2186,12 @@ export async function importNotesBatch(
 }
 
 /**
- * Returns the distinct `note_type_id` values present in `All Decks` or a specific deck.
+ * Returns the distinct `note_type_id` values present in `All Decks` or a deck subtree.
  */
 export async function fetchNoteTypeIdsInScope(
   userId: string,
   deckId: string | 'all',
+  allDecks?: readonly Pick<Deck, 'id' | 'name'>[],
 ): Promise<string[]> {
   const ids = new Set<string>()
   let offset = 0
@@ -942,12 +2220,18 @@ export async function fetchNoteTypeIdsInScope(
     return Array.from(ids)
   }
 
+  const targetDeck = allDecks?.find((d) => d.id === deckId)
+  const deckIds =
+    targetDeck && allDecks
+      ? getSubtreeDeckIds(targetDeck, allDecks)
+      : [deckId]
+
   while (true) {
     const { data, error } = await supabase
       .from('cards')
       .select('notes!inner(note_type_id)')
       .eq('user_id', userId)
-      .eq('deck_id', deckId)
+      .in('deck_id', deckIds)
       .range(offset, offset + PAGE_SIZE - 1)
 
     if (error) {
@@ -973,13 +2257,14 @@ export async function fetchNoteTypeIdsInScope(
 }
 
 /**
- * Fetches notes for Export matching the selected scope (`All Decks` or a deck)
+ * Fetches notes for Export matching the selected scope (`All Decks` or a deck subtree)
  * and `noteTypeId`, deduplicated by `note_id`.
  */
 export async function fetchExportableNotes(
   userId: string,
   deckId: string | 'all',
   noteTypeId: string,
+  allDecks?: readonly Pick<Deck, 'id' | 'name'>[],
 ): Promise<Note[]> {
   const byId = new Map<string, Note>()
   let offset = 0
@@ -988,7 +2273,7 @@ export async function fetchExportableNotes(
     while (true) {
       const { data, error } = await supabase
         .from('notes')
-        .select('id, user_id, note_type_id, fields, created_at')
+        .select('id, user_id, note_type_id, fields, tags, created_at')
         .eq('user_id', userId)
         .eq('note_type_id', noteTypeId)
         .order('created_at', { ascending: true })
@@ -1007,6 +2292,7 @@ export async function fetchExportableNotes(
             user_id: String(row.user_id),
             note_type_id: String(row.note_type_id),
             fields: normalizeNoteFields(row.fields),
+            tags: normalizeTagsArray(row.tags),
             created_at: typeof row.created_at === 'string' ? row.created_at : '',
           })
         }
@@ -1019,12 +2305,18 @@ export async function fetchExportableNotes(
     return Array.from(byId.values())
   }
 
+  const targetDeck = allDecks?.find((d) => d.id === deckId)
+  const deckIds =
+    targetDeck && allDecks
+      ? getSubtreeDeckIds(targetDeck, allDecks)
+      : [deckId]
+
   while (true) {
     const { data, error } = await supabase
       .from('cards')
-      .select('id, notes!inner(id, user_id, note_type_id, fields, created_at)')
+      .select('id, notes!inner(id, user_id, note_type_id, fields, tags, created_at)')
       .eq('user_id', userId)
-      .eq('deck_id', deckId)
+      .in('deck_id', deckIds)
       .eq('notes.note_type_id', noteTypeId)
       .order('created_at', { ascending: true })
       .range(offset, offset + PAGE_SIZE - 1)
@@ -1048,6 +2340,7 @@ export async function fetchExportableNotes(
           user_id: String(noteRel.user_id),
           note_type_id: String(noteRel.note_type_id),
           fields: normalizeNoteFields(noteRel.fields),
+          tags: normalizeTagsArray(noteRel.tags),
           created_at: typeof noteRel.created_at === 'string' ? noteRel.created_at : '',
         })
       }

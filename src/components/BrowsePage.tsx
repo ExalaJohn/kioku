@@ -13,16 +13,23 @@ import {
   bulkChangeCardsDeck,
   bulkSetCardsBuriedUntil,
   bulkSetCardsSuspended,
+  duplicateNoteFromCard,
   fetchBrowseCards,
 } from '../lib/db'
+import {
+  formatHierarchicalDeckOptionLabel,
+  getHierarchicalDeckOptions,
+} from '../lib/deckTree'
 import { deleteNotes } from '../lib/deleteService'
 import { formatFriendlyError } from '../lib/errors'
+import { isCardBuried } from '../lib/queueCounts'
 import type {
   CardWithNote,
   DeckWithCounts,
   EditingNoteTarget,
   NoteType,
 } from '../types/kioku'
+import { EmptyCardsModal } from './EmptyCardsModal'
 
 interface BrowsePageProps {
   userId: string
@@ -95,10 +102,14 @@ export function BrowsePage({
   const [selectMode, setSelectMode] = useState(false)
 
   const [busy, setBusy] = useState(false)
+  const [duplicatingCardId, setDuplicatingCardId] = useState<string | null>(null)
   const [actionError, setActionError] = useState<string | null>(null)
   const [showDeleteModal, setShowDeleteModal] = useState(false)
   const [showChangeDeckModal, setShowChangeDeckModal] = useState(false)
+  const [showEmptyCardsModal, setShowEmptyCardsModal] = useState(false)
   const [targetMoveDeckId, setTargetMoveDeckId] = useState<string>(decks[0]?.id ?? '')
+
+  const deckOptions = useMemo(() => getHierarchicalDeckOptions(decks), [decks])
 
   const longPressTimerRef = useRef<number | null>(null)
   const touchOriginRef = useRef<{ x: number; y: number } | null>(null)
@@ -169,9 +180,7 @@ export function BrowsePage({
       const secondaryText = secondaryField
         ? stripHtmlToPlainText(card.note.fields[secondaryField] ?? '')
         : ''
-      const isBuried =
-        card.buried_until !== null &&
-        new Date(card.buried_until).getTime() > loadedAtMs
+      const isBuried = isCardBuried(card, new Date(loadedAtMs))
 
       return {
         card,
@@ -194,6 +203,7 @@ export function BrowsePage({
         entry.secondaryText.toLowerCase().includes(query) ||
         entry.card.deckName.toLowerCase().includes(query) ||
         entry.card.noteTypeName.toLowerCase().includes(query) ||
+        entry.card.cardTypeName.toLowerCase().includes(query) ||
         (query === 'suspended' && entry.card.suspended) ||
         (query === 'buried' && entry.isBuried)
       )
@@ -242,6 +252,9 @@ export function BrowsePage({
   // Desktop keyboard shortcuts: Ctrl/Cmd+A, Escape, Delete / Ctrl+Delete
   useEffect(() => {
     function handleKeyDown(event: KeyboardEvent) {
+      if (showEmptyCardsModal) {
+        return
+      }
       if (showDeleteModal || showChangeDeckModal) {
         if (event.key === 'Escape' && !busy) {
           setShowDeleteModal(false)
@@ -282,6 +295,7 @@ export function BrowsePage({
       window.removeEventListener('keydown', handleKeyDown)
     }
   }, [
+    showEmptyCardsModal,
     showDeleteModal,
     showChangeDeckModal,
     busy,
@@ -468,6 +482,32 @@ export function BrowsePage({
     }
   }
 
+  async function handleDuplicateNote(card: CardWithNote) {
+    if (busy || duplicatingCardId) return
+    const noteType = noteTypes.find((nt) => nt.id === card.note.note_type_id)
+    if (!noteType) {
+      setActionError('Unable to find the Note Type for this card.')
+      return
+    }
+    setActionError(null)
+    setDuplicatingCardId(card.id)
+    try {
+      const res = await duplicateNoteFromCard(userId, card, noteType, decks)
+      const cardWord = res.createdCount === 1 ? 'card' : 'cards'
+      const overrideSuffix =
+        res.overriddenDeckNames.length > 0
+          ? ` (override → ${res.overriddenDeckNames.join(', ')})`
+          : ''
+      await refreshAfterBulkChange(
+        `Duplicated note · ${res.createdCount} ${cardWord} created${overrideSuffix}`,
+      )
+    } catch (err: unknown) {
+      setActionError(formatFriendlyError(err, 'Unable to duplicate note.'))
+    } finally {
+      setDuplicatingCardId(null)
+    }
+  }
+
   async function handleConfirmBulkDeleteNotes() {
     if (selectedUniqueNoteIds.length === 0 || busy) return
     setActionError(null)
@@ -505,6 +545,14 @@ export function BrowsePage({
         </div>
 
         <div className="flex items-center gap-1.5 sm:gap-2">
+          <button
+            type="button"
+            onClick={() => setShowEmptyCardsModal(true)}
+            className="min-h-[44px] rounded-md border border-border bg-surface px-3 text-xs font-medium text-text-muted transition-colors hover:bg-surface-subtle hover:text-text sm:min-h-[36px]"
+          >
+            Empty Cards
+          </button>
+
           <button
             type="button"
             aria-pressed={selectMode}
@@ -551,9 +599,9 @@ export function BrowsePage({
           className="min-h-[44px] w-full rounded-md border border-border bg-bg px-3 text-sm text-text focus:border-accent focus:outline-none sm:min-h-[38px]"
         >
           <option value="all">All Decks</option>
-          {decks.map((deck) => (
-            <option key={deck.id} value={deck.id}>
-              {deck.name}
+          {deckOptions.map((opt) => (
+            <option key={opt.id} value={opt.id}>
+              {formatHierarchicalDeckOptionLabel(opt)}
             </option>
           ))}
         </select>
@@ -596,6 +644,19 @@ export function BrowsePage({
           </div>
 
           <div className="flex flex-wrap items-center gap-1.5">
+            {selectedCount === 1 && (
+              <button
+                type="button"
+                disabled={busy || duplicatingCardId !== null}
+                onClick={() =>
+                  void handleDuplicateNote(activeSelectedEntries[0].card)
+                }
+                className="min-h-[36px] rounded-md border border-border bg-bg px-2.5 text-xs font-medium text-text transition-colors hover:bg-surface-subtle disabled:opacity-50"
+              >
+                {duplicatingCardId ? 'Duplicating…' : 'Duplicate Note'}
+              </button>
+            )}
+
             {decks.length > 0 && (
               <button
                 type="button"
@@ -749,13 +810,11 @@ export function BrowsePage({
 
                       <div className="min-w-0 flex-1">
                         <div className="mb-1 flex flex-wrap items-center gap-1.5 text-[11px]">
-                          {effectiveFilterDeckId === 'all' && (
-                            <span className="rounded-xs border border-border bg-bg px-1.5 py-0.5 font-medium text-text">
-                              {card.deckName}
-                            </span>
-                          )}
+                          <span className="rounded-xs border border-border bg-bg px-1.5 py-0.5 font-medium text-text">
+                            {card.deckName}
+                          </span>
                           <span className="rounded-xs border border-border bg-surface-subtle px-1.5 py-0.5 font-medium text-text-muted">
-                            {card.noteTypeName}
+                            {card.noteTypeName} · {card.cardTypeName}
                           </span>
                           {card.suspended ? (
                             <span className="font-medium text-stamp">Suspended</span>
@@ -789,22 +848,35 @@ export function BrowsePage({
                       </div>
                     </div>
 
-                    <button
-                      type="button"
-                      onClick={(e) => {
-                        e.stopPropagation()
-                        onEditNote({
-                          cardId: card.id,
-                          noteId: card.note.id,
-                          noteTypeId: card.note.note_type_id,
-                          deckId: card.deck_id,
-                          fields: card.note.fields,
-                        })
-                      }}
-                      className="min-h-[38px] shrink-0 rounded-md border border-border bg-surface px-2.5 text-xs font-medium text-text-muted transition-colors hover:bg-surface-subtle hover:text-text sm:min-h-[32px]"
-                    >
-                      Edit
-                    </button>
+                    <div className="flex shrink-0 items-center gap-1.5">
+                      <button
+                        type="button"
+                        disabled={duplicatingCardId === card.id || busy}
+                        onClick={(e) => {
+                          e.stopPropagation()
+                          void handleDuplicateNote(card)
+                        }}
+                        title="Duplicate this note into new cards"
+                        className="min-h-[38px] shrink-0 rounded-md border border-border bg-surface px-2.5 text-xs font-medium text-text-muted transition-colors hover:bg-surface-subtle hover:text-text disabled:opacity-45 sm:min-h-[32px]"
+                      >
+                        {duplicatingCardId === card.id ? '…' : 'Duplicate'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation()
+                          onEditNote({
+                            noteId: card.note.id,
+                            noteTypeId: card.note.note_type_id,
+                            fields: card.note.fields,
+                            tags: card.note.tags,
+                          })
+                        }}
+                        className="min-h-[38px] shrink-0 rounded-md border border-border bg-surface px-2.5 text-xs font-medium text-text-muted transition-colors hover:bg-surface-subtle hover:text-text sm:min-h-[32px]"
+                      >
+                        Edit
+                      </button>
+                    </div>
                   </div>
                 </li>
               )
@@ -843,9 +915,9 @@ export function BrowsePage({
               onChange={(e) => setTargetMoveDeckId(e.target.value)}
               className="mt-4 min-h-[44px] w-full rounded-md border border-border bg-bg px-3 text-sm text-text focus:border-accent focus:outline-none sm:min-h-[38px]"
             >
-              {decks.map((deck) => (
-                <option key={deck.id} value={deck.id}>
-                  {deck.name}
+              {deckOptions.map((opt) => (
+                <option key={opt.id} value={opt.id}>
+                  {formatHierarchicalDeckOptionLabel(opt)}
                 </option>
               ))}
             </select>
@@ -923,6 +995,20 @@ export function BrowsePage({
             </div>
           </div>
         </div>
+      )}
+      {/* Empty Cards Modal */}
+      {showEmptyCardsModal && (
+        <EmptyCardsModal
+          userId={userId}
+          decks={decks}
+          noteTypes={noteTypes}
+          onClose={() => setShowEmptyCardsModal(false)}
+          onChanged={async () => {
+            setReloadTick((prev) => prev + 1)
+            await onRefreshDecks()
+          }}
+          onNotify={onNotify}
+        />
       )}
     </section>
   )
