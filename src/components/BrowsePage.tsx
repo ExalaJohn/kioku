@@ -10,6 +10,14 @@ import {
 } from 'react'
 import { State } from 'ts-fsrs'
 import { useUndo } from '../contexts/UndoContext'
+import {
+  createDefaultBrowseViewState,
+  readPersistedBrowseViewState,
+  writePersistedBrowseViewState,
+  type BrowseFlagFilter,
+  type BrowseSortMode,
+  type BrowseStatusChip,
+} from '../lib/browseState'
 import { formatInterval, getNextFourAmLocal } from '../lib/cardRenderer'
 import {
   bulkChangeCardsDeck,
@@ -20,6 +28,7 @@ import {
   duplicateNoteFromCard,
   fetchBrowseCards,
   redoCardsReset,
+  redoNoteEditSnapshot,
   repositionNewCards,
   resetCards,
   restoreCardsBuriedSnapshots,
@@ -29,6 +38,7 @@ import {
   restoreCardsScheduleSnapshots,
   restoreCardsSuspendedSnapshots,
   restoreDeletedNotesSnapshot,
+  restoreNoteEditSnapshot,
   setCardsDueDate,
   snapshotNotesForDeletion,
   undoCardsReset,
@@ -58,9 +68,9 @@ import type {
   CardFlag,
   CardWithNote,
   DeckWithCounts,
-  EditingNoteTarget,
   NoteType,
 } from '../types/kioku'
+import { EditNoteModal, type EditNoteSavedPayload } from './EditNoteModal'
 import { EmptyCardsModal } from './EmptyCardsModal'
 import {
   RepositionModal,
@@ -79,10 +89,8 @@ interface BrowsePageProps {
   userId: string
   decks: DeckWithCounts[]
   noteTypes: NoteType[]
-  initialDeckId: string | 'all'
   onRefreshDecks: () => Promise<void>
   onAddNoteInDeck: (deckId: string) => void
-  onEditNote: (target: EditingNoteTarget) => void
   onNotify: (
     text: string,
     tone?: 'success' | 'info',
@@ -101,22 +109,6 @@ function stripHtmlToPlainText(html: string): string {
 
 type BrowseFsrsStateKind = 'new' | 'learning' | 'relearning' | 'review'
 
-type BrowseStatusChip =
-  | 'all'
-  | 'new'
-  | 'learning'
-  | 'review'
-  | 'due'
-  | 'suspended'
-  | 'buried'
-
-type BrowseSortMode =
-  | 'added-asc'
-  | 'added-desc'
-  | 'note-type'
-  | 'due-asc'
-  | 'state'
-
 type BrowseSearchStateOp =
   | 'new'
   | 'learn'
@@ -126,8 +118,6 @@ type BrowseSearchStateOp =
   | 'buried'
   | 'flagged'
 
-type BrowseFlagFilter = 'all' | 'flagged' | CardFlag
-
 interface ParsedBrowseSearch {
   includeStates: Set<BrowseSearchStateOp>
   excludeStates: Set<BrowseSearchStateOp>
@@ -135,6 +125,8 @@ interface ParsedBrowseSearch {
   excludeFlags: Set<CardFlag>
   includeNoteTypes: string[]
   excludeNoteTypes: string[]
+  includeTags: string[]
+  excludeTags: string[]
   textTerms: string[]
 }
 
@@ -183,6 +175,8 @@ function parseBrowseSearchQuery(raw: string): ParsedBrowseSearch {
     excludeFlags: new Set(),
     includeNoteTypes: [],
     excludeNoteTypes: [],
+    includeTags: [],
+    excludeTags: [],
     textTerms: [],
   }
 
@@ -230,12 +224,28 @@ function parseBrowseSearchQuery(raw: string): ParsedBrowseSearch {
         else parsed.includeNoteTypes.push(val)
         continue
       }
+
+      if (key === 'tag' && val) {
+        if (negated) parsed.excludeTags.push(val)
+        else parsed.includeTags.push(val)
+        continue
+      }
     }
 
     parsed.textTerms.push(token.toLowerCase())
   }
 
   return parsed
+}
+
+function matchesNoteTag(noteTags: readonly string[], targetLower: string): boolean {
+  for (const rawTag of noteTags) {
+    const normalized = rawTag.trim().toLowerCase()
+    if (normalized === targetLower || normalized.startsWith(`${targetLower}::`)) {
+      return true
+    }
+  }
+  return false
 }
 
 function parseTimestampMs(iso: string | null | undefined): number {
@@ -423,23 +433,36 @@ export function BrowsePage({
   userId,
   decks,
   noteTypes,
-  initialDeckId,
   onRefreshDecks,
   onAddNoteInDeck,
-  onEditNote,
   onNotify,
 }: BrowsePageProps) {
   const { pushUndo, clearUndo, undoVersion } = useUndo()
-  const [filterDeckId, setFilterDeckId] = useState<string | 'all'>(initialDeckId)
-  const [filterNoteTypeId, setFilterNoteTypeId] = useState<string | 'all'>('all')
-  const [filterFlag, setFilterFlag] = useState<BrowseFlagFilter>('all')
-  const [statusChip, setStatusChip] = useState<BrowseStatusChip>('all')
-  const [sortMode, setSortMode] = useState<BrowseSortMode>('added-asc')
-  const [searchQuery, setSearchQuery] = useState('')
+  const [initialView] = useState(
+    () =>
+      readPersistedBrowseViewState(userId) ??
+      createDefaultBrowseViewState('all'),
+  )
+  const [filterDeckId, setFilterDeckId] = useState<string | 'all'>(
+    initialView.filterDeckId,
+  )
+  const [filterNoteTypeId, setFilterNoteTypeId] = useState<string | 'all'>(
+    initialView.filterNoteTypeId,
+  )
+  const [filterFlag, setFilterFlag] = useState<BrowseFlagFilter>(
+    initialView.filterFlag,
+  )
+  const [statusChip, setStatusChip] = useState<BrowseStatusChip>(
+    initialView.statusChip,
+  )
+  const [sortMode, setSortMode] = useState<BrowseSortMode>(initialView.sortMode)
+  const [searchQuery, setSearchQuery] = useState<string>(
+    initialView.searchQuery,
+  )
   const [reloadTick, setReloadTick] = useState(0)
 
   const [loadedState, setLoadedState] = useState<{
-    scopeKey: string
+    deckScope: string
     cards: CardWithNote[]
     loadedAtMs: number
     error: string | null
@@ -453,6 +476,7 @@ export function BrowsePage({
   const [busy, setBusy] = useState(false)
   const [duplicatingCardId, setDuplicatingCardId] = useState<string | null>(null)
   const [actionError, setActionError] = useState<string | null>(null)
+  const [editingCard, setEditingCard] = useState<CardWithNote | null>(null)
   const [showDeleteModal, setShowDeleteModal] = useState(false)
   const [showChangeDeckModal, setShowChangeDeckModal] = useState(false)
   const [showEmptyCardsModal, setShowEmptyCardsModal] = useState(false)
@@ -463,6 +487,21 @@ export function BrowsePage({
   const [targetMoveDeckId, setTargetMoveDeckId] = useState<string>(decks[0]?.id ?? '')
 
   const flagMenuRef = useRef<HTMLDivElement>(null)
+  const scrollYRef = useRef<number>(initialView.scrollY)
+  const pendingInitialScrollRestoreRef = useRef<boolean>(
+    initialView.scrollY > 0,
+  )
+  const editSavedScrollYRef = useRef<number>(0)
+  const pushedEditHistoryRef = useRef<boolean>(false)
+  const ignoringSyntheticPopRef = useRef<boolean>(false)
+  const isMountedRef = useRef<boolean>(true)
+
+  useEffect(() => {
+    isMountedRef.current = true
+    return () => {
+      isMountedRef.current = false
+    }
+  }, [])
 
   const deckOptions = useMemo(() => getHierarchicalDeckOptions(decks), [decks])
 
@@ -471,21 +510,108 @@ export function BrowsePage({
   const suppressNextClickUntilRef = useRef<number>(0)
 
   const effectiveFilterDeckId =
-    filterDeckId === 'all' || decks.some((d) => d.id === filterDeckId)
+    filterDeckId === 'all' ||
+    decks.length === 0 ||
+    decks.some((d) => d.id === filterDeckId)
       ? filterDeckId
       : 'all'
 
-  const scopeKey = `${effectiveFilterDeckId}:${reloadTick}:${undoVersion}`
-  const loading = loadedState?.scopeKey !== scopeKey
+  // Only show full-page loading placeholder on initial mount or deck-scope switch.
+  // Refreshes from Edit/Undo/bulk actions keep the current card list mounted so
+  // scroll position never collapses back to 0.
+  const loading =
+    loadedState === null || loadedState.deckScope !== effectiveFilterDeckId
   const allCards = useMemo(
-    () => (loadedState?.scopeKey === scopeKey ? loadedState.cards : []),
-    [loadedState, scopeKey],
+    () =>
+      loadedState && loadedState.deckScope === effectiveFilterDeckId
+        ? loadedState.cards
+        : [],
+    [loadedState, effectiveFilterDeckId],
   )
   const loadedAtMs =
-    loadedState?.scopeKey === scopeKey ? loadedState.loadedAtMs : 0
+    loadedState && loadedState.deckScope === effectiveFilterDeckId
+      ? loadedState.loadedAtMs
+      : 0
   const effectiveNowMs = Math.max(loadedAtMs, clockTickMs)
   const loadError =
-    loadedState?.scopeKey === scopeKey ? loadedState.error : null
+    loadedState && loadedState.deckScope === effectiveFilterDeckId
+      ? loadedState.error
+      : null
+
+  // Persist filters, sort order, search query, and scroll position in sessionStorage
+  const persistCurrentViewState = useCallback(
+    (scrollOverride?: number) => {
+      const nextScroll =
+        typeof scrollOverride === 'number'
+          ? Math.max(0, Math.round(scrollOverride))
+          : scrollYRef.current
+      scrollYRef.current = nextScroll
+      writePersistedBrowseViewState(userId, {
+        filterDeckId: effectiveFilterDeckId,
+        filterNoteTypeId,
+        filterFlag,
+        statusChip,
+        sortMode,
+        searchQuery,
+        scrollY: nextScroll,
+      })
+    },
+    [
+      userId,
+      effectiveFilterDeckId,
+      filterNoteTypeId,
+      filterFlag,
+      statusChip,
+      sortMode,
+      searchQuery,
+    ],
+  )
+
+  useEffect(() => {
+    persistCurrentViewState()
+  }, [persistCurrentViewState])
+
+  // Track window scroll position passively while Browse is interactive (not while modal is open)
+  useEffect(() => {
+    if (loading || editingCard !== null) return
+    let rafId: number | null = null
+
+    function handleScroll() {
+      if (rafId !== null) return
+      rafId = window.requestAnimationFrame(() => {
+        rafId = null
+        persistCurrentViewState(window.scrollY)
+      })
+    }
+
+    window.addEventListener('scroll', handleScroll, { passive: true })
+    return () => {
+      window.removeEventListener('scroll', handleScroll)
+      if (rafId !== null) {
+        window.cancelAnimationFrame(rafId)
+      }
+    }
+  }, [loading, editingCard, persistCurrentViewState])
+
+  // Restore persisted scroll position once initial cards finish rendering
+  useEffect(() => {
+    if (loading || !pendingInitialScrollRestoreRef.current) return
+    pendingInitialScrollRestoreRef.current = false
+    const targetY = scrollYRef.current
+    if (targetY <= 0) return
+
+    let raf2 = 0
+    const raf1 = window.requestAnimationFrame(() => {
+      window.scrollTo({ top: targetY, behavior: 'instant' })
+      raf2 = window.requestAnimationFrame(() => {
+        window.scrollTo({ top: targetY, behavior: 'instant' })
+      })
+    })
+    return () => {
+      window.cancelAnimationFrame(raf1)
+      if (raf2) window.cancelAnimationFrame(raf2)
+    }
+  }, [loading])
 
   // Refresh relative countdown labels (`in 27m`, `Due now`) periodically while Browse stays open
   useEffect(() => {
@@ -502,7 +628,7 @@ export function BrowsePage({
       .then((cards) => {
         if (!cancelled) {
           setLoadedState({
-            scopeKey,
+            deckScope: effectiveFilterDeckId,
             cards,
             loadedAtMs: Date.now(),
             error: null,
@@ -511,19 +637,19 @@ export function BrowsePage({
       })
       .catch((err: unknown) => {
         if (!cancelled) {
-          setLoadedState({
-            scopeKey,
-            cards: [],
+          setLoadedState((prev) => ({
+            deckScope: effectiveFilterDeckId,
+            cards: prev?.deckScope === effectiveFilterDeckId ? prev.cards : [],
             loadedAtMs: Date.now(),
             error: formatFriendlyError(err, 'Unable to load cards.'),
-          })
+          }))
         }
       })
 
     return () => {
       cancelled = true
     }
-  }, [userId, effectiveFilterDeckId, decks, noteTypes, scopeKey])
+  }, [userId, effectiveFilterDeckId, decks, noteTypes, reloadTick, undoVersion])
 
   // Clean up any pending long-press timer on unmount
   useEffect(() => {
@@ -726,6 +852,22 @@ export function BrowsePage({
         return false
       }
 
+      if (
+        parsedSearch.includeTags.length > 0 &&
+        !parsedSearch.includeTags.every((target) =>
+          matchesNoteTag(entry.card.note.tags, target),
+        )
+      ) {
+        return false
+      }
+      if (
+        parsedSearch.excludeTags.some((target) =>
+          matchesNoteTag(entry.card.note.tags, target),
+        )
+      ) {
+        return false
+      }
+
       // 4. Plain text search terms (all terms must match)
       if (parsedSearch.textTerms.length > 0) {
         const haystackPrimary = entry.primaryText.toLowerCase()
@@ -879,6 +1021,205 @@ export function BrowsePage({
     setSelectMode(false)
   }, [])
 
+  const hasActiveFilters =
+    effectiveFilterDeckId !== 'all' ||
+    effectiveFilterNoteTypeId !== 'all' ||
+    filterFlag !== 'all' ||
+    statusChip !== 'all' ||
+    searchQuery.trim().length > 0
+
+  const handleClearFilters = useCallback(() => {
+    setFilterDeckId('all')
+    setFilterNoteTypeId('all')
+    setFilterFlag('all')
+    setStatusChip('all')
+    setSearchQuery('')
+    clearSelection()
+    scrollYRef.current = 0
+    writePersistedBrowseViewState(userId, {
+      ...createDefaultBrowseViewState('all'),
+      sortMode,
+    })
+  }, [clearSelection, userId, sortMode])
+
+  const restoreScrollPosition = useCallback((targetY: number) => {
+    const safeY = Math.max(0, Math.round(targetY))
+    window.requestAnimationFrame(() => {
+      window.scrollTo({ top: safeY, behavior: 'instant' })
+      window.requestAnimationFrame(() => {
+        window.scrollTo({ top: safeY, behavior: 'instant' })
+      })
+    })
+  }, [])
+
+  const closeEditModal = useCallback(
+    (fromPopState = false) => {
+      const targetY = editSavedScrollYRef.current
+      setEditingCard(null)
+      if (!fromPopState && pushedEditHistoryRef.current) {
+        pushedEditHistoryRef.current = false
+        ignoringSyntheticPopRef.current = true
+        window.history.back()
+      } else {
+        pushedEditHistoryRef.current = false
+      }
+      restoreScrollPosition(targetY)
+    },
+    [restoreScrollPosition],
+  )
+
+  const openEditModal = useCallback(
+    (card: CardWithNote) => {
+      const matchingNoteType = noteTypes.find(
+        (nt) => nt.id === card.note.note_type_id,
+      )
+      if (!matchingNoteType) {
+        setActionError('Unable to open editor: Note Type not found.')
+        return
+      }
+      setActionError(null)
+      const currentY = window.scrollY
+      editSavedScrollYRef.current = currentY
+      persistCurrentViewState(currentY)
+      if (!pushedEditHistoryRef.current) {
+        try {
+          window.history.pushState(
+            { ...(window.history.state ?? {}), kiokuBrowseEdit: true },
+            '',
+          )
+          pushedEditHistoryRef.current = true
+        } catch {
+          pushedEditHistoryRef.current = false
+        }
+      }
+      setEditingCard(card)
+    },
+    [noteTypes, persistCurrentViewState],
+  )
+
+  // Support Android PWA / browser Back button to close Edit Note overlay cleanly
+  useEffect(() => {
+    function handlePopState() {
+      if (ignoringSyntheticPopRef.current) {
+        ignoringSyntheticPopRef.current = false
+        restoreScrollPosition(editSavedScrollYRef.current)
+        return
+      }
+      if (pushedEditHistoryRef.current) {
+        closeEditModal(true)
+      }
+    }
+
+    window.addEventListener('popstate', handlePopState)
+    return () => {
+      window.removeEventListener('popstate', handlePopState)
+    }
+  }, [closeEditModal, restoreScrollPosition])
+
+  const patchNoteInLoadedCards = useCallback(
+    (noteId: string, fields: Record<string, string>, tags: string[]) => {
+      setLoadedState((prev) => {
+        if (!prev) return prev
+        return {
+          ...prev,
+          cards: prev.cards.map((c) =>
+            c.note_id === noteId
+              ? {
+                  ...c,
+                  note: {
+                    ...c.note,
+                    fields,
+                    tags,
+                  },
+                }
+              : c,
+          ),
+        }
+      })
+    },
+    [],
+  )
+
+  const handleEditNoteSaved = useCallback(
+    (payload: EditNoteSavedPayload) => {
+      closeEditModal(false)
+      patchNoteInLoadedCards(payload.noteId, payload.nextFields, payload.nextTags)
+
+      pushUndo({
+        label: 'Edit Note',
+        undo: async () => {
+          await restoreNoteEditSnapshot(userId, {
+            noteId: payload.noteId,
+            previousFields: payload.previousFields,
+            previousTags: payload.previousTags,
+            addedCardIds: payload.addedCardIds,
+          })
+          if (isMountedRef.current) {
+            patchNoteInLoadedCards(
+              payload.noteId,
+              payload.previousFields,
+              payload.previousTags,
+            )
+          }
+        },
+        redo: async () => {
+          await redoNoteEditSnapshot(userId, {
+            noteId: payload.noteId,
+            nextFields: payload.nextFields,
+            nextTags: payload.nextTags,
+            addedCardRows: payload.addedCardRows,
+          })
+          if (isMountedRef.current) {
+            patchNoteInLoadedCards(
+              payload.noteId,
+              payload.nextFields,
+              payload.nextTags,
+            )
+          }
+        },
+      })
+
+      if (payload.addedCount > 0) {
+        setReloadTick((prev) => prev + 1)
+        void onRefreshDecks()
+      }
+
+      if (payload.emptyCardCount > 0 && payload.addedCount > 0) {
+        onNotify(
+          `Note updated · +${payload.addedCount} new ${payload.addedCount === 1 ? 'card' : 'cards'} · ${payload.emptyCardCount} empty ${payload.emptyCardCount === 1 ? 'card' : 'cards'} (open Browse → Empty Cards to clean up)`,
+          'info',
+          { canUndo: true },
+        )
+      } else if (payload.emptyCardCount > 0) {
+        onNotify(
+          `Note updated · ${payload.emptyCardCount} empty ${payload.emptyCardCount === 1 ? 'card' : 'cards'} left (open Browse → Empty Cards to clean up)`,
+          'info',
+          { canUndo: true },
+        )
+      } else if (payload.addedCount > 0) {
+        const overrideSuffix =
+          payload.overriddenDeckNames.length > 0
+            ? ` (override → ${payload.overriddenDeckNames.join(', ')})`
+            : ''
+        onNotify(
+          `Note updated · Generated ${payload.addedCount} new ${payload.addedCount === 1 ? 'card' : 'cards'}${overrideSuffix}`,
+          'success',
+          { canUndo: true },
+        )
+      } else {
+        onNotify('Note updated', 'success', { canUndo: true })
+      }
+    },
+    [
+      closeEditModal,
+      patchNoteInLoadedCards,
+      pushUndo,
+      userId,
+      onRefreshDecks,
+      onNotify,
+    ],
+  )
+
   const selectAllVisible = useCallback(() => {
     setSelectedIds(new Set(visibleEntries.map((entry) => entry.card.id)))
     if (visibleEntries.length > 0) {
@@ -972,6 +1313,7 @@ export function BrowsePage({
   useEffect(() => {
     function handleKeyDown(event: KeyboardEvent) {
       if (
+        editingCard !== null ||
         showEmptyCardsModal ||
         showSetDueDateModal ||
         showRepositionModal ||
@@ -1065,6 +1407,7 @@ export function BrowsePage({
       window.removeEventListener('keydown', handleKeyDown)
     }
   }, [
+    editingCard,
     showEmptyCardsModal,
     showSetDueDateModal,
     showRepositionModal,
@@ -1563,7 +1906,7 @@ export function BrowsePage({
             type="search"
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
-            placeholder="Search cards or filters (is:new, is:flagged, flag:red, note:Recall)…"
+            placeholder="Search cards or filters (is:new, flag:red, tag:jlpt, note:Recall)…"
             aria-label="Search cards"
             className="min-h-[44px] w-full rounded-md border border-border bg-bg px-3 text-sm text-text placeholder:text-text-muted/60 focus:border-accent focus:outline-none sm:min-h-[38px]"
           />
@@ -1656,6 +1999,16 @@ export function BrowsePage({
               <option value="due-asc">Due (Soonest first)</option>
               <option value="state">State (New → Learning → Review)</option>
             </select>
+
+            {hasActiveFilters && (
+              <button
+                type="button"
+                onClick={handleClearFilters}
+                className="min-h-[38px] rounded-md border border-border bg-bg px-2.5 text-xs font-medium text-text-muted transition-colors hover:bg-surface-subtle hover:text-text sm:min-h-[32px]"
+              >
+                Clear filters
+              </button>
+            )}
           </div>
         </div>
       </div>
@@ -1898,6 +2251,15 @@ export function BrowsePage({
               ? 'Add notes or import a text file to populate your collection.'
               : 'Try clearing or adjusting your search filter.'}
           </p>
+          {hasActiveFilters && (
+            <button
+              type="button"
+              onClick={handleClearFilters}
+              className="mt-4 min-h-[40px] rounded-md border border-border bg-bg px-4 text-xs font-medium text-text transition-colors hover:bg-surface-subtle"
+            >
+              Clear filters
+            </button>
+          )}
         </div>
       ) : (
         <>
@@ -1998,6 +2360,14 @@ export function BrowsePage({
                               Buried
                             </span>
                           )}
+                          {card.note.tags.map((tag) => (
+                            <span
+                              key={tag}
+                              className="rounded-xs border border-border/80 bg-bg px-1.5 py-0.5 text-text-muted"
+                            >
+                              #{tag}
+                            </span>
+                          ))}
                         </div>
 
                         <p className="truncate text-sm font-medium text-text">
@@ -2032,12 +2402,7 @@ export function BrowsePage({
                         type="button"
                         onClick={(e) => {
                           e.stopPropagation()
-                          onEditNote({
-                            noteId: card.note.id,
-                            noteTypeId: card.note.note_type_id,
-                            fields: card.note.fields,
-                            tags: card.note.tags,
-                          })
+                          openEditModal(card)
                         }}
                         className="min-h-[38px] shrink-0 rounded-md border border-border bg-surface px-2.5 text-xs font-medium text-text-muted transition-colors hover:bg-surface-subtle hover:text-text sm:min-h-[32px]"
                       >
@@ -2051,6 +2416,26 @@ export function BrowsePage({
           </ul>
         </>
       )}
+
+      {/* Edit Note Modal (preserves Browse mount, filters, sort, and scroll) */}
+      {editingCard &&
+        (() => {
+          const editingNoteType = noteTypes.find(
+            (nt) => nt.id === editingCard.note.note_type_id,
+          )
+          if (!editingNoteType) return null
+          return (
+            <EditNoteModal
+              userId={userId}
+              note={editingCard.note}
+              noteType={editingNoteType}
+              allDecks={decks}
+              onSaved={handleEditNoteSaved}
+              onClose={() => closeEditModal(false)}
+              onNotify={onNotify}
+            />
+          )
+        })()}
 
       {/* Set Due Date Modal */}
       {showSetDueDateModal && selectedCount > 0 && (

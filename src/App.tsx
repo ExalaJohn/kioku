@@ -17,6 +17,12 @@ import { ThemeToggle } from './components/ThemeToggle'
 import { Toast, type ToastMessage } from './components/Toast'
 import { UndoProvider, useUndo } from './contexts/UndoContext'
 import {
+  clearPersistedBrowseViewState,
+  createDefaultBrowseViewState,
+  readPersistedBrowseViewState,
+  writePersistedBrowseViewState,
+} from './lib/browseState'
+import {
   ensureDefaultBasicNoteType,
   fetchDecksWithCounts,
   fetchNoteTypes,
@@ -43,7 +49,6 @@ import {
 import type {
   AppTab,
   DeckWithCounts,
-  EditingNoteTarget,
   NoteType,
   UserFont,
 } from './types/kioku'
@@ -198,12 +203,10 @@ function AuthenticatedAppContent({
   const [loadError, setLoadError] = useState<string | null>(null)
   const [signingOut, setSigningOut] = useState(false)
 
-  // Session memory for Add Note dropdowns & Browse filter
+  // Session memory for Add Note dropdowns & Browse navigation
   const [lastNoteTypeId, setLastNoteTypeId] = useState<string | null>(null)
   const [lastDeckId, setLastDeckId] = useState<string | null>(null)
-  const [browseInitialDeckId, setBrowseInitialDeckId] = useState<string | 'all'>('all')
   const [browseNavKey, setBrowseNavKey] = useState(0)
-  const [editingTarget, setEditingTarget] = useState<EditingNoteTarget | null>(null)
   const [studyingDeckId, setStudyingDeckId] = useState<string | null>(null)
   const [showSettingsModal, setShowSettingsModal] = useState(false)
   const [simpleGradingMode, setSimpleGradingMode] = useState<boolean>(() =>
@@ -272,10 +275,9 @@ function AuthenticatedAppContent({
     setNoteTypes(loadedNoteTypes)
     setDecks(loadedDecks)
     setUserFonts(loadedFonts)
-    setEditingTarget(null)
     setLastNoteTypeId(null)
     setLastDeckId(null)
-    setBrowseInitialDeckId('all')
+    clearPersistedBrowseViewState(userId)
     setBrowseNavKey((prev) => prev + 1)
     setLoadError(null)
   }, [userId, clearUndo])
@@ -373,6 +375,7 @@ function AuthenticatedAppContent({
     setSigningOut(true)
     try {
       clearUndo()
+      clearPersistedBrowseViewState(userId)
       clearUserMediaCache()
       await supabase.auth.signOut()
     } finally {
@@ -381,38 +384,28 @@ function AuthenticatedAppContent({
   }
 
   function handleSelectTab(tab: AppTab) {
-    if (tab !== 'add') {
-      setEditingTarget(null)
-    }
     setActiveTab(tab)
   }
 
   const handleBrowseDeck = useCallback(
     (deckId: string) => {
       setStudyingDeckId(null)
-      setEditingTarget(null)
-      setBrowseInitialDeckId(deckId)
+      const existing = readPersistedBrowseViewState(userId)
+      writePersistedBrowseViewState(userId, {
+        ...(existing ?? createDefaultBrowseViewState(deckId)),
+        filterDeckId: deckId,
+        scrollY: 0,
+      })
       setBrowseNavKey((prev) => prev + 1)
       setActiveTab('browse')
       void refreshDecks()
     },
-    [refreshDecks],
+    [userId, refreshDecks],
   )
 
   function handleAddNoteInDeck(deckId: string) {
-    setEditingTarget(null)
     setLastDeckId(deckId)
     setActiveTab('add')
-  }
-
-  function handleEditNote(target: EditingNoteTarget) {
-    setEditingTarget(target)
-    setActiveTab('add')
-  }
-
-  function handleCancelEdit() {
-    setEditingTarget(null)
-    setActiveTab('browse')
   }
 
   const handleRememberSelection = useCallback(
@@ -512,9 +505,7 @@ function AuthenticatedAppContent({
                       : 'border-transparent text-text-muted hover:text-text'
                   }`}
                 >
-                  {item.id === 'add' && editingTarget
-                    ? 'Edit Note'
-                    : item.desktopLabel}
+                  {item.desktopLabel}
                 </button>
               )
             })}
@@ -625,27 +616,25 @@ function AuthenticatedAppContent({
             userId={userId}
             decks={decks}
             noteTypes={noteTypes}
-            initialDeckId={browseInitialDeckId}
             onRefreshDecks={refreshDecks}
             onAddNoteInDeck={handleAddNoteInDeck}
-            onEditNote={handleEditNote}
             onNotify={showToast}
           />
         )}
 
         {activeTab === 'add' && (
           <NoteEditorPage
-            key={editingTarget ? `edit-${editingTarget.noteId}` : 'add-mode'}
+            key="add-mode"
             userId={userId}
             decks={decks}
             noteTypes={noteTypes}
             lastNoteTypeId={lastNoteTypeId}
             lastDeckId={lastDeckId}
-            editingTarget={editingTarget}
+            editingTarget={null}
             onRememberSelection={handleRememberSelection}
             onSaved={refreshDecks}
             onNotify={showToast}
-            onCancelEdit={handleCancelEdit}
+            onCancelEdit={() => handleSelectTab('browse')}
             onGoToDecks={() => handleSelectTab('decks')}
           />
         )}
@@ -718,9 +707,7 @@ function AuthenticatedAppContent({
                   }`}
                 />
                 <MobileTabIcon id={item.id} />
-                <span>
-                  {item.id === 'add' && editingTarget ? 'Edit' : item.mobileLabel}
-                </span>
+                <span>{item.mobileLabel}</span>
               </button>
             )
           })}
