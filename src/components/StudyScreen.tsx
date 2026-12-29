@@ -28,9 +28,11 @@ import {
   fetchUpcomingReviewLoadByDate,
   redoCardReviewSnapshot,
   redoNoteEditSnapshot,
+  resetCards,
   restoreCardReviewSnapshot,
   restoreCardsBuriedSnapshots,
   restoreCardsFlagSnapshots,
+  restoreCardsResetSnapshots,
   restoreCardsScheduleSnapshots,
   restoreCardsSuspendedSnapshots,
   restoreDeletedNotesSnapshot,
@@ -106,6 +108,10 @@ import { ControlsGuideModal } from './ControlsGuideModal'
 import { DeckOptionsModal } from './DeckOptionsModal'
 import { EditNoteModal, type EditNoteSavedPayload } from './EditNoteModal'
 import { QueueCounters } from './QueueCounters'
+import {
+  ResetCardModal,
+  type ResetCardSubmitOptions,
+} from './ResetCardModal'
 import {
   SetDueDateModal,
   type SetDueDateSubmitOptions,
@@ -292,14 +298,15 @@ function hasPotentialMedia(html: string): boolean {
 }
 
 function isEditableElement(target: EventTarget | null): boolean {
-  if (!(target instanceof HTMLElement)) return false
-  const tag = target.tagName
-  return (
-    tag === 'INPUT' ||
-    tag === 'TEXTAREA' ||
-    tag === 'SELECT' ||
-    target.isContentEditable
-  )
+  if (!(target instanceof Element)) return false
+  if (
+    target.closest(
+      'input, textarea, select, [contenteditable="true"], [contenteditable=""], .cm-editor, .cm-content, .kioku-code-editor',
+    )
+  ) {
+    return true
+  }
+  return target instanceof HTMLElement && target.isContentEditable
 }
 
 function promoteReadyCard(queue: StudyCard[], now: Date): StudyCard[] {
@@ -371,6 +378,7 @@ export function StudyScreen({
   const [showMoreMenu, setShowMoreMenu] = useState(false)
   const [showEditNoteModal, setShowEditNoteModal] = useState(false)
   const [showSetDueDateModal, setShowSetDueDateModal] = useState(false)
+  const [showResetModal, setShowResetModal] = useState(false)
   const [showDeckOptionsModal, setShowDeckOptionsModal] = useState(false)
   const [deleteConfirmTarget, setDeleteConfirmTarget] = useState<{
     card: StudyCard
@@ -402,6 +410,7 @@ export function StudyScreen({
     showControlsGuide ||
     showEditNoteModal ||
     showSetDueDateModal ||
+    showResetModal ||
     showDeckOptionsModal ||
     deleteConfirmTarget !== null
   const anyModalOpenRef = useRef(anyModalOpen)
@@ -2036,6 +2045,93 @@ export function StudyScreen({
     [currentCard, userId, pushUndo, resetCardTimer, triggerUndoFlash, onNotify],
   )
 
+  // Reset active card back to New via ResetCardModal with Global Undo & Redo
+  const handleConfirmReset = useCallback(
+    async (options: ResetCardSubmitOptions) => {
+      if (!currentCard) return
+      const targetCard = currentCard
+      const now = new Date()
+
+      const res = await resetCards(userId, [targetCard], options, now)
+      if (res.resetCount === 0) return
+
+      setQueue((prev) =>
+        promoteReadyCard(
+          prev.filter((c) => c.id !== targetCard.id),
+          now,
+        ),
+      )
+      setCountsAnchor(now)
+      typedAnswerRef.current = ''
+      typeansFocusedRef.current = false
+      setSubmittedTypedAnswer('')
+      setIsFlipped(false)
+      setPreviewIntervals(null)
+      resetCardTimer()
+      void onRefreshDecks()
+
+      pushUndo({
+        label: 'Reset',
+        deckId: targetCard.deck_id,
+        cardId: targetCard.id,
+        meta: {
+          deckId: targetCard.deck_id,
+          cardId: targetCard.id,
+        },
+        undo: async () => {
+          await restoreCardsResetSnapshots(userId, res.beforeSnapshots)
+          if (isMountedRef.current) {
+            setQueue((prev) => [
+              targetCard,
+              ...prev.filter((c) => c.id !== targetCard.id),
+            ])
+            setCountsAnchor(new Date())
+            typedAnswerRef.current = ''
+            typeansFocusedRef.current = false
+            setSubmittedTypedAnswer('')
+            setIsFlipped(false)
+            setPreviewIntervals(null)
+            resetCardTimer()
+            triggerUndoFlash('Undid reset')
+            void onRefreshDecks()
+          }
+        },
+        redo: async () => {
+          await restoreCardsResetSnapshots(userId, res.afterSnapshots)
+          if (isMountedRef.current) {
+            const redoNow = new Date()
+            setQueue((prev) =>
+              promoteReadyCard(
+                prev.filter((c) => c.id !== targetCard.id),
+                redoNow,
+              ),
+            )
+            setCountsAnchor(redoNow)
+            typedAnswerRef.current = ''
+            typeansFocusedRef.current = false
+            setSubmittedTypedAnswer('')
+            setIsFlipped(false)
+            setPreviewIntervals(null)
+            resetCardTimer()
+            triggerUndoFlash('Redid reset')
+            void onRefreshDecks()
+          }
+        },
+      })
+
+      onNotify('Card reset to New', 'info', { canUndo: true })
+    },
+    [
+      currentCard,
+      userId,
+      pushUndo,
+      resetCardTimer,
+      triggerUndoFlash,
+      onRefreshDecks,
+      onNotify,
+    ],
+  )
+
   // Open Delete Note confirmation modal with exact card count for this note
   const handleStartDeleteNote = useCallback(async () => {
     if (!currentCard || busy) return
@@ -2255,15 +2351,32 @@ export function StudyScreen({
       if (anyModalOpen) {
         return
       }
-      if (event.repeat || event.altKey) {
+      if (event.repeat) {
         return
       }
       if (typeansFocusedRef.current || isEditableElement(event.target)) {
         return
       }
 
-      // Ctrl/Cmd shortcuts: Flags (0-7) & Set Due Date (Ctrl+Shift+D)
+      // Ctrl/Cmd shortcuts: Reset (Ctrl+Alt+N), Flags (0-7), Set Due Date (Ctrl+Shift+D)
       if (event.ctrlKey || event.metaKey) {
+        if (
+          event.altKey &&
+          !event.shiftKey &&
+          (event.key.toLowerCase() === 'n' || event.code === 'KeyN')
+        ) {
+          if (currentCard && !busy) {
+            event.preventDefault()
+            setShowMoreMenu(false)
+            setShowResetModal(true)
+          }
+          return
+        }
+
+        if (event.altKey) {
+          return
+        }
+
         if (event.shiftKey && event.key.toLowerCase() === 'd') {
           if (currentCard && !busy) {
             event.preventDefault()
@@ -2281,6 +2394,10 @@ export function StudyScreen({
           }
           return
         }
+        return
+      }
+
+      if (event.altKey) {
         return
       }
 
@@ -2969,6 +3086,21 @@ export function StudyScreen({
                     disabled={!currentCard || busy}
                     onClick={() => {
                       setShowMoreMenu(false)
+                      setShowResetModal(true)
+                    }}
+                    className="flex min-h-[40px] w-full items-center justify-between px-3 text-left text-sm text-text transition-colors hover:bg-surface-subtle disabled:cursor-not-allowed disabled:opacity-40"
+                  >
+                    <span>Reset</span>
+                    <span className="font-mono text-[10px] text-text-muted">
+                      Ctrl+Alt+N
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    disabled={!currentCard || busy}
+                    onClick={() => {
+                      setShowMoreMenu(false)
                       void dispatchCommand('bury')
                     }}
                     className="flex min-h-[40px] w-full items-center justify-between px-3 text-left text-sm text-text transition-colors hover:bg-surface-subtle disabled:cursor-not-allowed disabled:opacity-40"
@@ -3396,6 +3528,14 @@ export function StudyScreen({
           newCardCount={readFsrsBucketKind(currentCard.fsrs_state) === 'new' ? 1 : 0}
           onConfirm={handleConfirmSetDueDate}
           onClose={() => setShowSetDueDateModal(false)}
+        />
+      )}
+
+      {showResetModal && currentCard && (
+        <ResetCardModal
+          cardCount={1}
+          onConfirm={handleConfirmReset}
+          onClose={() => setShowResetModal(false)}
         />
       )}
 

@@ -504,6 +504,16 @@ export function ControlsGuideModal({
                       <KeyCap>D</KeyCap>
                     </div>
                   </div>
+                  <div className="flex items-center justify-between gap-3 px-3.5 py-2.5">
+                    <span className="text-sm text-text">Reset</span>
+                    <div className="flex shrink-0 items-center gap-1">
+                      <KeyCap>Ctrl</KeyCap>
+                      <span className="text-[11px] text-text-muted">+</span>
+                      <KeyCap>Alt</KeyCap>
+                      <span className="text-[11px] text-text-muted">+</span>
+                      <KeyCap>N</KeyCap>
+                    </div>
+                  </div>
                   {autoAdvanceConfigured && (
                     <div className="flex items-center justify-between gap-3 px-3.5 py-2.5">
                       <span className="text-sm text-text">

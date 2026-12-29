@@ -20,10 +20,12 @@ import {
   duplicateNoteFromCard,
   fetchBrowseCards,
   repositionNewCards,
+  resetCards,
   restoreCardsBuriedSnapshots,
   restoreCardsDeckSnapshots,
   restoreCardsFlagSnapshots,
   restoreCardsNewPosSnapshots,
+  restoreCardsResetSnapshots,
   restoreCardsScheduleSnapshots,
   restoreCardsSuspendedSnapshots,
   restoreDeletedNotesSnapshot,
@@ -54,6 +56,10 @@ import {
   RepositionModal,
   type RepositionSubmitOptions,
 } from './RepositionModal'
+import {
+  ResetCardModal,
+  type ResetCardSubmitOptions,
+} from './ResetCardModal'
 import {
   SetDueDateModal,
   type SetDueDateSubmitOptions,
@@ -366,14 +372,15 @@ function buildCardScheduleBadge(
 }
 
 function isEditableTarget(target: EventTarget | null): boolean {
-  if (!(target instanceof HTMLElement)) return false
-  const tag = target.tagName
-  return (
-    tag === 'INPUT' ||
-    tag === 'TEXTAREA' ||
-    tag === 'SELECT' ||
-    target.isContentEditable
-  )
+  if (!(target instanceof Element)) return false
+  if (
+    target.closest(
+      'input, textarea, select, [contenteditable="true"], [contenteditable=""], .cm-editor, .cm-content, .kioku-code-editor',
+    )
+  ) {
+    return true
+  }
+  return target instanceof HTMLElement && target.isContentEditable
 }
 
 export function BrowsePage({
@@ -415,6 +422,7 @@ export function BrowsePage({
   const [showEmptyCardsModal, setShowEmptyCardsModal] = useState(false)
   const [showSetDueDateModal, setShowSetDueDateModal] = useState(false)
   const [showRepositionModal, setShowRepositionModal] = useState(false)
+  const [showResetModal, setShowResetModal] = useState(false)
   const [showFlagMenu, setShowFlagMenu] = useState(false)
   const [targetMoveDeckId, setTargetMoveDeckId] = useState<string>(decks[0]?.id ?? '')
 
@@ -929,10 +937,15 @@ export function BrowsePage({
     ],
   )
 
-  // Desktop keyboard shortcuts: Ctrl/Cmd+A, Escape, Delete, Ctrl+0..7 (Flag), Ctrl+Shift+D (Due), Ctrl+Shift+S (Reposition)
+  // Desktop keyboard shortcuts: Ctrl/Cmd+A, Escape, Delete, Ctrl+0..7 (Flag), Ctrl+Shift+D (Due), Ctrl+Shift+S (Reposition), Ctrl+Alt+N (Reset)
   useEffect(() => {
     function handleKeyDown(event: KeyboardEvent) {
-      if (showEmptyCardsModal || showSetDueDateModal || showRepositionModal) {
+      if (
+        showEmptyCardsModal ||
+        showSetDueDateModal ||
+        showRepositionModal ||
+        showResetModal
+      ) {
         return
       }
       if (showDeleteModal || showChangeDeckModal) {
@@ -948,6 +961,23 @@ export function BrowsePage({
       }
 
       if (event.ctrlKey || event.metaKey) {
+        if (
+          event.altKey &&
+          !event.shiftKey &&
+          (event.key.toLowerCase() === 'n' || event.code === 'KeyN')
+        ) {
+          if (selectedCount > 0 && !busy) {
+            event.preventDefault()
+            setActionError(null)
+            setShowResetModal(true)
+          }
+          return
+        }
+
+        if (event.altKey) {
+          return
+        }
+
         if (event.shiftKey && event.key.toLowerCase() === 'd') {
           if (selectedCount > 0 && !busy) {
             event.preventDefault()
@@ -1007,6 +1037,7 @@ export function BrowsePage({
     showEmptyCardsModal,
     showSetDueDateModal,
     showRepositionModal,
+    showResetModal,
     showDeleteModal,
     showChangeDeckModal,
     busy,
@@ -1180,6 +1211,36 @@ export function BrowsePage({
       res.shiftedCount > 0 ? ` · shifted ${res.shiftedCount} existing` : ''
     await refreshAfterBulkChange(
       `Repositioned ${res.repositionedCount} New ${res.repositionedCount === 1 ? 'card' : 'cards'} from #${options.startPosition}${shiftSuffix}`,
+      res.exceedsUndoCap ? undefined : { canUndo: true },
+    )
+  }
+
+  async function handleConfirmReset(options: ResetCardSubmitOptions) {
+    if (selectedCount === 0) return
+    const targetCards = activeSelectedEntries.map((e) => ({
+      id: e.card.id,
+      fsrs_state: e.card.fsrs_state,
+      due: e.card.due,
+      buried_until: e.card.buried_until,
+      buried_until_date: e.card.buried_until_date ?? null,
+      new_pos: e.card.new_pos,
+    }))
+    const res = await resetCards(userId, targetCards, options)
+    if (res.exceedsUndoCap) {
+      clearUndo()
+    } else {
+      pushUndo({
+        label: 'Reset',
+        undo: async () => {
+          await restoreCardsResetSnapshots(userId, res.beforeSnapshots)
+        },
+        redo: async () => {
+          await restoreCardsResetSnapshots(userId, res.afterSnapshots)
+        },
+      })
+    }
+    await refreshAfterBulkChange(
+      `Reset ${res.resetCount} ${res.resetCount === 1 ? 'card' : 'cards'} to New`,
       res.exceedsUndoCap ? undefined : { canUndo: true },
     )
   }
@@ -1660,6 +1721,19 @@ export function BrowsePage({
 
             <button
               type="button"
+              disabled={busy}
+              title="Reset to New (Ctrl+Alt+N)"
+              onClick={() => {
+                setActionError(null)
+                setShowResetModal(true)
+              }}
+              className="min-h-[36px] rounded-md border border-border bg-bg px-2.5 text-xs font-medium text-text transition-colors hover:bg-surface-subtle disabled:opacity-50"
+            >
+              Reset
+            </button>
+
+            <button
+              type="button"
               disabled={busy || selectedNewEntries.length === 0}
               title={
                 selectedNewEntries.length > 0
@@ -1957,6 +2031,15 @@ export function BrowsePage({
           ignoredNonNewCount={selectedCount - selectedNewEntries.length}
           onConfirm={handleConfirmReposition}
           onClose={() => setShowRepositionModal(false)}
+        />
+      )}
+
+      {/* Reset Cards Modal */}
+      {showResetModal && selectedCount > 0 && (
+        <ResetCardModal
+          cardCount={selectedCount}
+          onConfirm={handleConfirmReset}
+          onClose={() => setShowResetModal(false)}
         />
       )}
 

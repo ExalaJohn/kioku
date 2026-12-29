@@ -3071,6 +3071,195 @@ export async function restoreCardsNewPosSnapshots(
   await batchUpsertCardNewPositions(userId, rowsToUpsert)
 }
 
+export const RESET_UNDO_CARD_CAP = 1000
+
+export interface ResetCardInput {
+  id: string
+  fsrs_state: KiokuFsrsCard
+  due: string
+  buried_until: string | null
+  buried_until_date?: string | null
+  new_pos: number | null
+}
+
+export interface CardResetSnapshot {
+  id: string
+  fsrs_state: KiokuFsrsCard
+  due: string
+  buried_until: string | null
+  buried_until_date: string | null
+  new_pos: number | null
+}
+
+export interface ResetCardsOptions {
+  restoreOriginalPosition: boolean
+  resetRepsAndLapses: boolean
+}
+
+export interface ResetCardsResult {
+  resetCount: number
+  exceedsUndoCap: boolean
+  beforeSnapshots: CardResetSnapshot[]
+  afterSnapshots: CardResetSnapshot[]
+}
+
+/**
+ * Resets one or more cards back to New (Anki-parity Reset):
+ * - Initializes fresh FSRS-6 New scheduling fields via `scheduler.newCard({ now })`
+ * - Sets `due` to `now` (never null), clears `buried_until` / `buried_until_date`
+ * - Preserves `flag`, `suspended`, and all `revlog` rows untouched
+ * - Respects `restoreOriginalPosition` (keep non-null `new_pos`, else end of queue)
+ *   and `resetRepsAndLapses` (0 vs. preserve existing reps & lapses)
+ * - Writes updates in batches of 500 rows for PostgREST safety and caps Undo
+ *   snapshots at `RESET_UNDO_CARD_CAP` (1,000 cards).
+ */
+export async function resetCards(
+  userId: string,
+  cards: readonly ResetCardInput[],
+  options: ResetCardsOptions,
+  now: Date = new Date(),
+): Promise<ResetCardsResult> {
+  if (cards.length === 0) {
+    return {
+      resetCount: 0,
+      exceedsUndoCap: false,
+      beforeSnapshots: [],
+      afterSnapshots: [],
+    }
+  }
+
+  const uniqueCards: ResetCardInput[] = []
+  const seenIds = new Set<string>()
+  for (const card of cards) {
+    if (!card.id || seenIds.has(card.id)) continue
+    seenIds.add(card.id)
+    uniqueCards.push(card)
+  }
+
+  if (uniqueCards.length === 0) {
+    return {
+      resetCount: 0,
+      exceedsUndoCap: false,
+      beforeSnapshots: [],
+      afterSnapshots: [],
+    }
+  }
+
+  const [scheduler, initialNextNewPos, fullRowMap] = await Promise.all([
+    getFsrsScheduler(),
+    fetchNextNewCardPosition(userId),
+    fetchFullCardRowsByIds(
+      userId,
+      uniqueCards.map((c) => c.id),
+    ),
+  ])
+
+  const nowIso = now.toISOString()
+  let nextNewPos = initialNextNewPos
+
+  const beforeSnapshots: CardResetSnapshot[] = []
+  const afterSnapshots: CardResetSnapshot[] = []
+  const rowsToUpsert: Record<string, unknown>[] = []
+
+  for (const card of uniqueCards) {
+    const fullRow = fullRowMap.get(card.id)
+    if (!fullRow) continue
+
+    const existingNewPos = normalizeNewPos(card.new_pos ?? fullRow.new_pos)
+    const assignedNewPos =
+      options.restoreOriginalPosition && existingNewPos !== null
+        ? existingNewPos
+        : nextNewPos++
+
+    const freshFsrs = scheduler.newCard({ now })
+    const existingReps =
+      typeof card.fsrs_state.reps === 'number' &&
+      Number.isFinite(card.fsrs_state.reps)
+        ? card.fsrs_state.reps
+        : 0
+    const existingLapses =
+      typeof card.fsrs_state.lapses === 'number' &&
+      Number.isFinite(card.fsrs_state.lapses)
+        ? card.fsrs_state.lapses
+        : 0
+
+    const nextFsrs: KiokuFsrsCard = options.resetRepsAndLapses
+      ? { ...freshFsrs, reps: 0, lapses: 0 }
+      : { ...freshFsrs, reps: existingReps, lapses: existingLapses }
+
+    beforeSnapshots.push({
+      id: card.id,
+      fsrs_state: card.fsrs_state,
+      due: card.due,
+      buried_until: card.buried_until ?? null,
+      buried_until_date: card.buried_until_date ?? null,
+      new_pos: existingNewPos,
+    })
+
+    afterSnapshots.push({
+      id: card.id,
+      fsrs_state: nextFsrs,
+      due: nowIso,
+      buried_until: null,
+      buried_until_date: null,
+      new_pos: assignedNewPos,
+    })
+
+    rowsToUpsert.push({
+      ...fullRow,
+      fsrs_state: nextFsrs,
+      due: nowIso,
+      buried_until: null,
+      buried_until_date: null,
+      new_pos: assignedNewPos,
+      updated_at: nowIso,
+    })
+  }
+
+  await batchUpsertCardNewPositions(userId, rowsToUpsert)
+
+  const exceedsUndoCap = afterSnapshots.length > RESET_UNDO_CARD_CAP
+  return {
+    resetCount: afterSnapshots.length,
+    exceedsUndoCap,
+    beforeSnapshots: exceedsUndoCap ? [] : beforeSnapshots,
+    afterSnapshots: exceedsUndoCap ? [] : afterSnapshots,
+  }
+}
+
+/**
+ * Restores snapshotted reset columns (`fsrs_state`, `due`, buried fields, `new_pos`)
+ * in batches of 500 rows for Global Undo / Redo of Reset, preserving `flag` & `suspended`.
+ */
+export async function restoreCardsResetSnapshots(
+  userId: string,
+  snapshots: readonly CardResetSnapshot[],
+): Promise<void> {
+  if (snapshots.length === 0) return
+  const nowIso = new Date().toISOString()
+  const rowMap = await fetchFullCardRowsByIds(
+    userId,
+    snapshots.map((s) => s.id),
+  )
+
+  const rowsToUpsert: Record<string, unknown>[] = []
+  for (const snap of snapshots) {
+    const fullRow = rowMap.get(snap.id)
+    if (!fullRow) continue
+    rowsToUpsert.push({
+      ...fullRow,
+      fsrs_state: snap.fsrs_state,
+      due: snap.due,
+      buried_until: snap.buried_until,
+      buried_until_date: snap.buried_until_date,
+      new_pos: snap.new_pos,
+      updated_at: nowIso,
+    })
+  }
+
+  await batchUpsertCardNewPositions(userId, rowsToUpsert)
+}
+
 // ---------------------------------------------------------------------------
 // Additional Global Undo helpers: Add/Duplicate Note, Deck CRUD, Clone Note Type
 // ---------------------------------------------------------------------------
