@@ -1,4 +1,3 @@
-import { State } from 'ts-fsrs'
 import { FSRS6_DEFAULT_WEIGHTS } from 'ts-fsrs/models/fsrs-6'
 import {
   getAncestorDeckNames,
@@ -6,6 +5,11 @@ import {
   isDescendantDeck,
 } from './deckTree.ts'
 import { getStudyDayWindow } from './queueCounts.ts'
+import {
+  countStudiedTodayFromRevlogs,
+  isValidRatedRevlogRow,
+  type RevlogRowLike,
+} from './revlog.ts'
 import { supabase } from './supabase'
 import type {
   AutoAdvanceAnswerAction,
@@ -1374,6 +1378,9 @@ export async function fetchAllDeckDailyOverridesForDate(
  * Queries `revlog` for the current local study day (4:00 AM rollover) and splits
  * studied counts into `newStudied` vs `reviewStudied` per `deck_id`.
  *
+ * Excludes Manual Reset markers (`rating = 0` / `review_type = 'manual'`) so
+ * resetting cards never inflates daily counts or limits.
+ *
  * Looks up `cards.deck_id` in batched queries rather than relying on a PostgREST
  * foreign-key join (since `revlog` may intentionally outlive deleted cards).
  */
@@ -1387,14 +1394,16 @@ export async function fetchStudiedCountsTodayByDeck(
   const pageSize = 1000
   const cardLookupChunkSize = 150
 
-  const todayLogs: Array<{ cardId: string; fsrsLog: Record<string, unknown> | null }> = []
+  const todayLogs: RevlogRowLike[] = []
   let offset = 0
 
   while (true) {
     const { data, error } = await supabase
       .from('revlog')
-      .select('id, card_id, fsrs_log')
+      .select('id, card_id, rating, review_type, fsrs_log')
       .eq('user_id', userId)
+      .gt('rating', 0)
+      .neq('review_type', 'manual')
       .gte('reviewed_at', startIso)
       .lt('reviewed_at', endIso)
       .order('id', { ascending: true })
@@ -1406,27 +1415,27 @@ export async function fetchStudiedCountsTodayByDeck(
 
     const batch = data ?? []
     for (const rawRow of batch) {
-      const row = rawRow as Record<string, unknown>
+      const row = rawRow as unknown as RevlogRowLike
       if (typeof row.card_id !== 'string' || !row.card_id) continue
-      const fsrsLog =
-        typeof row.fsrs_log === 'object' &&
-        row.fsrs_log !== null &&
-        !Array.isArray(row.fsrs_log)
-          ? (row.fsrs_log as Record<string, unknown>)
-          : null
-      todayLogs.push({ cardId: row.card_id, fsrsLog })
+      if (!isValidRatedRevlogRow(row)) continue
+      todayLogs.push(row)
     }
 
     if (batch.length < pageSize) break
     offset += pageSize
   }
 
-  const counts = new Map<string, StudiedCountsToday>()
   if (todayLogs.length === 0) {
-    return counts
+    return new Map<string, StudiedCountsToday>()
   }
 
-  const uniqueCardIds = Array.from(new Set(todayLogs.map((l) => l.cardId)))
+  const uniqueCardIds = Array.from(
+    new Set(
+      todayLogs
+        .map((l) => (typeof l.card_id === 'string' ? l.card_id : ''))
+        .filter(Boolean),
+    ),
+  )
   const deckIdByCardId = new Map<string, string>()
 
   for (let i = 0; i < uniqueCardIds.length; i += cardLookupChunkSize) {
@@ -1448,23 +1457,7 @@ export async function fetchStudiedCountsTodayByDeck(
     }
   }
 
-  for (const log of todayLogs) {
-    const deckId = deckIdByCardId.get(log.cardId)
-    if (!deckId) continue
-
-    const stateVal = log.fsrsLog?.state
-    const scheduleStatus = log.fsrsLog?.scheduleStatus
-
-    const entry = counts.get(deckId) ?? { newStudied: 0, reviewStudied: 0 }
-    if (stateVal === State.New || scheduleStatus === 'new') {
-      entry.newStudied += 1
-    } else if (stateVal === State.Review || scheduleStatus === 'review') {
-      entry.reviewStudied += 1
-    }
-    counts.set(deckId, entry)
-  }
-
-  return counts
+  return countStudiedTodayFromRevlogs(todayLogs, deckIdByCardId)
 }
 
 /**

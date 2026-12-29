@@ -84,8 +84,64 @@ interface RevlogRow {
   id: string
   card_id: string
   rating: number
+  review_type?: string | null
   fsrs_log: Record<string, unknown> | null
   reviewed_at: string
+}
+
+function isManualResetRevlogRow(row: {
+  rating?: number | null
+  review_type?: string | null
+  fsrs_log?: Record<string, unknown> | null
+}): boolean {
+  if (row.rating === 0) return true
+  if (
+    typeof row.review_type === 'string' &&
+    row.review_type.toLowerCase() === 'manual'
+  ) {
+    return true
+  }
+  const fsrsLog =
+    typeof row.fsrs_log === 'object' &&
+    row.fsrs_log !== null &&
+    !Array.isArray(row.fsrs_log)
+      ? row.fsrs_log
+      : null
+  if (fsrsLog) {
+    if (fsrsLog.manual_reset === true) return true
+    if (
+      typeof fsrsLog.type === 'string' &&
+      fsrsLog.type.toLowerCase() === 'manual'
+    ) {
+      return true
+    }
+    if (fsrsLog.rating === 0) return true
+  }
+  return false
+}
+
+function extractSubMsNanos(iso: string): number {
+  const match = /\.(\d+)/.exec(iso)
+  if (!match) return 0
+  const frac = match[1].padEnd(9, '0').slice(3, 9)
+  const parsed = Number.parseInt(frac, 10)
+  return Number.isFinite(parsed) ? parsed : 0
+}
+
+function compareRevlogRowsChronologically(
+  a: Pick<RevlogRow, 'id' | 'reviewed_at'>,
+  b: Pick<RevlogRow, 'id' | 'reviewed_at'>,
+): number {
+  const aMs = Date.parse(a.reviewed_at)
+  const bMs = Date.parse(b.reviewed_at)
+  const safeAMs = Number.isFinite(aMs) ? aMs : 0
+  const safeBMs = Number.isFinite(bMs) ? bMs : 0
+  if (safeAMs !== safeBMs) return safeAMs - safeBMs
+
+  const subDiff = extractSubMsNanos(a.reviewed_at) - extractSubMsNanos(b.reviewed_at)
+  if (subDiff !== 0) return subDiff
+
+  return a.id.localeCompare(b.id)
 }
 
 function jsonResponse(body: unknown, status = 200): Response {
@@ -587,7 +643,7 @@ export async function POST(request: Request): Promise<Response> {
     while (true) {
       let query = supabase
         .from('revlog')
-        .select('id, card_id, rating, fsrs_log, reviewed_at')
+        .select('id, card_id, rating, review_type, fsrs_log, reviewed_at')
         .eq('user_id', userId)
         .order('reviewed_at', { ascending: true })
         .order('id', { ascending: true })
@@ -618,37 +674,76 @@ export async function POST(request: Request): Promise<Response> {
       revlogOffset += PAGE_SIZE
     }
 
-    // 6. Convert revlog history to FSRS-6 training items via binding CSV converter
+    // 6. Convert revlog history to FSRS-6 training items via binding CSV converter.
+    //    Anki parity: sort each card's revlog rows chronologically, discard all
+    //    earlier reviews whenever a Manual Reset marker is encountered so the
+    //    first post-reset review starts fresh with delta_t = 0, and never emit
+    //    Manual Reset markers (rating = 0) as FSRSReview items.
+    const revlogsByCard = new Map<string, RevlogRow[]>()
+    for (const row of revlogs) {
+      if (!row.card_id) continue
+      const existing = revlogsByCard.get(row.card_id)
+      if (existing) {
+        existing.push(row)
+      } else {
+        revlogsByCard.set(row.card_id, [row])
+      }
+    }
+
     const normalizedReviews: Array<{
+      id: string
       cardId: string
       timestampMs: number
+      reviewedAt: string
       rating: number
       fsrsLog: Record<string, unknown> | null
     }> = []
 
-    for (const row of revlogs) {
-      const rating = Number(row.rating)
-      if (!Number.isInteger(rating) || rating < 1 || rating > 4) continue
+    for (const cardRows of revlogsByCard.values()) {
+      const sortedCardRows = [...cardRows].sort(compareRevlogRowsChronologically)
+      let cardReviews: typeof normalizedReviews = []
 
-      const timestampMs = Date.parse(row.reviewed_at)
-      if (!Number.isFinite(timestampMs)) continue
+      for (const row of sortedCardRows) {
+        if (isManualResetRevlogRow(row)) {
+          cardReviews = []
+          continue
+        }
 
-      const fsrsLog =
-        typeof row.fsrs_log === 'object' &&
-        row.fsrs_log !== null &&
-        !Array.isArray(row.fsrs_log)
-          ? row.fsrs_log
-          : null
+        const rating = Number(row.rating)
+        if (!Number.isInteger(rating) || rating < 1 || rating > 4) continue
 
-      normalizedReviews.push({
-        cardId: row.card_id,
-        timestampMs: Math.round(timestampMs),
-        rating,
-        fsrsLog,
-      })
+        const timestampMs = Date.parse(row.reviewed_at)
+        if (!Number.isFinite(timestampMs)) continue
+
+        const fsrsLog =
+          typeof row.fsrs_log === 'object' &&
+          row.fsrs_log !== null &&
+          !Array.isArray(row.fsrs_log)
+            ? row.fsrs_log
+            : null
+
+        cardReviews.push({
+          id: row.id,
+          cardId: row.card_id,
+          timestampMs: Math.round(timestampMs),
+          reviewedAt: row.reviewed_at,
+          rating,
+          fsrsLog,
+        })
+      }
+
+      for (const entry of cardReviews) {
+        normalizedReviews.push(entry)
+      }
     }
 
-    normalizedReviews.sort((a, b) => a.timestampMs - b.timestampMs)
+    normalizedReviews.sort((a, b) => {
+      if (a.timestampMs !== b.timestampMs) return a.timestampMs - b.timestampMs
+      const subDiff =
+        extractSubMsNanos(a.reviewedAt) - extractSubMsNanos(b.reviewedAt)
+      if (subDiff !== 0) return subDiff
+      return a.id.localeCompare(b.id)
+    })
 
     const csvLines: string[] = [
       'card_id,review_time,review_rating,review_state,review_duration',

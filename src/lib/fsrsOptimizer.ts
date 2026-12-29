@@ -9,6 +9,11 @@ import {
   hydrateFsrsCard,
   parseStepsForTsFsrs,
 } from './fsrs'
+import {
+  extractPostResetReviewsByCard,
+  isManualResetRevlogRow,
+  type RevlogRowLike,
+} from './revlog'
 import { supabase } from './supabase'
 import type {
   Deck,
@@ -536,13 +541,23 @@ export async function fetchValidReviewCountsByPreset(
     return countsByPreset
   }
 
-  // 2. Count valid revlog rows (rating 1..4) per preset (paginated)
+  // 2. Count valid post-reset revlog rows (rating 1..4 after each card's last
+  //    Manual Reset marker) per preset (paginated)
+  const relevantRevlogs: Array<{
+    id: string
+    card_id: string
+    rating: number
+    review_type: 'review' | 'manual'
+    reviewed_at: string
+  }> = []
+
   let revOffset = 0
   while (true) {
     const { data, error } = await supabase
       .from('revlog')
-      .select('id, card_id, rating')
+      .select('id, card_id, rating, review_type, fsrs_log, reviewed_at')
       .eq('user_id', userId)
+      .order('reviewed_at', { ascending: true })
       .order('id', { ascending: true })
       .range(revOffset, revOffset + FETCH_PAGE_SIZE - 1)
 
@@ -551,17 +566,38 @@ export async function fetchValidReviewCountsByPreset(
     }
 
     const batch = data ?? []
-    for (const row of batch) {
-      const rating = Number(row.rating)
-      if (!Number.isInteger(rating) || rating < 1 || rating > 4) continue
+    for (const rawRow of batch) {
+      const row = rawRow as unknown as RevlogRowLike
       const cardId = typeof row.card_id === 'string' ? row.card_id : ''
-      const presetId = presetIdByCardId.get(cardId)
-      if (!presetId) continue
-      countsByPreset.set(presetId, (countsByPreset.get(presetId) ?? 0) + 1)
+      if (!cardId || !presetIdByCardId.has(cardId)) continue
+
+      const isManual = isManualResetRevlogRow(row)
+      const rating = Number(row.rating)
+      if (!isManual && (!Number.isInteger(rating) || rating < 1 || rating > 4)) {
+        continue
+      }
+
+      relevantRevlogs.push({
+        id: typeof row.id === 'string' ? row.id : '',
+        card_id: cardId,
+        rating: isManual ? 0 : rating,
+        review_type: isManual ? 'manual' : 'review',
+        reviewed_at: typeof row.reviewed_at === 'string' ? row.reviewed_at : '',
+      })
     }
 
     if (batch.length < FETCH_PAGE_SIZE) break
     revOffset += FETCH_PAGE_SIZE
+  }
+
+  const postResetByCard = extractPostResetReviewsByCard(relevantRevlogs)
+  for (const [cardId, postResetReviews] of postResetByCard.entries()) {
+    const presetId = presetIdByCardId.get(cardId)
+    if (!presetId) continue
+    countsByPreset.set(
+      presetId,
+      (countsByPreset.get(presetId) ?? 0) + postResetReviews.length,
+    )
   }
 
   return countsByPreset

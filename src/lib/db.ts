@@ -35,6 +35,7 @@ import {
   type QueueCardLike,
   type QueueCounts,
 } from './queueCounts'
+import { createManualResetRevlogRow } from './revlog'
 import { computeEffectiveDeckTreeCounts } from './studyQueue'
 import { supabase } from './supabase'
 import type {
@@ -45,6 +46,7 @@ import type {
   DeckWithCounts,
   KiokuFsrsCard,
   KiokuFsrsRevlog,
+  ManualResetRevlogRow,
   Note,
   NoteType,
   NoteTypeKind,
@@ -70,6 +72,7 @@ const defaultNoteTypeBootstrapInFlight = new Map<string, Promise<NoteType[]>>()
 const PAGE_SIZE = 1000
 const BULK_UPDATE_BATCH_SIZE = 100
 const REPOSITION_UPSERT_BATCH_SIZE = 500
+const RESET_REVLOG_BATCH_SIZE = 500
 const IMPORT_INSERT_BATCH_SIZE = 100
 const IMPORT_UPDATE_CONCURRENCY = 20
 
@@ -1796,6 +1799,7 @@ export async function saveCardReview(
       user_id: input.userId,
       card_id: input.cardId,
       rating: input.revlog.rating,
+      review_type: 'review',
       fsrs_log: fsrsLogPayload,
       reviewed_at: input.revlog.reviewTime.toISOString(),
     })
@@ -3100,13 +3104,63 @@ export interface ResetCardsResult {
   exceedsUndoCap: boolean
   beforeSnapshots: CardResetSnapshot[]
   afterSnapshots: CardResetSnapshot[]
+  manualResetRevlogs: ManualResetRevlogRow[]
+}
+
+/**
+ * Inserts Manual Reset `revlog` marker rows in chunks of 500, preserving explicit
+ * UUIDs and timestamps. Uses `ignoreDuplicates` so Redo retries remain idempotent
+ * without requiring an `UPDATE` RLS policy on `revlog`.
+ */
+export async function insertManualResetRevlogs(
+  userId: string,
+  rows: readonly ManualResetRevlogRow[],
+): Promise<void> {
+  if (rows.length === 0) return
+  for (let i = 0; i < rows.length; i += RESET_REVLOG_BATCH_SIZE) {
+    const chunk = rows
+      .slice(i, i + RESET_REVLOG_BATCH_SIZE)
+      .map((row) => ({ ...row, user_id: userId }))
+    const { error } = await supabase
+      .from('revlog')
+      .upsert(chunk, { onConflict: 'id', ignoreDuplicates: true })
+    if (error) {
+      throw new Error(error.message)
+    }
+  }
+}
+
+/**
+ * Deletes Manual Reset `revlog` marker rows by `id` in chunks of 500 (used when
+ * undoing Reset so an undone Reset leaves zero orphan markers).
+ */
+export async function deleteManualResetRevlogsByIds(
+  userId: string,
+  revlogIds: readonly string[],
+): Promise<void> {
+  const uniqueIds = Array.from(new Set(revlogIds.filter(Boolean)))
+  if (uniqueIds.length === 0) return
+  for (let i = 0; i < uniqueIds.length; i += RESET_REVLOG_BATCH_SIZE) {
+    const chunk = uniqueIds.slice(i, i + RESET_REVLOG_BATCH_SIZE)
+    const { error } = await supabase
+      .from('revlog')
+      .delete()
+      .eq('user_id', userId)
+      .in('id', chunk)
+    if (error) {
+      throw new Error(error.message)
+    }
+  }
 }
 
 /**
  * Resets one or more cards back to New (Anki-parity Reset):
  * - Initializes fresh FSRS-6 New scheduling fields via `scheduler.newCard({ now })`
  * - Sets `due` to `now` (never null), clears `buried_until` / `buried_until_date`
- * - Preserves `flag`, `suspended`, and all `revlog` rows untouched
+ * - Preserves `flag`, `suspended`, and all prior `revlog` rows untouched
+ * - Inserts one Anki-parity Manual Reset marker row (`rating = 0`, `review_type = 'manual'`)
+ *   in `revlog` per reset card with an explicit UUID (chunked in 500s) so FSRS-6
+ *   optimization ignores pre-reset reviews
  * - Respects `restoreOriginalPosition` (keep non-null `new_pos`, else end of queue)
  *   and `resetRepsAndLapses` (0 vs. preserve existing reps & lapses)
  * - Writes updates in batches of 500 rows for PostgREST safety and caps Undo
@@ -3124,6 +3178,7 @@ export async function resetCards(
       exceedsUndoCap: false,
       beforeSnapshots: [],
       afterSnapshots: [],
+      manualResetRevlogs: [],
     }
   }
 
@@ -3141,6 +3196,7 @@ export async function resetCards(
       exceedsUndoCap: false,
       beforeSnapshots: [],
       afterSnapshots: [],
+      manualResetRevlogs: [],
     }
   }
 
@@ -3159,6 +3215,7 @@ export async function resetCards(
   const beforeSnapshots: CardResetSnapshot[] = []
   const afterSnapshots: CardResetSnapshot[] = []
   const rowsToUpsert: Record<string, unknown>[] = []
+  const manualResetRevlogs: ManualResetRevlogRow[] = []
 
   for (const card of uniqueCards) {
     const fullRow = fullRowMap.get(card.id)
@@ -3213,9 +3270,14 @@ export async function resetCards(
       new_pos: assignedNewPos,
       updated_at: nowIso,
     })
+
+    manualResetRevlogs.push(
+      createManualResetRevlogRow(userId, card.id, nowIso),
+    )
   }
 
   await batchUpsertCardNewPositions(userId, rowsToUpsert)
+  await insertManualResetRevlogs(userId, manualResetRevlogs)
 
   const exceedsUndoCap = afterSnapshots.length > RESET_UNDO_CARD_CAP
   return {
@@ -3223,6 +3285,7 @@ export async function resetCards(
     exceedsUndoCap,
     beforeSnapshots: exceedsUndoCap ? [] : beforeSnapshots,
     afterSnapshots: exceedsUndoCap ? [] : afterSnapshots,
+    manualResetRevlogs: exceedsUndoCap ? [] : manualResetRevlogs,
   }
 }
 
@@ -3257,6 +3320,37 @@ export async function restoreCardsResetSnapshots(
   }
 
   await batchUpsertCardNewPositions(userId, rowsToUpsert)
+}
+
+/**
+ * Undoes a Reset operation: restores the cards' pre-reset state AND deletes
+ * the inserted Manual Reset `revlog` marker rows by `id` (chunked in 500s)
+ * so an undone Reset leaves zero orphan markers.
+ */
+export async function undoCardsReset(
+  userId: string,
+  beforeSnapshots: readonly CardResetSnapshot[],
+  manualResetRevlogs: readonly ManualResetRevlogRow[],
+): Promise<void> {
+  await restoreCardsResetSnapshots(userId, beforeSnapshots)
+  await deleteManualResetRevlogsByIds(
+    userId,
+    manualResetRevlogs.map((row) => row.id),
+  )
+}
+
+/**
+ * Redoes a previously undone Reset operation: re-applies the cards' post-reset
+ * state AND re-inserts the exact Manual Reset `revlog` marker rows with their
+ * original UUIDs and timestamps (chunked in 500s).
+ */
+export async function redoCardsReset(
+  userId: string,
+  afterSnapshots: readonly CardResetSnapshot[],
+  manualResetRevlogs: readonly ManualResetRevlogRow[],
+): Promise<void> {
+  await restoreCardsResetSnapshots(userId, afterSnapshots)
+  await insertManualResetRevlogs(userId, manualResetRevlogs)
 }
 
 // ---------------------------------------------------------------------------

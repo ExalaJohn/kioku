@@ -6,6 +6,34 @@ export type AppTab = 'decks' | 'browse' | 'add' | 'note-types'
 export type KiokuFsrsCard = DefaultSchedulerCard<'FSRS-6'>
 export type KiokuFsrsRevlog = DefaultSchedulerRevlog<'FSRS-6'>
 
+export type RevlogReviewType = 'review' | 'manual'
+
+export interface ManualResetFsrsLog {
+  type: 'manual'
+  manual_reset: true
+  rating: 0
+  state: 0
+  scheduledDays: 0
+  elapsedDays: 0
+  scheduled_days: 0
+  elapsed_days: 0
+  duration_ms: 0
+  review_ms: 0
+  reviewTime: string
+  dueAt: string
+  lastReviewAt: null
+}
+
+export interface ManualResetRevlogRow {
+  id: string
+  user_id: string
+  card_id: string
+  rating: 0
+  review_type: 'manual'
+  fsrs_log: ManualResetFsrsLog
+  reviewed_at: string
+}
+
 export type NoteTypeKind = 'standard' | 'cloze'
 
 export type CardFlag = 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7

@@ -19,18 +19,19 @@ import {
   deleteCreatedNoteForUndo,
   duplicateNoteFromCard,
   fetchBrowseCards,
+  redoCardsReset,
   repositionNewCards,
   resetCards,
   restoreCardsBuriedSnapshots,
   restoreCardsDeckSnapshots,
   restoreCardsFlagSnapshots,
   restoreCardsNewPosSnapshots,
-  restoreCardsResetSnapshots,
   restoreCardsScheduleSnapshots,
   restoreCardsSuspendedSnapshots,
   restoreDeletedNotesSnapshot,
   setCardsDueDate,
   snapshotNotesForDeletion,
+  undoCardsReset,
 } from '../lib/db'
 import {
   formatHierarchicalDeckOptionLabel,
@@ -1262,10 +1263,18 @@ export function BrowsePage({
       pushUndo({
         label: 'Reset',
         undo: async () => {
-          await restoreCardsResetSnapshots(userId, res.beforeSnapshots)
+          await undoCardsReset(
+            userId,
+            res.beforeSnapshots,
+            res.manualResetRevlogs,
+          )
         },
         redo: async () => {
-          await restoreCardsResetSnapshots(userId, res.afterSnapshots)
+          await redoCardsReset(
+            userId,
+            res.afterSnapshots,
+            res.manualResetRevlogs,
+          )
         },
       })
     }

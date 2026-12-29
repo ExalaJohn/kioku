@@ -26,12 +26,12 @@ import {
   fetchDueStudyCards,
   fetchUpcomingReviewLoadByDate,
   redoCardReviewSnapshot,
+  redoCardsReset,
   redoNoteEditSnapshot,
   resetCards,
   restoreCardReviewSnapshot,
   restoreCardsBuriedSnapshots,
   restoreCardsFlagSnapshots,
-  restoreCardsResetSnapshots,
   restoreCardsScheduleSnapshots,
   restoreCardsSuspendedSnapshots,
   restoreDeletedNotesSnapshot,
@@ -40,6 +40,7 @@ import {
   setCardsDueDate,
   snapshotNotesForDeletion,
   suspendCard,
+  undoCardsReset,
 } from '../lib/db'
 import {
   DEFAULT_AUTO_ADVANCE,
@@ -2098,7 +2099,11 @@ export function StudyScreen({
           cardId: targetCard.id,
         },
         undo: async () => {
-          await restoreCardsResetSnapshots(userId, res.beforeSnapshots)
+          await undoCardsReset(
+            userId,
+            res.beforeSnapshots,
+            res.manualResetRevlogs,
+          )
           if (isMountedRef.current) {
             setQueue((prev) => [
               targetCard,
@@ -2116,7 +2121,11 @@ export function StudyScreen({
           }
         },
         redo: async () => {
-          await restoreCardsResetSnapshots(userId, res.afterSnapshots)
+          await redoCardsReset(
+            userId,
+            res.afterSnapshots,
+            res.manualResetRevlogs,
+          )
           if (isMountedRef.current) {
             const redoNow = new Date()
             setQueue((prev) =>
