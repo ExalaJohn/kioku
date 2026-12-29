@@ -26,6 +26,8 @@ import {
   countCardsForNote,
   fetchDueStudyCards,
   fetchUpcomingReviewLoadByDate,
+  redoCardReviewSnapshot,
+  redoNoteEditSnapshot,
   restoreCardReviewSnapshot,
   restoreCardsBuriedSnapshots,
   restoreCardsFlagSnapshots,
@@ -328,9 +330,12 @@ export function StudyScreen({
   const {
     pushUndo,
     performUndo,
+    performRedo,
     canUndo: canGlobalUndo,
     topUndoLabel,
-    isUndoing,
+    canRedo,
+    topRedoLabel,
+    isBusy: isHistoryBusy,
     registerLocalUndoHandler,
   } = useUndo()
 
@@ -1333,7 +1338,7 @@ export function StudyScreen({
         }
 
         // Step 2: On Question side (or completion screen), pop the global Undo stack.
-        if (!canGlobalUndo || isUndoing) return
+        if (!canGlobalUndo || isHistoryBusy) return
         void performUndo()
         return
       }
@@ -1350,6 +1355,11 @@ export function StudyScreen({
             buried_until_date: targetCard.buried_until_date ?? null,
           }
           const buriedUntil = getNextFourAmLocal(now)
+          const afterBuriedSnapshot = {
+            id: targetCard.id,
+            buried_until: buriedUntil.toISOString(),
+            buried_until_date: studyDate,
+          }
           await buryCard(userId, targetCard.id, buriedUntil, studyDate)
 
           setQueue((prev) =>
@@ -1385,6 +1395,26 @@ export function StudyScreen({
                 setPreviewIntervals(null)
                 resetCardTimer()
                 triggerUndoFlash('Undid bury')
+              }
+            },
+            redo: async () => {
+              await restoreCardsBuriedSnapshots(userId, [afterBuriedSnapshot])
+              if (isMountedRef.current) {
+                const redoNow = new Date()
+                setQueue((prev) =>
+                  promoteReadyCard(
+                    prev.filter((item) => item.id !== targetCard.id),
+                    redoNow,
+                  ),
+                )
+                setCountsAnchor(redoNow)
+                typedAnswerRef.current = ''
+                typeansFocusedRef.current = false
+                setSubmittedTypedAnswer('')
+                setIsFlipped(false)
+                setPreviewIntervals(null)
+                resetCardTimer()
+                triggerUndoFlash('Redid bury')
               }
             },
           })
@@ -1445,6 +1475,26 @@ export function StudyScreen({
                 triggerUndoFlash('Undid suspend')
               }
             },
+            redo: async () => {
+              await suspendCard(userId, targetCard.id)
+              if (isMountedRef.current) {
+                const redoNow = new Date()
+                setQueue((prev) =>
+                  promoteReadyCard(
+                    prev.filter((item) => item.id !== targetCard.id),
+                    redoNow,
+                  ),
+                )
+                setCountsAnchor(redoNow)
+                typedAnswerRef.current = ''
+                typeansFocusedRef.current = false
+                setSubmittedTypedAnswer('')
+                setIsFlipped(false)
+                setPreviewIntervals(null)
+                resetCardTimer()
+                triggerUndoFlash('Redid suspend')
+              }
+            },
           })
 
           onNotify('Card suspended', 'info', { canUndo: true })
@@ -1498,7 +1548,7 @@ export function StudyScreen({
           reviewLoadByDateRef.current,
         )
 
-        const revlogId = await saveCardReview({
+        const { revlogId, revlogRow } = await saveCardReview({
           userId,
           cardId: reviewedCard.id,
           updatedCard: result.card,
@@ -1592,26 +1642,47 @@ export function StudyScreen({
           return promoteReadyCard(nextQueue, now)
         })
 
-        // Snapshot exact pre-review row fields so Undo works both in Study and after exiting
-        const reviewRestoreSnapshot = {
+        // Snapshot exact pre-review and post-review states so Undo & Redo work anywhere.
+        // Track mutable `currentRevlogId` so repeated Undo -> Redo -> Undo updates cleanly
+        // even if `revlog.id` is an identity column on re-insert.
+        let currentRevlogId = revlogId
+
+        const reviewRestoreBase = {
           cardId: reviewedCard.id,
           fsrs_state: reviewedCard.fsrs_state,
           due: reviewedCard.due,
           suspended: reviewedCard.suspended,
           buried_until: reviewedCard.buried_until,
           buried_until_date: reviewedCard.buried_until_date ?? null,
-          revlogId,
           noteId: reviewedCard.note.id,
           addedLeechTag,
           buriedSiblingIds,
+        }
+
+        const reviewRedoBase = {
+          cardId: reviewedCard.id,
+          fsrs_state: result.card,
+          due: result.card.dueAt.toISOString(),
+          suspended: suspendedByLeech,
+          noteId: reviewedCard.note.id,
+          addedLeechTag,
+          buriedSiblingIds,
+          studyDate,
         }
 
         pushUndo({
           label: 'Review',
           deckId: reviewedCard.deck_id,
           cardId: reviewedCard.id,
+          meta: {
+            deckId: reviewedCard.deck_id,
+            cardId: reviewedCard.id,
+          },
           undo: async () => {
-            await restoreCardReviewSnapshot(userId, reviewRestoreSnapshot)
+            await restoreCardReviewSnapshot(userId, {
+              ...reviewRestoreBase,
+              revlogId: currentRevlogId,
+            })
             if (isMountedRef.current) {
               setQueue((prev) => {
                 const withoutCurrent = prev.filter(
@@ -1632,6 +1703,39 @@ export function StudyScreen({
               setReviewedCount((prev) => Math.max(0, prev - 1))
               resetCardTimer()
               triggerUndoFlash('Undid review')
+            }
+          },
+          redo: async () => {
+            currentRevlogId = await redoCardReviewSnapshot(userId, {
+              ...reviewRedoBase,
+              revlogRow: { ...revlogRow, id: currentRevlogId },
+            })
+            if (isMountedRef.current) {
+              const redoNow = new Date()
+              setQueue((prev) => {
+                const rest = prev.filter((item) => item.id !== reviewedCard.id)
+                const filteredRest =
+                  buriedSiblingIdSet.size > 0
+                    ? rest.filter((item) => !buriedSiblingIdSet.has(item.id))
+                    : rest
+                const shouldRequeue =
+                  !suspendedByLeech &&
+                  classifyCardQueue(updatedStudyCard, redoNow, studyDate) !==
+                    null
+                const nextQueue = shouldRequeue
+                  ? [...filteredRest, updatedStudyCard]
+                  : filteredRest
+                return promoteReadyCard(nextQueue, redoNow)
+              })
+              setCountsAnchor(redoNow)
+              typedAnswerRef.current = ''
+              typeansFocusedRef.current = false
+              setSubmittedTypedAnswer('')
+              setIsFlipped(false)
+              setPreviewIntervals(null)
+              setReviewedCount((prev) => prev + 1)
+              resetCardTimer()
+              triggerUndoFlash('Redid review')
             }
           },
         })
@@ -1660,7 +1764,7 @@ export function StudyScreen({
       currentCardOptions,
       isFlipped,
       canGlobalUndo,
-      isUndoing,
+      isHistoryBusy,
       performUndo,
       pushUndo,
       studyDate,
@@ -1721,6 +1825,18 @@ export function StudyScreen({
             triggerUndoFlash('Undid note edit')
           }
         },
+        redo: async () => {
+          await redoNoteEditSnapshot(userId, {
+            noteId: payload.noteId,
+            nextFields: payload.nextFields,
+            nextTags: payload.nextTags,
+            addedCardRows: payload.addedCardRows,
+          })
+          if (isMountedRef.current) {
+            applyNoteUpdate(payload.nextFields, payload.nextTags)
+            triggerUndoFlash('Redid note edit')
+          }
+        },
       })
 
       if (payload.emptyCardCount > 0) {
@@ -1774,6 +1890,17 @@ export function StudyScreen({
                 ),
               )
               triggerUndoFlash('Undid flag')
+            }
+          },
+          redo: async () => {
+            await bulkSetCardsFlag(userId, [targetCard.id], nextFlag)
+            if (isMountedRef.current) {
+              setQueue((prev) =>
+                prev.map((c) =>
+                  c.id === targetCard.id ? { ...c, flag: nextFlag } : c,
+                ),
+              )
+              triggerUndoFlash('Redid flag')
             }
           },
         })
@@ -1837,6 +1964,14 @@ export function StudyScreen({
       }
       setCountsAnchor(now)
 
+      const afterScheduleSnapshots = [
+        {
+          id: updated.id,
+          fsrs_state: updated.fsrs_state,
+          due: updated.due,
+        },
+      ]
+
       pushUndo({
         label: 'Set Due Date',
         deckId: targetCard.deck_id,
@@ -1856,6 +1991,36 @@ export function StudyScreen({
             setPreviewIntervals(null)
             resetCardTimer()
             triggerUndoFlash('Undid due date')
+          }
+        },
+        redo: async () => {
+          await restoreCardsScheduleSnapshots(userId, afterScheduleSnapshots)
+          if (isMountedRef.current) {
+            const redoNow = new Date()
+            if (Date.parse(updated.due) > redoNow.getTime()) {
+              setQueue((prev) =>
+                promoteReadyCard(
+                  prev.filter((c) => c.id !== targetCard.id),
+                  redoNow,
+                ),
+              )
+              typedAnswerRef.current = ''
+              typeansFocusedRef.current = false
+              setSubmittedTypedAnswer('')
+              setIsFlipped(false)
+              setPreviewIntervals(null)
+              resetCardTimer()
+            } else {
+              setQueue((prev) =>
+                prev.map((c) =>
+                  c.id === targetCard.id
+                    ? { ...c, due: updated.due, fsrs_state: updated.fsrs_state }
+                    : c,
+                ),
+              )
+            }
+            setCountsAnchor(redoNow)
+            triggerUndoFlash('Redid due date')
           }
         },
       })
@@ -1944,6 +2109,26 @@ export function StudyScreen({
             setPreviewIntervals(null)
             resetCardTimer()
             triggerUndoFlash('Restored note')
+          }
+        },
+        redo: async () => {
+          await deleteNotes(userId, [targetCard.note_id])
+          if (isMountedRef.current) {
+            const redoNow = new Date()
+            setQueue((prev) =>
+              promoteReadyCard(
+                prev.filter((c) => c.note_id !== targetCard.note_id),
+                redoNow,
+              ),
+            )
+            setCountsAnchor(redoNow)
+            typedAnswerRef.current = ''
+            typeansFocusedRef.current = false
+            setSubmittedTypedAnswer('')
+            setIsFlipped(false)
+            setPreviewIntervals(null)
+            resetCardTimer()
+            triggerUndoFlash('Redid delete')
           }
         },
       })
@@ -2491,8 +2676,12 @@ export function StudyScreen({
   const undoTooltip = isFlipped
     ? 'Unflip (Z)'
     : canGlobalUndo
-      ? `Undo ${topUndoLabel ?? 'Action'} (Z)`
+      ? `Undo ${topUndoLabel ?? 'Action'} (Ctrl+Z)`
       : 'Nothing to undo'
+
+  const redoTooltip = canRedo
+    ? `Redo ${topRedoLabel ?? 'Action'} (Ctrl+Y)`
+    : 'Nothing to redo'
 
   const shortcutLegend = useMemo(() => {
     const parts: string[] = []
@@ -2532,28 +2721,28 @@ export function StudyScreen({
     <div className="flex min-h-dvh flex-col bg-bg text-text">
       {/* Slim zero-distraction top bar */}
       <header className="sticky top-0 z-20 border-b border-border bg-surface">
-        <div className="mx-auto flex h-14 max-w-3xl items-center justify-between gap-2 px-2.5 sm:px-4">
+        <div className="mx-auto flex h-14 max-w-3xl items-center justify-between gap-1.5 px-2 sm:gap-2 sm:px-4">
           <div className="flex min-w-0 items-center gap-1.5 sm:gap-3">
             <button
               type="button"
               onClick={onExit}
               aria-label="Back to Decks"
               title="Back to Decks"
-              className="inline-flex min-h-[44px] min-w-[44px] shrink-0 items-center justify-center rounded-md border border-border bg-surface px-2 text-xs font-medium text-text-muted transition-colors hover:bg-surface-subtle hover:text-text sm:min-h-[36px] sm:min-w-0 sm:px-3"
+              className="inline-flex min-h-[44px] min-w-[40px] shrink-0 items-center justify-center rounded-md border border-border bg-surface px-2 text-xs font-medium text-text-muted transition-colors hover:bg-surface-subtle hover:text-text sm:min-h-[36px] sm:min-w-0 sm:px-3"
             >
               <span aria-hidden="true">←</span>
               <span className="ml-1 hidden sm:inline">Decks</span>
             </button>
 
             <div className="flex min-w-0 items-center gap-2">
-              <span className="truncate font-serif text-sm font-semibold text-text sm:text-base">
+              <span className="hidden truncate font-serif text-sm font-semibold text-text sm:inline sm:text-base">
                 {deck.name}
               </span>
               <QueueCounters counts={queueCounts} compact />
             </div>
           </div>
 
-          {/* Right side: optional quiet timer/auto pill + 3 clean icon buttons (Undo, Controls ?, More ⋮) */}
+          {/* Right side: optional quiet timer/auto pill + 4 clean icon buttons (Undo, Redo, Controls ?, More ⋮) */}
           <div className="flex shrink-0 items-center gap-0.5 sm:gap-1">
             {currentCard && currentCardOptions.show_timer && (
               <span
@@ -2588,11 +2777,11 @@ export function StudyScreen({
             {/* 1. Undo (↶) */}
             <button
               type="button"
-              disabled={!canUndoAction || busy || isUndoing}
+              disabled={!canUndoAction || busy || isHistoryBusy}
               onClick={() => void dispatchCommand('undo')}
               aria-label={undoTooltip}
               title={undoTooltip}
-              className="inline-flex min-h-[44px] min-w-[44px] items-center justify-center rounded-md border border-transparent text-text-muted transition-colors hover:border-border hover:bg-surface-subtle hover:text-text disabled:cursor-not-allowed disabled:opacity-35"
+              className="inline-flex min-h-[44px] min-w-[40px] items-center justify-center rounded-md border border-transparent text-text-muted transition-colors hover:border-border hover:bg-surface-subtle hover:text-text disabled:cursor-not-allowed disabled:opacity-35 sm:min-w-[44px]"
             >
               <svg
                 width="18"
@@ -2610,7 +2799,32 @@ export function StudyScreen({
               </svg>
             </button>
 
-            {/* 2. Controls Guide (?) */}
+            {/* 2. Redo (↷) */}
+            <button
+              type="button"
+              disabled={!canRedo || busy || isHistoryBusy}
+              onClick={() => void performRedo()}
+              aria-label={redoTooltip}
+              title={redoTooltip}
+              className="inline-flex min-h-[44px] min-w-[40px] items-center justify-center rounded-md border border-transparent text-text-muted transition-colors hover:border-border hover:bg-surface-subtle hover:text-text disabled:cursor-not-allowed disabled:opacity-35 sm:min-w-[44px]"
+            >
+              <svg
+                width="18"
+                height="18"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="1.75"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                aria-hidden="true"
+              >
+                <path d="m15 14 5-5-5-5" />
+                <path d="M20 9H9.5a5.5 5.5 0 0 0 0 11H13" />
+              </svg>
+            </button>
+
+            {/* 3. Controls Guide (?) */}
             <button
               type="button"
               onClick={() => setShowControlsGuide(true)}
@@ -2626,7 +2840,7 @@ export function StudyScreen({
               </span>
             </button>
 
-            {/* 3. Unified More Menu (⋮) */}
+            {/* 4. Unified More Menu (⋮) */}
             <div ref={moreMenuRef} className="relative">
               <button
                 type="button"
@@ -2635,7 +2849,7 @@ export function StudyScreen({
                 title="More actions"
                 aria-haspopup="menu"
                 aria-expanded={showMoreMenu}
-                className={`inline-flex min-h-[44px] min-w-[44px] items-center justify-center rounded-md border transition-colors ${
+                className={`inline-flex min-h-[44px] min-w-[40px] items-center justify-center rounded-md border transition-colors sm:min-w-[44px] ${
                   showMoreMenu
                     ? 'border-border bg-surface-subtle text-text'
                     : 'border-transparent text-text-muted hover:border-border hover:bg-surface-subtle hover:text-text'
@@ -2883,11 +3097,21 @@ export function StudyScreen({
               {canGlobalUndo && (
                 <button
                   type="button"
-                  disabled={busy || isUndoing}
+                  disabled={busy || isHistoryBusy}
                   onClick={() => void dispatchCommand('undo')}
                   className="min-h-[44px] rounded-md border border-border bg-surface px-4 text-sm font-medium text-text transition-colors hover:bg-surface-subtle disabled:opacity-50"
                 >
                   Undo {topUndoLabel ?? 'Last Action'}
+                </button>
+              )}
+              {canRedo && (
+                <button
+                  type="button"
+                  disabled={busy || isHistoryBusy}
+                  onClick={() => void performRedo()}
+                  className="min-h-[44px] rounded-md border border-border bg-surface px-4 text-sm font-medium text-text transition-colors hover:bg-surface-subtle disabled:opacity-50"
+                >
+                  Redo {topRedoLabel ?? 'Action'}
                 </button>
               )}
               <button
@@ -2904,6 +3128,9 @@ export function StudyScreen({
             {/* Quiet metadata outside the iframe border so card background stays uninterrupted */}
             <div className="mb-1.5 flex items-center justify-between gap-2 px-0.5 text-[11px] text-text-muted">
               <span className="min-w-0 truncate">
+                <span className="font-serif font-medium text-text sm:hidden">
+                  {deck.name} ·{' '}
+                </span>
                 {currentCard.noteType.name} ·{' '}
                 {getCardTypeName(currentCard.noteType, currentCard.ord)}
                 {currentCard.deck_id !== deck.id

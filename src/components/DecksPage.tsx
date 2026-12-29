@@ -11,7 +11,9 @@ import {
   createDeck,
   DELETE_DECK_UNDO_CARD_CAP,
   fetchBuriedCardsInDecks,
-  fetchUserDeckIds,
+  fetchUserDeckRows,
+  redoDeckSubtreeRenameSnapshot,
+  reinsertDeckRows,
   renameDeckSubtree,
   restoreCardsBuriedSnapshots,
   restoreDeckSubtreeNamesSnapshot,
@@ -372,6 +374,9 @@ export function DecksPage({
         undo: async () => {
           await undoCreateDecksSafely(userId, createdDeckIds)
         },
+        redo: async () => {
+          await reinsertDeckRows(userId, result.createdDeckRows)
+        },
       })
       setNewDeckName('')
       setShowNewDeckForm(false)
@@ -399,10 +404,17 @@ export function DecksPage({
 
     const res = await renameDeckSubtree(targetNode.id, nextFullName)
     if (res.renamed_count > 0) {
-      const afterIds = await fetchUserDeckIds(userId)
-      const autoCreatedParentIds = afterIds.filter(
-        (id) => !previousDeckIdSet.has(id),
+      const afterRows = await fetchUserDeckRows(userId)
+      const autoCreatedParentRows = afterRows.filter(
+        (row) => !previousDeckIdSet.has(String(row.id)),
       )
+      const autoCreatedParentIds = autoCreatedParentRows.map((row) =>
+        String(row.id),
+      )
+      const afterSubtreeSnapshots = afterRows
+        .filter((row) => subtreeIdSet.has(String(row.id)))
+        .map((row) => ({ id: String(row.id), name: String(row.name) }))
+
       pushUndo({
         label: undoLabel,
         deckId: targetNode.id,
@@ -411,6 +423,13 @@ export function DecksPage({
             userId,
             subtreeSnapshots,
             autoCreatedParentIds,
+          )
+        },
+        redo: async () => {
+          await redoDeckSubtreeRenameSnapshot(
+            userId,
+            afterSubtreeSnapshots,
+            autoCreatedParentRows,
           )
         },
       })
@@ -502,11 +521,19 @@ export function DecksPage({
       const buriedSnapshots = await fetchBuriedCardsInDecks(userId, subtreeIds)
       const count = await unburyDeckSubtree(userId, subtreeIds)
       if (buriedSnapshots.length > 0) {
+        const afterUnburiedSnapshots = buriedSnapshots.map((snap) => ({
+          id: snap.id,
+          buried_until: null,
+          buried_until_date: null,
+        }))
         pushUndo({
-          label: 'Unbury',
+          label: 'Unbury All',
           deckId: node.id,
           undo: async () => {
             await restoreCardsBuriedSnapshots(userId, buriedSnapshots)
+          },
+          redo: async () => {
+            await restoreCardsBuriedSnapshots(userId, afterUnburiedSnapshots)
           },
         })
       }
@@ -544,6 +571,9 @@ export function DecksPage({
           deckId: deletingNode.id,
           undo: async () => {
             await restoreDeletedDeckSubtreeSnapshot(userId, snapResult.snapshot)
+          },
+          redo: async () => {
+            await deleteDeckSubtree(userId, subtreeIds)
           },
         })
       }

@@ -69,8 +69,16 @@ const defaultNoteTypeBootstrapInFlight = new Map<string, Promise<NoteType[]>>()
 
 const PAGE_SIZE = 1000
 const BULK_UPDATE_BATCH_SIZE = 100
+const REPOSITION_UPSERT_BATCH_SIZE = 500
 const IMPORT_INSERT_BATCH_SIZE = 100
 const IMPORT_UPDATE_CONCURRENCY = 20
+
+const UUID_REGEX =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+
+function isUuidString(value: unknown): value is string {
+  return typeof value === 'string' && UUID_REGEX.test(value)
+}
 
 function normalizeFieldsArray(raw: unknown): string[] {
   if (!Array.isArray(raw)) {
@@ -354,6 +362,7 @@ export async function createDeck(
   deck: Deck
   createdAncestors: string[]
   createdAncestorIds: string[]
+  createdDeckRows: Record<string, unknown>[]
 }> {
   const normalized = normalizeDeckName(rawName)
   const resolvedPresetId =
@@ -383,6 +392,7 @@ export async function createDeck(
   const canonicalSegments = [...segments]
   const createdAncestors: string[] = []
   const createdAncestorIds: string[] = []
+  const createdDeckRows: Record<string, unknown>[] = []
 
   const ancestors = getAncestorDeckNames(normalized)
   for (let i = 0; i < ancestors.length; i += 1) {
@@ -401,17 +411,19 @@ export async function createDeck(
           name: candidatePath,
           preset_id: resolvedPresetId,
         })
-        .select(DECK_SELECT_COLS)
+        .select('*')
         .single()
 
       if (ancErr || !ancRow) {
         throw new Error(ancErr?.message ?? `Failed to create parent deck "${candidatePath}".`)
       }
 
-      const createdAnc = normalizeDeckRow(ancRow as unknown as Record<string, unknown>)
+      const rawAnc = ancRow as unknown as Record<string, unknown>
+      const createdAnc = normalizeDeckRow(rawAnc)
       existingByLower.set(createdAnc.name.toLowerCase(), createdAnc)
       createdAncestors.push(createdAnc.name)
       createdAncestorIds.push(createdAnc.id)
+      createdDeckRows.push(rawAnc)
     }
   }
 
@@ -424,17 +436,21 @@ export async function createDeck(
       name: finalFullName,
       preset_id: resolvedPresetId,
     })
-    .select(DECK_SELECT_COLS)
+    .select('*')
     .single()
 
   if (error || !data) {
     throw new Error(error?.message ?? 'Failed to create deck.')
   }
 
+  const rawDeck = data as unknown as Record<string, unknown>
+  createdDeckRows.push(rawDeck)
+
   return {
-    deck: normalizeDeckRow(data as unknown as Record<string, unknown>),
+    deck: normalizeDeckRow(rawDeck),
     createdAncestors,
     createdAncestorIds,
+    createdDeckRows,
   }
 }
 
@@ -943,6 +959,7 @@ export interface CreateNoteWithCardsResult {
   cardIds: string[]
   createdCount: number
   overriddenDeckNames: string[]
+  createdSnapshot: DeletedNotesSnapshot
 }
 
 /**
@@ -1021,14 +1038,15 @@ export async function createNoteWithCards(
       fields: input.fields,
       tags,
     })
-    .select('id')
+    .select('*')
     .single()
 
   if (noteError || !noteRow) {
     throw new Error(noteError?.message ?? 'Failed to save note.')
   }
 
-  const noteId = String(noteRow.id)
+  const rawNoteRow = noteRow as unknown as Record<string, unknown>
+  const noteId = String(rawNoteRow.id)
   const overriddenNames = new Set<string>()
 
   const cardRows = expectedOrds.map((ord, idx) => {
@@ -1052,18 +1070,27 @@ export async function createNoteWithCards(
   const { data: insertedCards, error: cardsError } = await supabase
     .from('cards')
     .insert(cardRows)
-    .select('id')
+    .select('*')
 
   if (cardsError || !insertedCards) {
     await supabase.from('notes').delete().eq('user_id', input.userId).eq('id', noteId)
     throw new Error(cardsError?.message ?? 'Failed to create cards for note.')
   }
 
+  const rawCardRows = insertedCards.map(
+    (row) => row as unknown as Record<string, unknown>,
+  )
+
   return {
     noteId,
-    cardIds: insertedCards.map((c) => String(c.id)),
-    createdCount: insertedCards.length,
+    cardIds: rawCardRows.map((c) => String(c.id)),
+    createdCount: rawCardRows.length,
     overriddenDeckNames: Array.from(overriddenNames),
+    createdSnapshot: {
+      notes: [rawNoteRow],
+      cards: rawCardRows,
+      revlog: [],
+    },
   }
 }
 
@@ -1079,6 +1106,7 @@ export interface UpdateNoteAndSyncCardsInput {
 export interface UpdateNoteAndSyncCardsResult {
   addedCount: number
   addedCardIds: string[]
+  addedCardRows: Record<string, unknown>[]
   emptyCardCount: number
   overriddenDeckNames: string[]
 }
@@ -1137,6 +1165,7 @@ export async function updateNoteAndSyncCards(
   const overriddenNames = new Set<string>()
   let addedCount = 0
   let addedCardIds: string[] = []
+  let addedCardRows: Record<string, unknown>[] = []
 
   if (missingOrds.length > 0 && input.allDecks.length > 0) {
     const validDeckIds = new Set(input.allDecks.map((d) => d.id))
@@ -1176,17 +1205,21 @@ export async function updateNoteAndSyncCards(
     const { data: insertedNewCards, error: insertErr } = await supabase
       .from('cards')
       .insert(newRows)
-      .select('id')
+      .select('*')
     if (insertErr) {
       throw new Error(insertErr.message)
     }
-    addedCardIds = (insertedNewCards ?? []).map((row) => String(row.id))
+    addedCardRows = (insertedNewCards ?? []).map(
+      (row) => row as unknown as Record<string, unknown>,
+    )
+    addedCardIds = addedCardRows.map((row) => String(row.id))
     addedCount = newRows.length
   }
 
   return {
     addedCount,
     addedCardIds,
+    addedCardRows,
     emptyCardCount,
     overriddenDeckNames: Array.from(overriddenNames),
   }
@@ -1726,7 +1759,14 @@ export interface SaveCardReviewInput {
   durationMs?: number
 }
 
-export async function saveCardReview(input: SaveCardReviewInput): Promise<string> {
+export interface SaveCardReviewResult {
+  revlogId: string
+  revlogRow: Record<string, unknown>
+}
+
+export async function saveCardReview(
+  input: SaveCardReviewInput,
+): Promise<SaveCardReviewResult> {
   const nowIso = new Date().toISOString()
 
   const { error: cardError } = await supabase
@@ -1759,14 +1799,18 @@ export async function saveCardReview(input: SaveCardReviewInput): Promise<string
       fsrs_log: fsrsLogPayload,
       reviewed_at: input.revlog.reviewTime.toISOString(),
     })
-    .select('id')
+    .select('*')
     .single()
 
   if (revlogError || !revlogRow) {
     throw new Error(revlogError?.message ?? 'Failed to record review log.')
   }
 
-  return String(revlogRow.id)
+  const rawRevlog = revlogRow as unknown as Record<string, unknown>
+  return {
+    revlogId: String(rawRevlog.id),
+    revlogRow: rawRevlog,
+  }
 }
 
 export interface UndoCardReviewInput {
@@ -2433,17 +2477,30 @@ export async function restoreDeletedNotesSnapshot(
   }
 
   if (snapshot.revlog.length > 0) {
-    for (
-      let i = 0;
-      i < snapshot.revlog.length;
-      i += IMPORT_INSERT_BATCH_SIZE
-    ) {
-      const chunk = snapshot.revlog
-        .slice(i, i + IMPORT_INSERT_BATCH_SIZE)
-        .map((row) => ({ ...row, user_id: userId }))
+    const uuidRows: Record<string, unknown>[] = []
+    const identityRows: Record<string, unknown>[] = []
+
+    for (const row of snapshot.revlog) {
+      if (isUuidString(row.id)) {
+        uuidRows.push({ ...row, user_id: userId })
+      } else {
+        const rest: Record<string, unknown> = { ...row, user_id: userId }
+        delete rest['id']
+        identityRows.push(rest)
+      }
+    }
+
+    for (let i = 0; i < uuidRows.length; i += IMPORT_INSERT_BATCH_SIZE) {
+      const chunk = uuidRows.slice(i, i + IMPORT_INSERT_BATCH_SIZE)
       const { error } = await supabase
         .from('revlog')
         .upsert(chunk, { onConflict: 'id' })
+      if (error) throw new Error(error.message)
+    }
+
+    for (let i = 0; i < identityRows.length; i += IMPORT_INSERT_BATCH_SIZE) {
+      const chunk = identityRows.slice(i, i + IMPORT_INSERT_BATCH_SIZE)
+      const { error } = await supabase.from('revlog').insert(chunk)
       if (error) throw new Error(error.message)
     }
   }
@@ -2611,7 +2668,7 @@ export function buildRescheduledFsrsState(
         state: State.Review,
         scheduleStatus: 'review',
         dueAt: targetDue,
-        lastReviewAt: fsrs.lastReviewAt ?? now,
+        lastReviewAt: now,
         reps: Math.max(fsrs.reps ?? 0, 1),
         lapses: fsrs.lapses ?? 0,
         scheduledDays: intervalDays,
@@ -2817,21 +2874,80 @@ export interface RepositionNewCardsInput {
   shiftExisting: boolean
 }
 
+export const REPOSITION_UNDO_CARD_CAP = 1000
+
+/**
+ * Fetches full `cards` rows by ID in safe chunks so batch upserts (500 rows/chunk)
+ * preserve every NOT NULL column without firing 1 HTTP request per card.
+ */
+async function fetchFullCardRowsByIds(
+  userId: string,
+  cardIds: readonly string[],
+): Promise<Map<string, Record<string, unknown>>> {
+  const map = new Map<string, Record<string, unknown>>()
+  const uniqueIds = Array.from(new Set(cardIds.filter(Boolean)))
+  for (let i = 0; i < uniqueIds.length; i += BULK_UPDATE_BATCH_SIZE) {
+    const chunk = uniqueIds.slice(i, i + BULK_UPDATE_BATCH_SIZE)
+    const { data, error } = await supabase
+      .from('cards')
+      .select('*')
+      .eq('user_id', userId)
+      .in('id', chunk)
+    if (error) {
+      throw new Error(error.message)
+    }
+    for (const row of data ?? []) {
+      const rec = row as unknown as Record<string, unknown>
+      if (typeof rec.id === 'string') {
+        map.set(rec.id, rec)
+      }
+    }
+  }
+  return map
+}
+
+async function batchUpsertCardNewPositions(
+  userId: string,
+  rows: readonly Record<string, unknown>[],
+): Promise<void> {
+  if (rows.length === 0) return
+  for (let i = 0; i < rows.length; i += REPOSITION_UPSERT_BATCH_SIZE) {
+    const chunk = rows
+      .slice(i, i + REPOSITION_UPSERT_BATCH_SIZE)
+      .map((row) => ({ ...row, user_id: userId }))
+    const { error } = await supabase
+      .from('cards')
+      .upsert(chunk, { onConflict: 'id' })
+    if (error) {
+      throw new Error(error.message)
+    }
+  }
+}
+
 /**
  * Repositions selected New cards starting at `startPosition` with increment `step`,
  * optionally randomizing their order and shifting other existing New cards with
  * `new_pos >= startPosition` upward by `cards.length * step`.
- * Returns snapshots of every modified card for Global Undo.
+ * Writes updates in chunks of 500 rows for PostgREST safety and caps Undo snapshots
+ * at `REPOSITION_UNDO_CARD_CAP` (1,000 modified cards).
  */
 export async function repositionNewCards(
   input: RepositionNewCardsInput,
 ): Promise<{
   repositionedCount: number
   shiftedCount: number
+  exceedsUndoCap: boolean
   snapshots: CardNewPosSnapshot[]
+  afterSnapshots: CardNewPosSnapshot[]
 }> {
   if (input.cards.length === 0) {
-    return { repositionedCount: 0, shiftedCount: 0, snapshots: [] }
+    return {
+      repositionedCount: 0,
+      shiftedCount: 0,
+      exceedsUndoCap: false,
+      snapshots: [],
+      afterSnapshots: [],
+    }
   }
 
   const safeStart = Math.max(0, Math.round(input.startPosition))
@@ -2847,11 +2963,18 @@ export async function repositionNewCards(
   }
 
   const selectedIdSet = new Set(ordered.map((c) => c.id))
-  const snapshots: CardNewPosSnapshot[] = ordered.map((c) => ({
+  const selectedRowMap = await fetchFullCardRowsByIds(
+    input.userId,
+    ordered.map((c) => c.id),
+  )
+
+  const beforeSnapshots: CardNewPosSnapshot[] = ordered.map((c) => ({
     id: c.id,
     new_pos: c.new_pos,
   }))
-  const updates: Array<{ id: string; new_pos: number }> = []
+  const afterSnapshots: CardNewPosSnapshot[] = []
+  const nowIso = new Date().toISOString()
+  const rowsToUpsert: Record<string, unknown>[] = []
 
   let shiftedCount = 0
   if (input.shiftExisting) {
@@ -2861,7 +2984,7 @@ export async function repositionNewCards(
     while (true) {
       const { data, error } = await supabase
         .from('cards')
-        .select('id, new_pos, fsrs_state')
+        .select('*')
         .eq('user_id', input.userId)
         .gte('new_pos', safeStart)
         .order('id', { ascending: true })
@@ -2872,15 +2995,22 @@ export async function repositionNewCards(
       }
 
       const batch = data ?? []
-      for (const row of batch) {
+      for (const rawRow of batch) {
+        const row = rawRow as unknown as Record<string, unknown>
         const cardId = String(row.id)
         if (selectedIdSet.has(cardId)) continue
         if (readFsrsBucketKind(row.fsrs_state) !== 'new') continue
         const prevPos = normalizeNewPos(row.new_pos)
         if (prevPos === null || prevPos < safeStart) continue
 
-        snapshots.push({ id: cardId, new_pos: prevPos })
-        updates.push({ id: cardId, new_pos: prevPos + shiftDelta })
+        const nextPos = prevPos + shiftDelta
+        beforeSnapshots.push({ id: cardId, new_pos: prevPos })
+        afterSnapshots.push({ id: cardId, new_pos: nextPos })
+        rowsToUpsert.push({
+          ...row,
+          new_pos: nextPos,
+          updated_at: nowIso,
+        })
         shiftedCount += 1
       }
 
@@ -2890,34 +3020,28 @@ export async function repositionNewCards(
   }
 
   ordered.forEach((card, idx) => {
-    updates.push({
-      id: card.id,
-      new_pos: safeStart + idx * safeStep,
-    })
+    const nextPos = safeStart + idx * safeStep
+    afterSnapshots.push({ id: card.id, new_pos: nextPos })
+    const fullRow = selectedRowMap.get(card.id)
+    if (fullRow) {
+      rowsToUpsert.push({
+        ...fullRow,
+        new_pos: nextPos,
+        updated_at: nowIso,
+      })
+    }
   })
 
-  const nowIso = new Date().toISOString()
-  for (let i = 0; i < updates.length; i += IMPORT_UPDATE_CONCURRENCY) {
-    const chunk = updates.slice(i, i + IMPORT_UPDATE_CONCURRENCY)
-    const responses = await Promise.all(
-      chunk.map((item) =>
-        supabase
-          .from('cards')
-          .update({ new_pos: item.new_pos, updated_at: nowIso })
-          .eq('user_id', input.userId)
-          .eq('id', item.id),
-      ),
-    )
-    const failed = responses.find((res) => res.error)
-    if (failed?.error) {
-      throw new Error(failed.error.message)
-    }
-  }
+  await batchUpsertCardNewPositions(input.userId, rowsToUpsert)
+
+  const exceedsUndoCap = afterSnapshots.length > REPOSITION_UNDO_CARD_CAP
 
   return {
     repositionedCount: ordered.length,
     shiftedCount,
-    snapshots,
+    exceedsUndoCap,
+    snapshots: exceedsUndoCap ? [] : beforeSnapshots,
+    afterSnapshots: exceedsUndoCap ? [] : afterSnapshots,
   }
 }
 
@@ -2927,23 +3051,24 @@ export async function restoreCardsNewPosSnapshots(
 ): Promise<void> {
   if (snapshots.length === 0) return
   const nowIso = new Date().toISOString()
+  const rowMap = await fetchFullCardRowsByIds(
+    userId,
+    snapshots.map((s) => s.id),
+  )
 
-  for (let i = 0; i < snapshots.length; i += IMPORT_UPDATE_CONCURRENCY) {
-    const chunk = snapshots.slice(i, i + IMPORT_UPDATE_CONCURRENCY)
-    const responses = await Promise.all(
-      chunk.map((snap) =>
-        supabase
-          .from('cards')
-          .update({ new_pos: snap.new_pos, updated_at: nowIso })
-          .eq('user_id', userId)
-          .eq('id', snap.id),
-      ),
-    )
-    const failed = responses.find((res) => res.error)
-    if (failed?.error) {
-      throw new Error(failed.error.message)
+  const rowsToUpsert: Record<string, unknown>[] = []
+  for (const snap of snapshots) {
+    const fullRow = rowMap.get(snap.id)
+    if (fullRow) {
+      rowsToUpsert.push({
+        ...fullRow,
+        new_pos: snap.new_pos,
+        updated_at: nowIso,
+      })
     }
   }
+
+  await batchUpsertCardNewPositions(userId, rowsToUpsert)
 }
 
 // ---------------------------------------------------------------------------
@@ -3393,6 +3518,250 @@ export async function undoCloneNoteTypeSafely(
 
   if (delErr) {
     throw new Error(delErr.message)
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Global Redo helpers (symmetric counterparts to Undo snapshots)
+// ---------------------------------------------------------------------------
+
+export interface CardReviewRedoSnapshot {
+  cardId: string
+  fsrs_state: KiokuFsrsCard
+  due: string
+  suspended: boolean
+  revlogRow: Record<string, unknown>
+  noteId?: string
+  addedLeechTag?: boolean
+  buriedSiblingIds?: string[]
+  studyDate: string
+}
+
+/**
+ * Re-applies a previously undone review: restores post-review `cards` columns,
+ * re-inserts the `revlog` row (preserving UUID if UUID, or stripping `id` if an
+ * identity column), returns the inserted `revlog.id` for future Undo cycles,
+ * re-applies any leech tag, and re-buries any sibling cards.
+ */
+export async function redoCardReviewSnapshot(
+  userId: string,
+  snapshot: CardReviewRedoSnapshot,
+): Promise<string> {
+  const nowIso = new Date().toISOString()
+
+  const { error: cardError } = await supabase
+    .from('cards')
+    .update({
+      fsrs_state: snapshot.fsrs_state,
+      due: snapshot.due,
+      suspended: snapshot.suspended,
+      buried_until: null,
+      buried_until_date: null,
+      updated_at: nowIso,
+    })
+    .eq('user_id', userId)
+    .eq('id', snapshot.cardId)
+
+  if (cardError) {
+    throw new Error(cardError.message)
+  }
+
+  let nextRevlogId = String(snapshot.revlogRow.id ?? '')
+  if (isUuidString(snapshot.revlogRow.id)) {
+    const { data: reInserted, error: revlogError } = await supabase
+      .from('revlog')
+      .upsert({ ...snapshot.revlogRow, user_id: userId }, { onConflict: 'id' })
+      .select('id')
+      .single()
+
+    if (revlogError || !reInserted) {
+      throw new Error(revlogError?.message ?? 'Failed to restore review log.')
+    }
+    nextRevlogId = String(reInserted.id)
+  } else {
+    const payload: Record<string, unknown> = {
+      ...snapshot.revlogRow,
+      user_id: userId,
+    }
+    delete payload['id']
+    const { data: reInserted, error: revlogError } = await supabase
+      .from('revlog')
+      .insert(payload)
+      .select('id')
+      .single()
+
+    if (revlogError || !reInserted) {
+      throw new Error(revlogError?.message ?? 'Failed to re-insert review log.')
+    }
+    nextRevlogId = String(reInserted.id)
+  }
+
+  if (snapshot.addedLeechTag && snapshot.noteId) {
+    await addTagToNote(userId, snapshot.noteId, 'leech')
+  }
+
+  if (snapshot.buriedSiblingIds && snapshot.buriedSiblingIds.length > 0) {
+    for (
+      let i = 0;
+      i < snapshot.buriedSiblingIds.length;
+      i += BULK_UPDATE_BATCH_SIZE
+    ) {
+      const chunk = snapshot.buriedSiblingIds.slice(
+        i,
+        i + BULK_UPDATE_BATCH_SIZE,
+      )
+      const { error: buryErr } = await supabase
+        .from('cards')
+        .update({
+          buried_until_date: snapshot.studyDate,
+          updated_at: nowIso,
+        })
+        .eq('user_id', userId)
+        .in('id', chunk)
+      if (buryErr) {
+        throw new Error(buryErr.message)
+      }
+    }
+  }
+
+  return nextRevlogId
+}
+
+export interface NoteEditRedoSnapshot {
+  noteId: string
+  nextFields: Record<string, string>
+  nextTags: string[]
+  addedCardRows: Record<string, unknown>[]
+}
+
+/**
+ * Re-applies an undone Edit Note: writes `nextFields` & `nextTags` back to
+ * `notes` and re-inserts any newly generated sibling cards with original UUIDs.
+ */
+export async function redoNoteEditSnapshot(
+  userId: string,
+  snapshot: NoteEditRedoSnapshot,
+): Promise<void> {
+  const { error: noteError } = await supabase
+    .from('notes')
+    .update({
+      fields: snapshot.nextFields,
+      tags: snapshot.nextTags,
+    })
+    .eq('user_id', userId)
+    .eq('id', snapshot.noteId)
+
+  if (noteError) {
+    throw new Error(noteError.message)
+  }
+
+  if (snapshot.addedCardRows.length > 0) {
+    for (
+      let i = 0;
+      i < snapshot.addedCardRows.length;
+      i += IMPORT_INSERT_BATCH_SIZE
+    ) {
+      const chunk = snapshot.addedCardRows
+        .slice(i, i + IMPORT_INSERT_BATCH_SIZE)
+        .map((row) => ({ ...row, user_id: userId }))
+      const { error: cardErr } = await supabase
+        .from('cards')
+        .upsert(chunk, { onConflict: 'id' })
+      if (cardErr) {
+        throw new Error(cardErr.message)
+      }
+    }
+  }
+}
+
+/**
+ * Fetches full `decks` rows for `userId` (used to capture post-rename subtree
+ * names and newly auto-created ancestor deck rows for Redo).
+ */
+export async function fetchUserDeckRows(
+  userId: string,
+): Promise<Record<string, unknown>[]> {
+  const { data, error } = await supabase
+    .from('decks')
+    .select('*')
+    .eq('user_id', userId)
+
+  if (error) {
+    throw new Error(error.message)
+  }
+  return (data ?? []).map((row) => row as unknown as Record<string, unknown>)
+}
+
+/**
+ * Re-inserts snapshotted `decks` rows with their exact original UUIDs & columns.
+ */
+export async function reinsertDeckRows(
+  userId: string,
+  rows: readonly Record<string, unknown>[],
+): Promise<void> {
+  if (rows.length === 0) return
+  for (let i = 0; i < rows.length; i += IMPORT_INSERT_BATCH_SIZE) {
+    const chunk = rows
+      .slice(i, i + IMPORT_INSERT_BATCH_SIZE)
+      .map((row) => ({ ...row, user_id: userId }))
+    const { error } = await supabase
+      .from('decks')
+      .upsert(chunk, { onConflict: 'id' })
+    if (error) {
+      throw new Error(error.message)
+    }
+  }
+}
+
+/**
+ * Re-applies an undone deck move/rename: re-inserts any auto-created ancestor
+ * decks first, then restores every subtree deck's target `name` by exact UUID.
+ */
+export async function redoDeckSubtreeRenameSnapshot(
+  userId: string,
+  afterSubtreeSnapshots: readonly DeckNameSnapshot[],
+  autoCreatedParentRows: readonly Record<string, unknown>[],
+): Promise<void> {
+  if (autoCreatedParentRows.length > 0) {
+    await reinsertDeckRows(userId, autoCreatedParentRows)
+  }
+
+  for (const snap of afterSubtreeSnapshots) {
+    const { error } = await supabase
+      .from('decks')
+      .update({ name: snap.name })
+      .eq('user_id', userId)
+      .eq('id', snap.id)
+    if (error) {
+      throw new Error(error.message)
+    }
+  }
+}
+
+/**
+ * Re-inserts a cloned Note Type row with its exact original UUID & columns.
+ */
+export async function reinsertNoteTypeRow(
+  userId: string,
+  noteType: NoteType,
+): Promise<void> {
+  const { error } = await supabase.from('note_types').upsert(
+    {
+      id: noteType.id,
+      user_id: userId,
+      name: noteType.name,
+      kind: noteType.kind,
+      fields: noteType.fields,
+      templates: noteType.templates,
+      front_template: noteType.front_template,
+      back_template: noteType.back_template,
+      css: noteType.css,
+      ...(noteType.created_at ? { created_at: noteType.created_at } : {}),
+    },
+    { onConflict: 'id' },
+  )
+  if (error) {
+    throw new Error(error.message)
   }
 }
 

@@ -159,9 +159,12 @@ function AuthenticatedAppContent({
   const {
     canUndo,
     topUndoLabel,
-    isUndoing,
+    canRedo,
+    topRedoLabel,
+    isBusy: isHistoryBusy,
     undoVersion,
     performUndo,
+    performRedo,
     clearUndo,
   } = useUndo()
 
@@ -482,11 +485,11 @@ function AuthenticatedAppContent({
   return (
     <div className="min-h-dvh bg-bg text-text">
       <header className="sticky top-0 z-20 border-b border-border bg-surface">
-        <div className="mx-auto flex h-14 max-w-3xl items-center justify-between gap-3 px-4">
+        <div className="mx-auto flex h-14 max-w-3xl items-center justify-between gap-2 px-3 sm:gap-3 sm:px-4">
           <button
             type="button"
             onClick={() => handleSelectTab('decks')}
-            className="inline-flex min-h-[44px] items-center focus:outline-none"
+            className="inline-flex min-h-[44px] shrink-0 items-center focus:outline-none"
           >
             <HankoMark size="sm" />
           </button>
@@ -517,33 +520,68 @@ function AuthenticatedAppContent({
             })}
           </nav>
 
-          {/* Right controls: Global Undo (when available) + Theme toggle + Account menu */}
-          <div className="flex items-center gap-1 sm:gap-1.5">
-            {canUndo && (
-              <button
-                type="button"
-                disabled={isUndoing}
-                onClick={() => void performUndo()}
-                title={`Undo ${topUndoLabel ?? 'Last Action'} (Ctrl+Z)`}
-                aria-label={`Undo ${topUndoLabel ?? 'Last Action'}`}
-                className="relative inline-flex min-h-[44px] min-w-[44px] items-center justify-center rounded-md border border-border bg-bg text-text-muted transition-colors hover:border-accent/50 hover:bg-surface-subtle hover:text-text disabled:cursor-not-allowed disabled:opacity-40 sm:min-h-[36px] sm:min-w-[36px]"
+          {/* Right controls: Global Undo & Redo + Theme toggle + Account menu */}
+          <div className="flex shrink-0 items-center gap-1 sm:gap-1.5">
+            <button
+              type="button"
+              disabled={!canUndo || isHistoryBusy}
+              onClick={() => void performUndo()}
+              title={
+                canUndo
+                  ? `Undo ${topUndoLabel ?? 'Last Action'} (Ctrl+Z)`
+                  : 'Nothing to undo'
+              }
+              aria-label={
+                canUndo
+                  ? `Undo ${topUndoLabel ?? 'Last Action'}`
+                  : 'Nothing to undo'
+              }
+              className="relative inline-flex min-h-[44px] min-w-[40px] items-center justify-center rounded-md border border-border bg-bg text-text-muted transition-colors hover:border-accent/50 hover:bg-surface-subtle hover:text-text disabled:cursor-not-allowed disabled:opacity-35 disabled:hover:border-border disabled:hover:bg-bg disabled:hover:text-text-muted sm:min-h-[36px] sm:min-w-[36px]"
+            >
+              <svg
+                width="17"
+                height="17"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="1.75"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                aria-hidden="true"
               >
-                <svg
-                  width="17"
-                  height="17"
-                  viewBox="0 0 24 24"
-                  fill="none"
-                  stroke="currentColor"
-                  strokeWidth="1.75"
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
-                  aria-hidden="true"
-                >
-                  <path d="M9 14 4 9l5-5" />
-                  <path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11" />
-                </svg>
-              </button>
-            )}
+                <path d="M9 14 4 9l5-5" />
+                <path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11" />
+              </svg>
+            </button>
+            <button
+              type="button"
+              disabled={!canRedo || isHistoryBusy}
+              onClick={() => void performRedo()}
+              title={
+                canRedo
+                  ? `Redo ${topRedoLabel ?? 'Action'} (Ctrl+Y)`
+                  : 'Nothing to redo'
+              }
+              aria-label={
+                canRedo ? `Redo ${topRedoLabel ?? 'Action'}` : 'Nothing to redo'
+              }
+              className="relative inline-flex min-h-[44px] min-w-[40px] items-center justify-center rounded-md border border-border bg-bg text-text-muted transition-colors hover:border-accent/50 hover:bg-surface-subtle hover:text-text disabled:cursor-not-allowed disabled:opacity-35 disabled:hover:border-border disabled:hover:bg-bg disabled:hover:text-text-muted sm:min-h-[36px] sm:min-w-[36px]"
+            >
+              <svg
+                width="17"
+                height="17"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="1.75"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                aria-hidden="true"
+              >
+                <path d="m15 14 5-5-5-5" />
+                <path d="M20 9H9.5a5.5 5.5 0 0 0 0 11H13" />
+              </svg>
+            </button>
             <ThemeToggle isDark={isDark} onToggle={onToggleTheme} />
             <AccountMenu
               email={session.user.email}
@@ -733,10 +771,26 @@ function AuthenticatedApp({
 
   return (
     <UndoProvider
-      onUndoSuccess={(entry) => {
-        showRawToast(`Undid ${entry.label}`, 'info')
+      onUndoSuccess={(entry, actions) => {
+        showRawToast(`Undid ${entry.label}`, 'info', {
+          actionLabel: 'Redo',
+          onAction: () => {
+            void actions.performRedo()
+          },
+        })
+      }}
+      onRedoSuccess={(entry, actions) => {
+        showRawToast(`Redid ${entry.label}`, 'info', {
+          actionLabel: 'Undo',
+          onAction: () => {
+            void actions.performUndo()
+          },
+        })
       }}
       onUndoError={(message) => {
+        showRawToast(message, 'info')
+      }}
+      onRedoError={(message) => {
         showRawToast(message, 'info')
       }}
     >

@@ -10,6 +10,8 @@ import { computeExpectedCardOrds } from '../lib/ankiTemplates'
 import {
   createNoteWithCards,
   deleteCreatedNoteForUndo,
+  redoNoteEditSnapshot,
+  restoreDeletedNotesSnapshot,
   restoreNoteEditSnapshot,
   updateNoteAndSyncCards,
 } from '../lib/db'
@@ -489,6 +491,14 @@ export function NoteEditorPage({
               addedCardIds: res.addedCardIds,
             })
           },
+          redo: async () => {
+            await redoNoteEditSnapshot(userId, {
+              noteId: editingTarget.noteId,
+              nextFields: fieldsPayload,
+              nextTags: editingTarget.tags,
+              addedCardRows: res.addedCardRows,
+            })
+          },
         })
         await onSaved()
         if (res.emptyCardCount > 0 && res.addedCount > 0) {
@@ -531,6 +541,9 @@ export function NoteEditorPage({
           deckId: effectiveDeckId,
           undo: async () => {
             await deleteCreatedNoteForUndo(userId, res.noteId)
+          },
+          redo: async () => {
+            await restoreDeletedNotesSnapshot(userId, res.createdSnapshot)
           },
         })
         onRememberSelection(selectedNoteType.id, effectiveDeckId)

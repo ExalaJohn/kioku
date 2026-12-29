@@ -17,6 +17,7 @@ import {
   fetchSampleNoteForNoteType,
   generateMissingCardsForNoteType,
   moveCardTypeCardsToDeck,
+  reinsertNoteTypeRow,
   reorderCardTypes,
   undoCloneNoteTypeSafely,
   updateNoteType,
@@ -464,6 +465,9 @@ export function NoteTypesPage({
           undo: async () => {
             await undoCloneNoteTypeSafely(userId, created.id)
           },
+          redo: async () => {
+            await reinsertNoteTypeRow(userId, created)
+          },
         })
       }
 
@@ -789,6 +793,14 @@ export function NoteTypesPage({
       if (isStructuralEdit) {
         clearUndo()
       } else {
+        const afterNoteTypeSnapshot = {
+          id: saved.id,
+          name: saved.name,
+          kind: saved.kind,
+          fields: [...saved.fields],
+          templates: saved.templates.map((t) => ({ ...t })),
+          css: saved.css,
+        }
         pushUndo({
           label: 'Edit Template',
           undo: async () => {
@@ -798,6 +810,15 @@ export function NoteTypesPage({
               fields: previousNoteTypeSnapshot.fields,
               templates: previousNoteTypeSnapshot.templates,
               css: previousNoteTypeSnapshot.css,
+            })
+          },
+          redo: async () => {
+            await updateNoteType(userId, afterNoteTypeSnapshot.id, {
+              name: afterNoteTypeSnapshot.name,
+              kind: afterNoteTypeSnapshot.kind,
+              fields: afterNoteTypeSnapshot.fields,
+              templates: afterNoteTypeSnapshot.templates,
+              css: afterNoteTypeSnapshot.css,
             })
           },
         })

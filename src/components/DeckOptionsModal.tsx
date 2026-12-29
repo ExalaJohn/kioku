@@ -741,8 +741,14 @@ export function DeckOptionsModal({
     const summaryRows: OptimizeAllPresetSummaryRow[] = []
     const previousOptimizedPresets: Array<{
       id: string
-      values: DeckPresetValues
-      tracking: {
+      beforeValues: DeckPresetValues
+      beforeTracking: {
+        fsrs_last_optimized_at: string | null
+        fsrs_last_optimized_reviews: number | null
+        fsrs_optimize_dismissed_until: string | null
+      }
+      afterValues: DeckPresetValues
+      afterTracking: {
         fsrs_last_optimized_at: string | null
         fsrs_last_optimized_reviews: number | null
         fsrs_optimize_dismissed_until: string | null
@@ -807,12 +813,20 @@ export function DeckOptionsModal({
           updatedCount += 1
           previousOptimizedPresets.push({
             id: preset.id,
-            values: extractPresetValues(preset),
-            tracking: {
+            beforeValues: extractPresetValues(preset),
+            beforeTracking: {
               fsrs_last_optimized_at: preset.fsrs_last_optimized_at,
               fsrs_last_optimized_reviews: preset.fsrs_last_optimized_reviews,
               fsrs_optimize_dismissed_until:
                 preset.fsrs_optimize_dismissed_until,
+            },
+            afterValues: extractPresetValues(updatedPreset),
+            afterTracking: {
+              fsrs_last_optimized_at: updatedPreset.fsrs_last_optimized_at,
+              fsrs_last_optimized_reviews:
+                updatedPreset.fsrs_last_optimized_reviews,
+              fsrs_optimize_dismissed_until:
+                updatedPreset.fsrs_optimize_dismissed_until,
             },
           })
           setPresets((prev) =>
@@ -864,7 +878,22 @@ export function DeckOptionsModal({
           deckId: deck.id,
           undo: async () => {
             for (const snap of previousOptimizedPresets) {
-              await updateDeckPreset(userId, snap.id, snap.values, snap.tracking)
+              await updateDeckPreset(
+                userId,
+                snap.id,
+                snap.beforeValues,
+                snap.beforeTracking,
+              )
+            }
+          },
+          redo: async () => {
+            for (const snap of previousOptimizedPresets) {
+              await updateDeckPreset(
+                userId,
+                snap.id,
+                snap.afterValues,
+                snap.afterTracking,
+              )
             }
           },
         })
@@ -1068,11 +1097,46 @@ export function DeckOptionsModal({
           reschedule_on_change: false,
         })
       } else {
+        const afterDeckStates = previousDeckStates.map((d) =>
+          d.id === deck.id
+            ? {
+                id: d.id,
+                preset_id: finalPreset.id,
+                new_limit_override: deckOverrides.new_limit_override,
+                review_limit_override: deckOverrides.review_limit_override,
+                desired_retention_override:
+                  deckOverrides.desired_retention_override,
+              }
+            : {
+                ...d,
+                preset_id: finalPreset.id,
+              },
+        )
+        const afterOptionsSnapshot: DeckOptionsUndoSnapshot = {
+          editedPresetId: finalPreset.id,
+          previousPresetValues: extractPresetValues(finalPreset),
+          previousOptimizeTracking: {
+            fsrs_last_optimized_at: finalPreset.fsrs_last_optimized_at,
+            fsrs_last_optimized_reviews: finalPreset.fsrs_last_optimized_reviews,
+            fsrs_optimize_dismissed_until:
+              finalPreset.fsrs_optimize_dismissed_until,
+          },
+          deckId: deck.id,
+          previousDeckStates: afterDeckStates,
+          previousTodayOverride: {
+            studyDate,
+            new_limit: todayOverrides.new_limit,
+            review_limit: todayOverrides.review_limit,
+          },
+        }
         pushUndo({
           label: 'Deck Options',
           deckId: deck.id,
           undo: async () => {
             await restoreDeckOptionsSnapshot(userId, optionsUndoSnapshot)
+          },
+          redo: async () => {
+            await restoreDeckOptionsSnapshot(userId, afterOptionsSnapshot)
           },
         })
       }

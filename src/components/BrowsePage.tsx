@@ -41,7 +41,7 @@ import {
   CARD_FLAGS,
   parseFlagFilterToken,
 } from '../lib/flags'
-import { isCardBuried } from '../lib/queueCounts'
+import { getStudyDayWindow, isCardBuried } from '../lib/queueCounts'
 import type {
   CardFlag,
   CardWithNote,
@@ -386,7 +386,7 @@ export function BrowsePage({
   onEditNote,
   onNotify,
 }: BrowsePageProps) {
-  const { pushUndo, undoVersion } = useUndo()
+  const { pushUndo, clearUndo, undoVersion } = useUndo()
   const [filterDeckId, setFilterDeckId] = useState<string | 'all'>(initialDeckId)
   const [filterNoteTypeId, setFilterNoteTypeId] = useState<string | 'all'>('all')
   const [filterFlag, setFilterFlag] = useState<BrowseFlagFilter>('all')
@@ -901,6 +901,9 @@ export function BrowsePage({
           undo: async () => {
             await restoreCardsFlagSnapshots(userId, snapshots)
           },
+          redo: async () => {
+            await bulkSetCardsFlag(userId, cardIds, flag)
+          },
         })
         await refreshAfterBulkChange(
           flag === 0
@@ -1119,11 +1122,19 @@ export function BrowsePage({
       fsrs_state: e.card.fsrs_state,
       due: e.card.due,
     }))
-    const { snapshots } = await setCardsDueDate(userId, targetCards, options)
+    const { results, snapshots } = await setCardsDueDate(userId, targetCards, options)
+    const afterSnapshots = results.map((r) => ({
+      id: r.id,
+      fsrs_state: r.fsrs_state,
+      due: r.due,
+    }))
     pushUndo({
       label: 'Set Due Date',
       undo: async () => {
         await restoreCardsScheduleSnapshots(userId, snapshots)
+      },
+      redo: async () => {
+        await restoreCardsScheduleSnapshots(userId, afterSnapshots)
       },
     })
     const rangeLabel =
@@ -1152,17 +1163,24 @@ export function BrowsePage({
       randomize: options.randomize,
       shiftExisting: options.shiftExisting,
     })
-    pushUndo({
-      label: 'Reposition',
-      undo: async () => {
-        await restoreCardsNewPosSnapshots(userId, res.snapshots)
-      },
-    })
+    if (res.exceedsUndoCap) {
+      clearUndo()
+    } else {
+      pushUndo({
+        label: 'Reposition',
+        undo: async () => {
+          await restoreCardsNewPosSnapshots(userId, res.snapshots)
+        },
+        redo: async () => {
+          await restoreCardsNewPosSnapshots(userId, res.afterSnapshots)
+        },
+      })
+    }
     const shiftSuffix =
       res.shiftedCount > 0 ? ` · shifted ${res.shiftedCount} existing` : ''
     await refreshAfterBulkChange(
       `Repositioned ${res.repositionedCount} New ${res.repositionedCount === 1 ? 'card' : 'cards'} from #${options.startPosition}${shiftSuffix}`,
-      { canUndo: true },
+      res.exceedsUndoCap ? undefined : { canUndo: true },
     )
   }
 
@@ -1181,6 +1199,9 @@ export function BrowsePage({
         label: suspend ? 'Suspend' : 'Unsuspend',
         undo: async () => {
           await restoreCardsSuspendedSnapshots(userId, snapshots)
+        },
+        redo: async () => {
+          await bulkSetCardsSuspended(userId, cardIds, suspend)
         },
       })
       await refreshAfterBulkChange(
@@ -1211,11 +1232,23 @@ export function BrowsePage({
       }))
       const cardIds = snapshots.map((s) => s.id)
       const until = bury ? getNextFourAmLocal(new Date()) : null
+      const afterBuriedUntil = until ? until.toISOString() : null
+      const afterBuriedDate = bury
+        ? getStudyDayWindow().studyDate
+        : null
+      const afterSnapshots = cardIds.map((id) => ({
+        id,
+        buried_until: afterBuriedUntil,
+        buried_until_date: afterBuriedDate,
+      }))
       await bulkSetCardsBuriedUntil(userId, cardIds, until)
       pushUndo({
         label: bury ? 'Bury' : 'Unbury',
         undo: async () => {
           await restoreCardsBuriedSnapshots(userId, snapshots)
+        },
+        redo: async () => {
+          await restoreCardsBuriedSnapshots(userId, afterSnapshots)
         },
       })
       await refreshAfterBulkChange(
@@ -1257,6 +1290,9 @@ export function BrowsePage({
         undo: async () => {
           await restoreCardsDeckSnapshots(userId, snapshots)
         },
+        redo: async () => {
+          await bulkChangeCardsDeck(userId, cardIds, destinationDeckId)
+        },
       })
       const targetName =
         decks.find((d) => d.id === destinationDeckId)?.name ?? 'deck'
@@ -1292,6 +1328,9 @@ export function BrowsePage({
         undo: async () => {
           await deleteCreatedNoteForUndo(userId, res.noteId)
         },
+        redo: async () => {
+          await restoreDeletedNotesSnapshot(userId, res.createdSnapshot)
+        },
       })
       const cardWord = res.createdCount === 1 ? 'card' : 'cards'
       const overrideSuffix =
@@ -1322,6 +1361,9 @@ export function BrowsePage({
         label: 'Delete Note',
         undo: async () => {
           await restoreDeletedNotesSnapshot(userId, snapshot)
+        },
+        redo: async () => {
+          await deleteNotes(userId, noteIdsToDelete)
         },
       })
       setShowDeleteModal(false)

@@ -442,7 +442,27 @@ export function ControlsGuideModal({
                 <div className="divide-y divide-border rounded-md border border-border bg-bg">
                   <div className="flex items-center justify-between gap-3 px-3.5 py-2.5">
                     <span className="text-sm text-text">Undo</span>
-                    <KeyCap>Z</KeyCap>
+                    <div className="flex shrink-0 items-center gap-1">
+                      <KeyCap>Z</KeyCap>
+                      <span className="text-[11px] text-text-muted">/</span>
+                      <KeyCap>Ctrl</KeyCap>
+                      <span className="text-[11px] text-text-muted">+</span>
+                      <KeyCap>Z</KeyCap>
+                    </div>
+                  </div>
+                  <div className="flex items-center justify-between gap-3 px-3.5 py-2.5">
+                    <span className="text-sm text-text">Redo</span>
+                    <div className="flex shrink-0 items-center gap-1">
+                      <KeyCap>Ctrl</KeyCap>
+                      <span className="text-[11px] text-text-muted">+</span>
+                      <KeyCap>Y</KeyCap>
+                      <span className="text-[11px] text-text-muted">/</span>
+                      <KeyCap>Ctrl</KeyCap>
+                      <span className="text-[11px] text-text-muted">+</span>
+                      <KeyCap>Shift</KeyCap>
+                      <span className="text-[11px] text-text-muted">+</span>
+                      <KeyCap>Z</KeyCap>
+                    </div>
                   </div>
                   <div className="flex items-center justify-between gap-3 px-3.5 py-2.5">
                     <span className="text-sm text-text">

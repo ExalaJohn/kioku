@@ -13,6 +13,7 @@ export interface EditNoteSavedPayload {
   nextFields: Record<string, string>
   nextTags: string[]
   addedCardIds: string[]
+  addedCardRows: Record<string, unknown>[]
   addedCount: number
   emptyCardCount: number
   overriddenDeckNames: string[]
@@ -155,6 +156,7 @@ export function EditNoteModal({
         nextFields: fieldsPayload,
         nextTags,
         addedCardIds: res.addedCardIds,
+        addedCardRows: res.addedCardRows,
         addedCount: res.addedCount,
         emptyCardCount: res.emptyCardCount,
         overriddenDeckNames: res.overriddenDeckNames,
