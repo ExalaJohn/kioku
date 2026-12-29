@@ -2597,20 +2597,19 @@ export function parseDueDateSpec(raw: string): ParsedDueDateSpec | null {
 
 /**
  * Computes the target due `Date` for `days` study-days from `now` using
- * Kioku's 4:00 AM local day rollover convention (`days === 0` is due immediately).
+ * Kioku's 4:00 AM local day rollover convention, anchored at local `04:00:00.000`
+ * of the target study day (`days === 0` anchors to today's 4:00 AM study day start).
  */
 export function computeTargetDueDate(
   days: number,
   now: Date = new Date(),
 ): Date {
-  if (days <= 0) {
-    return new Date(now.getTime())
-  }
   const { start } = getStudyDayWindow(now)
+  const safeDays = Math.max(0, Math.round(days))
   return new Date(
     start.getFullYear(),
     start.getMonth(),
-    start.getDate() + days,
+    start.getDate() + safeDays,
     4,
     0,
     0,

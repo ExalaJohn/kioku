@@ -20,6 +20,7 @@ interface OptimizeRequestPayload {
   searchFilter?: unknown
   checkHealth?: unknown
   timezone?: unknown
+  timezoneOffsetMinutes?: unknown
   nextDayStartsAt?: unknown
   numRelearningSteps?: unknown
 }
@@ -105,15 +106,43 @@ function extractBearerToken(request: Request): string | null {
   return token && token.length > 0 ? token : null
 }
 
-function resolveValidTimezone(raw: unknown): string {
-  if (typeof raw !== 'string' || raw.trim().length === 0) return 'UTC'
-  const candidate = raw.trim()
-  try {
-    Intl.DateTimeFormat(undefined, { timeZone: candidate })
-    return candidate
-  } catch {
-    return 'UTC'
+/**
+ * Converts JS `Date.prototype.getTimezoneOffset()` (minutes west of UTC, e.g.
+ * `-480` for UTC+8, `+300` for UTC-5) into a valid IANA `Etc/GMT±H` fallback
+ * for `@open-spaced-repetition/binding` (POSIX sign matches `getTimezoneOffset`).
+ */
+function offsetMinutesToEtcGmtTimezone(rawOffset: unknown): string | null {
+  if (typeof rawOffset !== 'number' || !Number.isFinite(rawOffset)) return null
+  if (rawOffset < -840 || rawOffset > 720) return null
+  const hours = Math.round(rawOffset / 60)
+  if (hours === 0) return 'UTC'
+  return hours > 0 ? `Etc/GMT+${hours}` : `Etc/GMT${hours}`
+}
+
+function resolveValidTimezone(
+  rawTimezone: unknown,
+  rawOffsetMinutes: unknown,
+): { primary: string; fallback: string } {
+  const offsetFallback = offsetMinutesToEtcGmtTimezone(rawOffsetMinutes) ?? 'UTC'
+
+  if (typeof rawTimezone === 'string' && rawTimezone.trim().length > 0) {
+    const candidate = rawTimezone.trim()
+    // If browser reported generic 'UTC' despite a non-zero local offset, prefer offset fallback.
+    if (
+      candidate.toUpperCase() === 'UTC' &&
+      offsetFallback !== 'UTC'
+    ) {
+      return { primary: offsetFallback, fallback: 'UTC' }
+    }
+    try {
+      Intl.DateTimeFormat(undefined, { timeZone: candidate })
+      return { primary: candidate, fallback: offsetFallback }
+    } catch {
+      return { primary: offsetFallback, fallback: 'UTC' }
+    }
   }
+
+  return { primary: offsetFallback, fallback: 'UTC' }
 }
 
 function parseStepsCount(raw: string | null | undefined): number | undefined {
@@ -319,7 +348,10 @@ export async function POST(request: Request): Promise<Response> {
     return jsonResponse({ error: 'presetId is required.' }, 400)
   }
 
-  const timezone = resolveValidTimezone(payload.timezone)
+  const { primary: timezone, fallback: fallbackTimezone } = resolveValidTimezone(
+    payload.timezone,
+    payload.timezoneOffsetMinutes,
+  )
   const rawRollover = Number(payload.nextDayStartsAt)
   const nextDayStartsAt = Number.isFinite(rawRollover)
     ? Math.max(0, Math.min(23, Math.floor(rawRollover)))
@@ -651,12 +683,27 @@ export async function POST(request: Request): Promise<Response> {
     }
 
     const csvBytes = new TextEncoder().encode(csvLines.join('\n'))
-    const { items, cardIds } = convertCsvToFsrsItemsWithCardIds(
-      csvBytes,
-      nextDayStartsAt,
-      timezone,
-      'FSRS-6',
-    )
+    const convertWithFallback = () => {
+      try {
+        return convertCsvToFsrsItemsWithCardIds(
+          csvBytes,
+          nextDayStartsAt,
+          timezone,
+          'FSRS-6',
+        )
+      } catch (tzErr: unknown) {
+        if (fallbackTimezone !== timezone) {
+          return convertCsvToFsrsItemsWithCardIds(
+            csvBytes,
+            nextDayStartsAt,
+            fallbackTimezone,
+            'FSRS-6',
+          )
+        }
+        throw tzErr
+      }
+    }
+    const { items, cardIds } = convertWithFallback()
 
     if (items.length < MIN_TRAINING_ITEMS) {
       const insufficientResponse: OptimizeApiResponse = {

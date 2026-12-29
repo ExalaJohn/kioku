@@ -1,5 +1,8 @@
 import { State } from 'ts-fsrs'
-import { getNextFourAmLocal } from './cardRenderer.ts'
+import { getNextStudyDayRollover, getStudyDayStart } from './fsrs.ts'
+
+/** Anki's default 20-minute learn-ahead limit for intraday learning/relearning steps. */
+export const LEARN_AHEAD_LIMIT_MS = 20 * 60_000
 
 export type CardQueueBucket = 'new' | 'learn' | 'review'
 
@@ -27,16 +30,8 @@ export function getStudyDayWindow(now: Date = new Date()): {
   start: Date
   end: Date
 } {
-  const end = getNextFourAmLocal(now)
-  const start = new Date(
-    end.getFullYear(),
-    end.getMonth(),
-    end.getDate() - 1,
-    4,
-    0,
-    0,
-    0,
-  )
+  const end = getNextStudyDayRollover(now)
+  const start = getStudyDayStart(now)
   const yyyy = start.getFullYear()
   const mm = String(start.getMonth() + 1).padStart(2, '0')
   const dd = String(start.getDate()).padStart(2, '0')
@@ -149,8 +144,12 @@ export function isInterdayLearningCard(
  *
  * - Excludes cards where `suspended === true`, `buried_until > now`, or `buried_until_date >= today`.
  * - New (`State.New`): unreviewed cards.
- * - Learn (`State.Learning` | `State.Relearning`): due before the next 4:00 AM local rollover.
- * - Review (`State.Review`): due at or before `now` (`due <= now`).
+ * - Review (`State.Review`): due whenever `due < nextStudyDayRollover` (local 4:00 AM),
+ *   so cards graduated late at night unlock at 4:00 AM on their due day.
+ * - Interday Learning / Relearning (`scheduledDays >= 1` or crossed a 4:00 AM boundary):
+ *   due whenever `due < nextStudyDayRollover` (aligned with Review cards).
+ * - Intraday Learning / Relearning (`1m`, `10m` steps): due when `due <= now + LEARN_AHEAD_LIMIT_MS`
+ *   (and `< nextStudyDayRollover`), keeping short steps in-session without unlocking multi-hour steps early.
  */
 export function classifyCardQueue(
   card: QueueCardLike,
@@ -179,12 +178,54 @@ export function classifyCardQueue(
     return null
   }
 
+  const nextRolloverMs = getNextStudyDayRollover(now).getTime()
+
   if (bucket === 'learn') {
-    const nextRolloverMs = getNextFourAmLocal(now).getTime()
-    return dueMs < nextRolloverMs ? 'learn' : null
+    if (isInterdayLearningCard(card, now)) {
+      return dueMs < nextRolloverMs ? 'learn' : null
+    }
+    const learnCutoffMs = Math.min(
+      now.getTime() + LEARN_AHEAD_LIMIT_MS,
+      nextRolloverMs,
+    )
+    return dueMs <= learnCutoffMs && dueMs < nextRolloverMs ? 'learn' : null
   }
 
-  return dueMs <= now.getTime() ? 'review' : null
+  return dueMs < nextRolloverMs ? 'review' : null
+}
+
+/**
+ * Returns `true` when a non-New card is currently due for Browse's `is:due` filter:
+ * - Review & interday Learning/Relearning: `due < nextStudyDayRollover` (4:00 AM local).
+ * - Intraday Learning/Relearning (`1m`, `10m`): strictly `due <= now`.
+ */
+export function isCardDueForBrowse(
+  card: QueueCardLike,
+  now: Date = new Date(),
+  studyDate: string = getStudyDayWindow(now).studyDate,
+): boolean {
+  if (card.suspended || isCardBuried(card, now, studyDate)) {
+    return false
+  }
+  const bucket = readFsrsBucketKind(card.fsrs_state)
+  if (bucket === 'new') {
+    return false
+  }
+
+  const fsrsRecord =
+    typeof card.fsrs_state === 'object' && card.fsrs_state !== null
+      ? (card.fsrs_state as Record<string, unknown>)
+      : null
+  const dueMs = toTimestampMs(card.due) ?? toTimestampMs(fsrsRecord?.dueAt)
+  if (dueMs === null) {
+    return false
+  }
+
+  if (bucket === 'learn' && !isInterdayLearningCard(card, now)) {
+    return dueMs <= now.getTime()
+  }
+
+  return dueMs < getNextStudyDayRollover(now).getTime()
 }
 
 /**

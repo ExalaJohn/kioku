@@ -49,7 +49,7 @@ const optionsSchedulerCache = new Map<string, Promise<KiokuScheduler>>()
 
 const STEP_PARSE_REGEX = /^(\d+(?:\.\d+)?)([smhd])$/i
 const MS_PER_DAY = 86_400_000
-const STUDY_DAY_ROLLOVER_HOUR = 4
+export const STUDY_DAY_ROLLOVER_HOUR = 4
 const MIN_INTRADAY_INTERVAL_MS = 60_000
 const MIN_INTRADAY_DAYS = 1 / 1440
 const WEEKDAY_KEYS: readonly EasyDayKey[] = [
@@ -63,11 +63,47 @@ const WEEKDAY_KEYS: readonly EasyDayKey[] = [
 ]
 
 /**
+ * Returns the next local `04:00:00.000` study-day rollover timestamp strictly
+ * after `now` (matching Anki's default 4:00 AM day boundary).
+ */
+export function getNextStudyDayRollover(now: Date = new Date()): Date {
+  const target = new Date(
+    now.getFullYear(),
+    now.getMonth(),
+    now.getDate(),
+    STUDY_DAY_ROLLOVER_HOUR,
+    0,
+    0,
+    0,
+  )
+  if (target.getTime() <= now.getTime()) {
+    target.setDate(target.getDate() + 1)
+  }
+  return target
+}
+
+/**
+ * Returns the local `04:00:00.000` start timestamp of `now`'s current study day.
+ */
+export function getStudyDayStart(now: Date = new Date()): Date {
+  const nextRollover = getNextStudyDayRollover(now)
+  return new Date(
+    nextRollover.getFullYear(),
+    nextRollover.getMonth(),
+    nextRollover.getDate() - 1,
+    STUDY_DAY_ROLLOVER_HOUR,
+    0,
+    0,
+    0,
+  )
+}
+
+/**
  * Returns an integer local study-day number using Anki / Kioku's 4:00 AM local
  * day rollover boundary (`00:00–03:59` local belongs to the previous study day).
  * Using `Date.UTC(localY, localM, localD)` keeps day counting exact across DST.
  */
-function getLocalStudyDayNumber(date: Date): number {
+export function getLocalStudyDayNumber(date: Date): number {
   const year = date.getFullYear()
   const month = date.getMonth()
   const day =

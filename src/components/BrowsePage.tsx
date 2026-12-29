@@ -43,7 +43,16 @@ import {
   CARD_FLAGS,
   parseFlagFilterToken,
 } from '../lib/flags'
-import { getStudyDayWindow, isCardBuried } from '../lib/queueCounts'
+import {
+  getNextStudyDayRollover,
+  studyDayDiffInDays,
+} from '../lib/fsrs'
+import {
+  getStudyDayWindow,
+  isCardBuried,
+  isCardDueForBrowse,
+  isInterdayLearningCard,
+} from '../lib/queueCounts'
 import type {
   CardFlag,
   CardWithNote,
@@ -315,6 +324,7 @@ function buildCardScheduleBadge(
   }
 
   const now = new Date(nowMs)
+  const nextRolloverMs = getNextStudyDayRollover(now).getTime()
   const dueDate = resolveCardDueDate(card)
 
   if (stateKind === 'learning' || stateKind === 'relearning') {
@@ -324,6 +334,28 @@ function buildCardScheduleBadge(
 
     if (!dueDate) {
       return { stateKind, stateLabel, scheduleDetail: null, badgeClass }
+    }
+
+    if (isInterdayLearningCard(card, now)) {
+      const dateStr = formatShortLocalDate(dueDate, now)
+      if (dueDate.getTime() < nextRolloverMs) {
+        return {
+          stateKind,
+          stateLabel,
+          scheduleDetail:
+            dueDate.getTime() <= nowMs
+              ? `Due now (${dateStr})`
+              : `Due today (${dateStr})`,
+          badgeClass,
+        }
+      }
+      const studyDays = Math.max(1, studyDayDiffInDays(now, dueDate))
+      return {
+        stateKind,
+        stateLabel,
+        scheduleDetail: `${dateStr} (in ${studyDays}d)`,
+        badgeClass,
+      }
     }
 
     const clockStr = formatLocalClockTime(dueDate)
@@ -339,7 +371,7 @@ function buildCardScheduleBadge(
     return { stateKind, stateLabel, scheduleDetail, badgeClass }
   }
 
-  // Review state
+  // Review state (4:00 AM local study-day rollover)
   const badgeClass =
     'border-queue-review/35 bg-queue-review/10 text-queue-review'
 
@@ -353,12 +385,12 @@ function buildCardScheduleBadge(
   }
 
   const dateStr = formatShortLocalDate(dueDate, now)
-  if (dueDate.getTime() > nowMs) {
-    const clockStr = formatLocalClockTime(dueDate)
+  if (dueDate.getTime() >= nextRolloverMs) {
+    const studyDays = Math.max(1, studyDayDiffInDays(now, dueDate))
     return {
       stateKind: 'review',
       stateLabel: 'Review',
-      scheduleDetail: `${dateStr}, ${clockStr} (in ${formatInterval(now, dueDate)})`,
+      scheduleDetail: `${dateStr} (in ${studyDays}d)`,
       badgeClass,
     }
   }
@@ -366,7 +398,10 @@ function buildCardScheduleBadge(
   return {
     stateKind: 'review',
     stateLabel: 'Review',
-    scheduleDetail: `Due now (${dateStr})`,
+    scheduleDetail:
+      dueDate.getTime() <= nowMs
+        ? `Due now (${dateStr})`
+        : `Due today (${dateStr})`,
     badgeClass,
   }
 }
@@ -513,12 +548,7 @@ export function BrowsePage({
       const scheduleBadge = buildCardScheduleBadge(card, effectiveNowMs)
       const dueDate = resolveCardDueDate(card)
       const dueMs = dueDate ? dueDate.getTime() : null
-      const isDueNow =
-        scheduleBadge.stateKind !== 'new' &&
-        !card.suspended &&
-        !isBuried &&
-        dueMs !== null &&
-        dueMs <= effectiveNowMs
+      const isDueNow = isCardDueForBrowse(card, nowDate)
       const noteCreatedIso = card.note.created_at || card.created_at
       const noteCreatedMs = parseTimestampMs(noteCreatedIso)
 

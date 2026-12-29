@@ -10,7 +10,11 @@ import {
   getHierarchicalDeckOptions,
   type DeckTreeNode,
 } from './deckTree.ts'
-import { computeCardRetrievability, type KiokuScheduler } from './fsrs.ts'
+import {
+  computeCardRetrievability,
+  getLocalStudyDayNumber,
+  type KiokuScheduler,
+} from './fsrs.ts'
 import {
   classifyCardQueue,
   getStudyDayWindow,
@@ -86,9 +90,9 @@ function compareNewCardPositionDesc(a: StudyCard, b: StudyCard): number {
 }
 
 function getDueDayKey(card: StudyCard): number {
-  const ms = new Date(card.due).getTime()
-  if (!Number.isFinite(ms)) return 0
-  return Math.floor(ms / MS_PER_DAY)
+  const date = new Date(card.due)
+  if (Number.isNaN(date.getTime())) return 0
+  return getLocalStudyDayNumber(date)
 }
 
 /**

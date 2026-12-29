@@ -55,6 +55,7 @@ import { ACTIVE_CARD_FLAGS, CARD_FLAGS } from '../lib/flags'
 import { loadDriveFontBuffers, type DriveFontBuffer } from '../lib/fontCss'
 import {
   getFsrsScheduler,
+  getNextStudyDayRollover,
   getSchedulerForOptions,
   previewCardWithOptions,
   reviewCardWithOptions,
@@ -1962,7 +1963,8 @@ export function StudyScreen({
       const updated = results[0]
       if (!updated) return
 
-      const isFuture = Date.parse(updated.due) > now.getTime()
+      const isFuture =
+        Date.parse(updated.due) >= getNextStudyDayRollover(now).getTime()
       if (isFuture) {
         setQueue((prev) =>
           promoteReadyCard(
@@ -2020,7 +2022,10 @@ export function StudyScreen({
           await restoreCardsScheduleSnapshots(userId, afterScheduleSnapshots)
           if (isMountedRef.current) {
             const redoNow = new Date()
-            if (Date.parse(updated.due) > redoNow.getTime()) {
+            if (
+              Date.parse(updated.due) >=
+              getNextStudyDayRollover(redoNow).getTime()
+            ) {
               setQueue((prev) =>
                 promoteReadyCard(
                   prev.filter((c) => c.id !== targetCard.id),

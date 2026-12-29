@@ -108,6 +108,7 @@ export async function optimizePresetViaApi(
       searchFilter: input.searchFilter ?? '',
       checkHealth: input.checkHealth ?? true,
       timezone: getBrowserTimezone(),
+      timezoneOffsetMinutes: new Date().getTimezoneOffset(),
       nextDayStartsAt: input.nextDayStartsAt ?? 4,
       ...(numRelearningSteps !== undefined ? { numRelearningSteps } : {}),
     }),

@@ -1,6 +1,7 @@
 import type { CardTemplate, NoteType, UserFont } from '../types/kioku'
 import { renderAnkiCardSides } from './ankiTemplates.ts'
 import { buildFontFaceCss, rewriteRelativeFontUrls } from './fontCss.ts'
+import { getNextStudyDayRollover } from './fsrs.ts'
 import { buildIframeGestureScript } from './touchGestures.ts'
 
 const THEME_PALETTES = {
@@ -429,20 +430,8 @@ export function formatInterval(now: Date, dueAt: Date): string {
 }
 
 /**
- * Returns the next 4:00 AM in local time for burying a card.
+ * Returns the next 4:00 AM in local time for burying a card / study-day rollover.
  */
 export function getNextFourAmLocal(now: Date = new Date()): Date {
-  const target = new Date(
-    now.getFullYear(),
-    now.getMonth(),
-    now.getDate(),
-    4,
-    0,
-    0,
-    0,
-  )
-  if (target.getTime() <= now.getTime()) {
-    target.setDate(target.getDate() + 1)
-  }
-  return target
+  return getNextStudyDayRollover(now)
 }
