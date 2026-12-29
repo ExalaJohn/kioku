@@ -6,22 +6,34 @@ export type StudyGesture =
   | 'swipe-right'
   | 'two-finger-tap'
 
+export type TouchAxisLock = 'undecided' | 'horizontal' | 'vertical'
+
+export interface TouchVelocitySample {
+  x: number
+  t: number
+}
+
 export interface GestureDragProgress {
   dx: number
   thresholdMet: boolean
 }
 
-export const EDGE_DEADZONE_PX = 18
-export const SWIPE_THRESHOLD_PX = 45
-export const SWIPE_FLICK_MIN_DISTANCE_PX = 28
-export const SWIPE_FLICK_MIN_VELOCITY = 0.3
-export const SWIPE_DIRECTION_RATIO = 1.2
-export const SWIPE_LOCK_SLOP_PX = 10
-export const SWIPE_FEEDBACK_START_PX = 15
-export const TAP_MAX_DISTANCE_PX = 12
+export const EDGE_DEADZONE_PX = 14
+export const SWIPE_LOCK_SLOP_PX = 8
+export const SWIPE_DIRECTION_RATIO = 1.1
+export const SWIPE_FEEDBACK_START_PX = 8
+export const SWIPE_FLICK_MIN_DISTANCE_PX = 18
+export const SWIPE_FLICK_MIN_VELOCITY = 0.15
+export const SWIPE_THRESHOLD_PX = 30
+export const RECENT_VELOCITY_WINDOW_MS = 80
+export const TAP_MAX_DISTANCE_PX = 14
 export const TAP_MAX_DURATION_MS = 350
 export const TWO_FINGER_MAX_DISTANCE_PX = 24
 export const TWO_FINGER_MAX_DURATION_MS = 400
+
+const MAX_VELOCITY_SAMPLES = 4
+const TAKEOFF_JUMP_PX = 4
+const TAKEOFF_FRAME_MS = 16
 
 export const INTERACTIVE_TARGET_SELECTOR = [
   'button',
@@ -130,42 +142,121 @@ export function hasActiveTextSelection(): boolean {
 }
 
 /**
- * Returns true when a completed horizontal gesture satisfies either a quick
- * flick (`|dx| >= 28px` and `velocity >= 0.30 px/ms`) or a deliberate drag
- * (`|dx| >= 45px`), while remaining horizontally dominant (`|dx| > |dy| * 1.2`).
+ * Records a rolling `(x, t)` sample during `touchmove`, preserving at most the
+ * latest 3-4 samples within the recent 80ms window. If a thumb rested silently
+ * and then jumped `>= 4px` on a single move, stamps the takeoff position one
+ * frame earlier so idle rest time never dilutes flick velocity.
+ */
+export function pushRecentTouchSample(
+  samples: TouchVelocitySample[],
+  x: number,
+  t: number,
+): void {
+  const prev = samples.length > 0 ? samples[samples.length - 1] : null
+  if (
+    prev &&
+    t - prev.t > RECENT_VELOCITY_WINDOW_MS &&
+    Math.abs(x - prev.x) >= TAKEOFF_JUMP_PX
+  ) {
+    samples.push({ x: prev.x, t: Math.max(prev.t, t - TAKEOFF_FRAME_MS) })
+  }
+
+  samples.push({ x, t })
+
+  while (
+    samples.length > MAX_VELOCITY_SAMPLES ||
+    (samples.length > 2 && t - samples[0].t > RECENT_VELOCITY_WINDOW_MS)
+  ) {
+    samples.shift()
+  }
+}
+
+/**
+ * Computes signed horizontal velocity (px/ms) across the recent 80ms window.
+ * Positive = moving right, negative = moving left.
+ */
+export function computeRecentVelocityX(
+  samples: readonly TouchVelocitySample[],
+  endX: number,
+  endT: number,
+): number {
+  if (samples.length === 0) return 0
+
+  let anchor: TouchVelocitySample | null = null
+  for (let i = 0; i < samples.length; i += 1) {
+    const s = samples[i]
+    if (endT - s.t <= RECENT_VELOCITY_WINDOW_MS) {
+      anchor = s
+      break
+    }
+  }
+
+  if (!anchor) return 0
+  return (endX - anchor.x) / Math.max(endT - anchor.t, 1)
+}
+
+/**
+ * Resolves the 3-state axis lock once movement exceeds `SWIPE_LOCK_SLOP_PX` (8px):
+ * - `|dx| > |dy| * 1.1` -> `'horizontal'`
+ * - `|dy| >= |dx|` -> `'vertical'`
+ * - Otherwise stays `'undecided'` until a subsequent move breaks the tie.
+ */
+export function resolveAxisLock(
+  current: TouchAxisLock,
+  dx: number,
+  dy: number,
+): TouchAxisLock {
+  if (current !== 'undecided') return current
+  const absX = Math.abs(dx)
+  const absY = Math.abs(dy)
+  if (Math.hypot(dx, dy) <= SWIPE_LOCK_SLOP_PX) return 'undecided'
+  if (absX > absY * SWIPE_DIRECTION_RATIO) return 'horizontal'
+  if (absY >= absX) return 'vertical'
+  return 'undecided'
+}
+
+/**
+ * Returns true when a Back-side horizontal gesture satisfies either:
+ * - Small quick flick: `|dx| >= 18px` AND recent directional velocity `>= 0.15 px/ms`, OR
+ * - Short deliberate drag: `|dx| >= 30px`,
+ * while locked `'horizontal'` (or never locked `'vertical'` with `|dx| > |dy| * 1.1`).
  */
 export function isHorizontalSwipeTriggered(
   dx: number,
   dy: number,
-  elapsedMs: number,
+  recentVelocityX: number,
+  axisLock: TouchAxisLock,
 ): boolean {
+  if (axisLock === 'vertical') return false
   const absX = Math.abs(dx)
   const absY = Math.abs(dy)
-  if (absX <= absY * SWIPE_DIRECTION_RATIO) return false
+  if (axisLock !== 'horizontal' && absX <= absY * SWIPE_DIRECTION_RATIO) {
+    return false
+  }
   if (absX >= SWIPE_THRESHOLD_PX) return true
-  const velocity = absX / Math.max(elapsedMs, 1)
+  const directionalVelocity = dx >= 0 ? recentVelocityX : -recentVelocityX
   return (
     absX >= SWIPE_FLICK_MIN_DISTANCE_PX &&
-    velocity >= SWIPE_FLICK_MIN_VELOCITY
+    directionalVelocity >= SWIPE_FLICK_MIN_VELOCITY
   )
 }
 
 /**
- * Computes damped horizontal card displacement during a swipe, starting early
- * at `SWIPE_FEEDBACK_START_PX` (~15px) for immediate tactile confirmation.
+ * Computes responsive horizontal card displacement during a swipe, starting
+ * immediately as soon as horizontal locks (`SWIPE_FEEDBACK_START_PX = 8px`).
  */
 export function computeVisualDragOffset(dx: number): number {
   const abs = Math.abs(dx)
   if (abs < SWIPE_FEEDBACK_START_PX) return 0
-  const clamped = Math.min(abs * 0.48, 52)
+  const clamped = Math.min(abs * 0.55, 52)
   return dx < 0 ? -clamped : clamped
 }
 
 /**
  * Builds the lightweight inline gesture listener injected into study card iframes.
- * Uses the exact same constants as the outer React container and posts:
- *   - `{ type: 'kioku:gesture', gesture: 'tap' | 'swipe-left' | 'swipe-right' | 'two-finger-tap', frameId, startX? }`
- *   - `{ type: 'kioku:gesture-drag', frameId, phase: 'move' | 'end', dx, thresholdMet }`
+ * Mirrors the outer native touch listener with identical 3-state axis locking,
+ * non-passive `touchmove` (`preventDefault` on horizontal lock), rolling 80ms
+ * recent velocity, `touchcancel` swipe recovery, and instant drag feedback.
  */
 export function buildIframeGestureScript(side: 'front' | 'back'): string {
   const serializedSide = JSON.stringify(side)
@@ -183,6 +274,10 @@ export function buildIframeGestureScript(side: 'front' | 'back'): string {
     var SWIPE_RATIO = ${SWIPE_DIRECTION_RATIO};
     var LOCK_SLOP = ${SWIPE_LOCK_SLOP_PX};
     var FEEDBACK_START = ${SWIPE_FEEDBACK_START_PX};
+    var VEL_WINDOW_MS = ${RECENT_VELOCITY_WINDOW_MS};
+    var MAX_SAMPLES = ${MAX_VELOCITY_SAMPLES};
+    var TAKEOFF_JUMP = ${TAKEOFF_JUMP_PX};
+    var TAKEOFF_FRAME_MS = ${TAKEOFF_FRAME_MS};
     var TAP_MAX_DIST = ${TAP_MAX_DISTANCE_PX};
     var TAP_MAX_MS = ${TAP_MAX_DURATION_MS};
     var TWO_FINGER_MAX_DIST = ${TWO_FINGER_MAX_DISTANCE_PX};
@@ -224,6 +319,43 @@ export function buildIframeGestureScript(side: 'front' | 'back'): string {
       } catch (_err) {
         return false;
       }
+    }
+
+    function pushSample(samples, x, t) {
+      var prev = samples.length > 0 ? samples[samples.length - 1] : null;
+      if (prev && t - prev.t > VEL_WINDOW_MS && Math.abs(x - prev.x) >= TAKEOFF_JUMP) {
+        samples.push({ x: prev.x, t: Math.max(prev.t, t - TAKEOFF_FRAME_MS) });
+      }
+      samples.push({ x: x, t: t });
+      while (
+        samples.length > MAX_SAMPLES ||
+        (samples.length > 2 && t - samples[0].t > VEL_WINDOW_MS)
+      ) {
+        samples.shift();
+      }
+    }
+
+    function computeRecentVx(samples, endX, endT) {
+      if (!samples || samples.length === 0) return 0;
+      var anchor = null;
+      for (var i = 0; i < samples.length; i += 1) {
+        if (endT - samples[i].t <= VEL_WINDOW_MS) {
+          anchor = samples[i];
+          break;
+        }
+      }
+      if (!anchor) return 0;
+      return (endX - anchor.x) / Math.max(endT - anchor.t, 1);
+    }
+
+    function isSwipeTriggered(dx, dy, vx, axisLock) {
+      if (axisLock === 'vertical') return false;
+      var absX = Math.abs(dx);
+      var absY = Math.abs(dy);
+      if (axisLock !== 'horizontal' && absX <= absY * SWIPE_RATIO) return false;
+      if (absX >= SWIPE_THRESHOLD) return true;
+      var dirVel = dx >= 0 ? vx : -vx;
+      return absX >= SWIPE_FLICK_MIN_DIST && dirVel >= SWIPE_FLICK_MIN_VEL;
     }
 
     function postGesture(gesture, startX) {
@@ -288,6 +420,7 @@ export function buildIframeGestureScript(side: 'front' | 'back'): string {
 
       if (count === 1) {
         var t = event.touches[0];
+        var now = Date.now();
         var width = window.innerWidth || document.documentElement.clientWidth || 0;
         var inDeadzone =
           t.clientX < leftDeadzonePx ||
@@ -297,13 +430,16 @@ export function buildIframeGestureScript(side: 'front' | 'back'): string {
           id: t.identifier,
           startX: t.clientX,
           startY: t.clientY,
-          startTime: Date.now(),
+          lastX: t.clientX,
+          lastY: t.clientY,
+          startTime: now,
+          samples: [{ x: t.clientX, t: now }],
           interactive: isInteractive(event.target),
           editable: isEditable(event.target),
           editableFocusedAtStart: isEditable(document.activeElement),
           hadSelectionAtStart: hasSelection(),
           inDeadzone: inDeadzone,
-          axisLock: null,
+          axisLock: 'undecided',
           maxDist: 0
         };
         twoFinger = null;
@@ -366,8 +502,8 @@ export function buildIframeGestureScript(side: 'front' | 'back'): string {
             var pt = event.touches[i];
             var orig = twoFinger.starts[pt.identifier];
             if (orig) {
-              var dist = Math.hypot(pt.clientX - orig.x, pt.clientY - orig.y);
-              if (dist > TWO_FINGER_MAX_DIST) {
+              var distTwo = Math.hypot(pt.clientX - orig.x, pt.clientY - orig.y);
+              if (distTwo > TWO_FINGER_MAX_DIST) {
                 twoFinger.invalid = true;
                 break;
               }
@@ -381,22 +517,27 @@ export function buildIframeGestureScript(side: 'front' | 'back'): string {
       var t = event.touches[0];
       if (t.identifier !== single.id) return;
 
+      var now = Date.now();
       var dx = t.clientX - single.startX;
       var dy = t.clientY - single.startY;
       var absX = Math.abs(dx);
       var absY = Math.abs(dy);
       var dist = Math.hypot(dx, dy);
+
+      single.lastX = t.clientX;
+      single.lastY = t.clientY;
       if (dist > single.maxDist) {
         single.maxDist = dist;
       }
+      pushSample(single.samples, t.clientX, now);
 
       if (SIDE !== 'back') return;
       if (single.inDeadzone || single.interactive || single.hadSelectionAtStart) return;
 
-      if (single.axisLock === null && (absX >= LOCK_SLOP || absY >= LOCK_SLOP)) {
+      if (single.axisLock === 'undecided' && dist > LOCK_SLOP) {
         if (absX > absY * SWIPE_RATIO) {
           single.axisLock = 'horizontal';
-        } else {
+        } else if (absY >= absX) {
           single.axisLock = 'vertical';
         }
       }
@@ -407,15 +548,19 @@ export function buildIframeGestureScript(side: 'front' | 'back'): string {
           endDragIfActive();
           return;
         }
+        if (event.cancelable) {
+          event.preventDefault();
+        }
         if (absX >= FEEDBACK_START) {
           dragActive = true;
-          var thresholdMet = absX >= SWIPE_THRESHOLD && absX > absY * SWIPE_RATIO;
+          var vx = computeRecentVx(single.samples, t.clientX, now);
+          var thresholdMet = isSwipeTriggered(dx, dy, vx, 'horizontal');
           postDrag('move', dx, thresholdMet);
         } else if (dragActive) {
           endDragIfActive();
         }
       }
-    }, { passive: true });
+    }, { passive: false });
 
     document.addEventListener('touchend', function (event) {
       if (!gesturesEnabled) {
@@ -431,8 +576,8 @@ export function buildIframeGestureScript(side: 'front' | 'back'): string {
             var ct = event.changedTouches[i];
             var orig = twoFinger.starts[ct.identifier];
             if (orig) {
-              var dist = Math.hypot(ct.clientX - orig.x, ct.clientY - orig.y);
-              if (dist > TWO_FINGER_MAX_DIST) {
+              var distTwo = Math.hypot(ct.clientX - orig.x, ct.clientY - orig.y);
+              if (distTwo > TWO_FINGER_MAX_DIST) {
                 twoFinger.invalid = true;
               }
             }
@@ -472,35 +617,29 @@ export function buildIframeGestureScript(side: 'front' | 'back'): string {
 
       if (!ended) return;
 
+      var endT = Date.now();
       var dx = ended.clientX - state.startX;
       var dy = ended.clientY - state.startY;
-      var absX = Math.abs(dx);
-      var absY = Math.abs(dy);
-      var duration = Date.now() - state.startTime;
+      var duration = endT - state.startTime;
 
       if (state.hadSelectionAtStart || hasSelection()) {
         return;
       }
 
-      // Back side: horizontal swipe or quick flick (no vertical swipes)
+      // Back side: responsive small flick or short deliberate drag
       if (SIDE === 'back') {
-        var velocity = absX / Math.max(duration, 1);
-        var isQuickFlick =
-          absX >= SWIPE_FLICK_MIN_DIST && velocity >= SWIPE_FLICK_MIN_VEL;
-        var isDeliberateDrag = absX >= SWIPE_THRESHOLD;
+        var vx = computeRecentVx(state.samples, ended.clientX, endT);
         if (
           !state.inDeadzone &&
           !state.interactive &&
-          state.axisLock !== 'vertical' &&
-          absX > absY * SWIPE_RATIO &&
-          (isQuickFlick || isDeliberateDrag)
+          isSwipeTriggered(dx, dy, vx, state.axisLock)
         ) {
           postGesture(dx > 0 ? 'swipe-right' : 'swipe-left', state.startX);
         }
         return;
       }
 
-      // Front side: single-tap to reveal answer (no double-tap delay)
+      // Front side: forgiving single-tap to reveal answer (no double-tap delay)
       if (
         !state.interactive &&
         !state.editableFocusedAtStart &&
@@ -513,9 +652,31 @@ export function buildIframeGestureScript(side: 'front' | 'back'): string {
     }, { passive: true });
 
     document.addEventListener('touchcancel', function () {
+      var state = single;
       single = null;
       twoFinger = null;
       endDragIfActive();
+
+      if (
+        !gesturesEnabled ||
+        !state ||
+        SIDE !== 'back' ||
+        state.axisLock !== 'horizontal' ||
+        state.inDeadzone ||
+        state.interactive ||
+        state.hadSelectionAtStart ||
+        hasSelection()
+      ) {
+        return;
+      }
+
+      var now = Date.now();
+      var dx = state.lastX - state.startX;
+      var dy = state.lastY - state.startY;
+      var vx = computeRecentVx(state.samples, state.lastX, now);
+      if (isSwipeTriggered(dx, dy, vx, 'horizontal')) {
+        postGesture(dx > 0 ? 'swipe-right' : 'swipe-left', state.startX);
+      }
     }, { passive: true });
   })();`
 }

@@ -5,7 +5,6 @@ import {
   useRef,
   useState,
   type MouseEvent as ReactMouseEvent,
-  type TouchEvent,
 } from 'react'
 import { Rating, State, type Grade } from 'ts-fsrs'
 import { useUndo } from '../contexts/UndoContext'
@@ -79,6 +78,7 @@ import {
   pickNextReadyCardIndex,
 } from '../lib/studyQueue'
 import {
+  computeRecentVelocityX,
   computeVisualDragOffset,
   EDGE_DEADZONE_PX,
   hasActiveTextSelection,
@@ -86,9 +86,9 @@ import {
   isEditableTouchTarget,
   isHorizontalSwipeTriggered,
   isInteractiveTouchTarget,
-  SWIPE_DIRECTION_RATIO,
+  pushRecentTouchSample,
+  resolveAxisLock,
   SWIPE_FEEDBACK_START_PX,
-  SWIPE_LOCK_SLOP_PX,
   SWIPE_THRESHOLD_PX,
   TAP_MAX_DISTANCE_PX,
   TAP_MAX_DURATION_MS,
@@ -96,6 +96,8 @@ import {
   TWO_FINGER_MAX_DURATION_MS,
   useIsTouchPrimary,
   type StudyGesture,
+  type TouchAxisLock,
+  type TouchVelocitySample,
 } from '../lib/touchGestures'
 import type {
   CardFlag,
@@ -157,13 +159,16 @@ interface OuterSingleTouchState {
   id: number
   startX: number
   startY: number
+  lastX: number
+  lastY: number
   startTime: number
+  samples: TouchVelocitySample[]
   interactive: boolean
   editable: boolean
   editableFocusedAtStart: boolean
   hadSelectionAtStart: boolean
   inDeadzone: boolean
-  axisLock: 'horizontal' | 'vertical' | null
+  axisLock: TouchAxisLock
   maxDist: number
 }
 
@@ -414,6 +419,8 @@ export function StudyScreen({
     showDeckOptionsModal ||
     deleteConfirmTarget !== null
   const anyModalOpenRef = useRef(anyModalOpen)
+  const studyMainRef = useRef<HTMLDivElement>(null)
+  const cardClipRef = useRef<HTMLDivElement>(null)
   const frontIframeRef = useRef<HTMLIFrameElement>(null)
   const backIframeRef = useRef<HTMLIFrameElement>(null)
   const readyFramesRef = useRef<Set<string>>(new Set())
@@ -433,9 +440,14 @@ export function StudyScreen({
   )
 
   const currentCard = queue[0] ?? null
+  const currentCardRef = useRef(currentCard)
   const canUndoAction = isFlipped || canGlobalUndo
   const currentDragScope = `${currentCard?.id ?? ''}:${isFlipped ? 'back' : 'front'}`
   const currentDragScopeRef = useRef(currentDragScope)
+
+  useEffect(() => {
+    currentCardRef.current = currentCard
+  }, [currentCard])
 
   useEffect(() => {
     isMountedRef.current = true
@@ -917,7 +929,7 @@ export function StudyScreen({
       const targetWindow = iframe?.contentWindow
       if (!iframe || !targetWindow) return
 
-      const rect = iframe.getBoundingClientRect()
+      const rect = (cardClipRef.current ?? iframe).getBoundingClientRect()
       const viewportWidth = window.innerWidth || document.documentElement.clientWidth
       const leftDeadzonePx = Math.max(0, EDGE_DEADZONE_PX - rect.left)
       const rightDeadzonePx = Math.max(
@@ -975,10 +987,10 @@ export function StudyScreen({
   useEffect(() => {
     function handleMessage(event: MessageEvent) {
       const fromFront =
-        frontIframeRef.current?.contentWindow !== null &&
+        Boolean(frontIframeRef.current?.contentWindow) &&
         event.source === frontIframeRef.current?.contentWindow
       const fromBack =
-        backIframeRef.current?.contentWindow !== null &&
+        Boolean(backIframeRef.current?.contentWindow) &&
         event.source === backIframeRef.current?.contentWindow
       if (!fromFront && !fromBack) return
 
@@ -1054,7 +1066,9 @@ export function StudyScreen({
         if (gesture === 'swipe-left' || gesture === 'swipe-right') {
           if (!fromBack || !isFlippedRef.current) return
           if (typeof payload.startX === 'number') {
-            const rect = backIframeRef.current?.getBoundingClientRect()
+            const rect = (
+              cardClipRef.current ?? backIframeRef.current
+            )?.getBoundingClientRect()
             const viewportWidth =
               window.innerWidth || document.documentElement.clientWidth
             if (rect) {
@@ -2494,259 +2508,314 @@ export function StudyScreen({
     onNotify,
   ])
 
-  // Outer card container touch handlers (mirror iframe gesture rules for fallback & completion screen)
-  function handleTouchStart(event: TouchEvent<HTMLDivElement>) {
-    if (!touchGesturesEnabled || anyModalOpen) {
-      outerSingleTouchRef.current = null
-      outerTwoFingerTouchRef.current = null
-      setDragFeedback(IDLE_DRAG_FEEDBACK)
-      return
-    }
+  // Native outer touch handlers on full study <main> canvas.
+  // Uses `{ passive: false }` on `touchmove` so horizontal swipes call `preventDefault()`
+  // and stop Android Chrome from hijacking the gesture with `touchcancel`, while keeping
+  // vertical scrolling completely native.
+  useEffect(() => {
+    const el = studyMainRef.current
+    if (!el) return
 
-    const count = event.touches.length
-
-    if (count === 1) {
-      const touch = event.touches[0]
-      const viewportWidth =
-        window.innerWidth || document.documentElement.clientWidth
-      const inDeadzone =
-        touch.clientX < EDGE_DEADZONE_PX ||
-        (viewportWidth > 0 &&
-          touch.clientX > viewportWidth - EDGE_DEADZONE_PX)
-
-      outerSingleTouchRef.current = {
-        id: touch.identifier,
-        startX: touch.clientX,
-        startY: touch.clientY,
-        startTime: Date.now(),
-        interactive: isInteractiveTouchTarget(event.target),
-        editable: isEditableTouchTarget(event.target),
-        editableFocusedAtStart: isEditableActiveElement(),
-        hadSelectionAtStart: hasActiveTextSelection(),
-        inDeadzone,
-        axisLock: null,
-        maxDist: 0,
-      }
-      outerTwoFingerTouchRef.current = null
-      setDragFeedback(IDLE_DRAG_FEEDBACK)
-      return
-    }
-
-    if (count === 2) {
-      const prevSingle = outerSingleTouchRef.current
-      const firstTime = prevSingle ? prevSingle.startTime : Date.now()
-      const movedBeforeSecond = Boolean(
-        prevSingle && prevSingle.maxDist > TWO_FINGER_MAX_DISTANCE_PX,
-      )
-      const editableInvolved =
-        Boolean(
-          prevSingle &&
-            (prevSingle.editable || prevSingle.editableFocusedAtStart),
-        ) ||
-        isEditableTouchTarget(event.target) ||
-        isEditableActiveElement()
-      const selectionInvolved =
-        Boolean(prevSingle?.hadSelectionAtStart) || hasActiveTextSelection()
-
-      outerSingleTouchRef.current = null
-      setDragFeedback(IDLE_DRAG_FEEDBACK)
-
-      if (outerTwoFingerTouchRef.current?.invalid) return
-
-      const starts = new Map<number, { x: number; y: number }>()
-      for (let i = 0; i < event.touches.length; i += 1) {
-        const pt = event.touches[i]
-        if (prevSingle && pt.identifier === prevSingle.id) {
-          starts.set(pt.identifier, {
-            x: prevSingle.startX,
-            y: prevSingle.startY,
-          })
-        } else {
-          starts.set(pt.identifier, { x: pt.clientX, y: pt.clientY })
-        }
-      }
-
-      outerTwoFingerTouchRef.current = {
-        startTime: firstTime,
-        starts,
-        maxTouches: 2,
-        invalid: movedBeforeSecond || editableInvolved || selectionInvolved,
-      }
-      return
-    }
-
-    // 3+ fingers: invalidate
-    outerSingleTouchRef.current = null
-    setDragFeedback(IDLE_DRAG_FEEDBACK)
-    outerTwoFingerTouchRef.current = {
-      startTime: Date.now(),
-      starts: new Map(),
-      maxTouches: count,
-      invalid: true,
-    }
-  }
-
-  function handleTouchMove(event: TouchEvent<HTMLDivElement>) {
-    if (!touchGesturesEnabled || anyModalOpen) return
-
-    const twoFinger = outerTwoFingerTouchRef.current
-    if (twoFinger) {
-      if (!twoFinger.invalid) {
-        for (let i = 0; i < event.touches.length; i += 1) {
-          const pt = event.touches[i]
-          const orig = twoFinger.starts.get(pt.identifier)
-          if (
-            orig &&
-            Math.hypot(pt.clientX - orig.x, pt.clientY - orig.y) >
-              TWO_FINGER_MAX_DISTANCE_PX
-          ) {
-            twoFinger.invalid = true
-            break
-          }
-        }
-      }
-      return
-    }
-
-    const single = outerSingleTouchRef.current
-    if (!single || event.touches.length !== 1) return
-
-    const touch = event.touches[0]
-    if (touch.identifier !== single.id) return
-
-    const dx = touch.clientX - single.startX
-    const dy = touch.clientY - single.startY
-    const absX = Math.abs(dx)
-    const absY = Math.abs(dy)
-    const dist = Math.hypot(dx, dy)
-    if (dist > single.maxDist) {
-      single.maxDist = dist
-    }
-
-    if (!currentCard || !isFlipped) return
-    if (single.inDeadzone || single.interactive || single.hadSelectionAtStart) {
-      return
-    }
-
-    if (
-      single.axisLock === null &&
-      (absX >= SWIPE_LOCK_SLOP_PX || absY >= SWIPE_LOCK_SLOP_PX)
-    ) {
-      single.axisLock =
-        absX > absY * SWIPE_DIRECTION_RATIO ? 'horizontal' : 'vertical'
-    }
-
-    if (single.axisLock === 'horizontal') {
-      if (hasActiveTextSelection()) {
-        single.axisLock = 'vertical'
+    function onTouchStart(event: globalThis.TouchEvent) {
+      if (!touchGesturesEnabledRef.current || anyModalOpenRef.current) {
+        outerSingleTouchRef.current = null
+        outerTwoFingerTouchRef.current = null
         setDragFeedback(IDLE_DRAG_FEEDBACK)
         return
       }
-      if (absX >= SWIPE_FEEDBACK_START_PX) {
-        const thresholdMet =
-          absX >= SWIPE_THRESHOLD_PX && absX > absY * SWIPE_DIRECTION_RATIO
-        setDragFeedback({
-          scope: currentDragScope,
-          dx,
-          thresholdMet,
-          active: true,
-        })
-      } else {
+
+      const count = event.touches.length
+
+      if (count === 1) {
+        const touch = event.touches[0]
+        const now = Date.now()
+        const viewportWidth =
+          window.innerWidth || document.documentElement.clientWidth
+        const inDeadzone =
+          touch.clientX < EDGE_DEADZONE_PX ||
+          (viewportWidth > 0 &&
+            touch.clientX > viewportWidth - EDGE_DEADZONE_PX)
+
+        outerSingleTouchRef.current = {
+          id: touch.identifier,
+          startX: touch.clientX,
+          startY: touch.clientY,
+          lastX: touch.clientX,
+          lastY: touch.clientY,
+          startTime: now,
+          samples: [{ x: touch.clientX, t: now }],
+          interactive: isInteractiveTouchTarget(event.target),
+          editable: isEditableTouchTarget(event.target),
+          editableFocusedAtStart: isEditableActiveElement(),
+          hadSelectionAtStart: hasActiveTextSelection(),
+          inDeadzone,
+          axisLock: 'undecided',
+          maxDist: 0,
+        }
+        outerTwoFingerTouchRef.current = null
         setDragFeedback(IDLE_DRAG_FEEDBACK)
+        return
+      }
+
+      if (count === 2) {
+        const prevSingle = outerSingleTouchRef.current
+        const firstTime = prevSingle ? prevSingle.startTime : Date.now()
+        const movedBeforeSecond = Boolean(
+          prevSingle && prevSingle.maxDist > TWO_FINGER_MAX_DISTANCE_PX,
+        )
+        const editableInvolved =
+          Boolean(
+            prevSingle &&
+              (prevSingle.editable || prevSingle.editableFocusedAtStart),
+          ) ||
+          isEditableTouchTarget(event.target) ||
+          isEditableActiveElement()
+        const selectionInvolved =
+          Boolean(prevSingle?.hadSelectionAtStart) || hasActiveTextSelection()
+
+        outerSingleTouchRef.current = null
+        setDragFeedback(IDLE_DRAG_FEEDBACK)
+
+        if (outerTwoFingerTouchRef.current?.invalid) return
+
+        const starts = new Map<number, { x: number; y: number }>()
+        for (let i = 0; i < event.touches.length; i += 1) {
+          const pt = event.touches[i]
+          if (prevSingle && pt.identifier === prevSingle.id) {
+            starts.set(pt.identifier, {
+              x: prevSingle.startX,
+              y: prevSingle.startY,
+            })
+          } else {
+            starts.set(pt.identifier, { x: pt.clientX, y: pt.clientY })
+          }
+        }
+
+        outerTwoFingerTouchRef.current = {
+          startTime: firstTime,
+          starts,
+          maxTouches: 2,
+          invalid: movedBeforeSecond || editableInvolved || selectionInvolved,
+        }
+        return
+      }
+
+      // 3+ fingers: invalidate
+      outerSingleTouchRef.current = null
+      setDragFeedback(IDLE_DRAG_FEEDBACK)
+      outerTwoFingerTouchRef.current = {
+        startTime: Date.now(),
+        starts: new Map(),
+        maxTouches: count,
+        invalid: true,
       }
     }
-  }
 
-  function handleTouchEnd(event: TouchEvent<HTMLDivElement>) {
-    lastTouchEndMsRef.current = Date.now()
+    function onTouchMove(event: globalThis.TouchEvent) {
+      if (!touchGesturesEnabledRef.current || anyModalOpenRef.current) return
 
-    if (!touchGesturesEnabled || anyModalOpen) {
+      const twoFinger = outerTwoFingerTouchRef.current
+      if (twoFinger) {
+        if (!twoFinger.invalid) {
+          for (let i = 0; i < event.touches.length; i += 1) {
+            const pt = event.touches[i]
+            const orig = twoFinger.starts.get(pt.identifier)
+            if (
+              orig &&
+              Math.hypot(pt.clientX - orig.x, pt.clientY - orig.y) >
+                TWO_FINGER_MAX_DISTANCE_PX
+            ) {
+              twoFinger.invalid = true
+              break
+            }
+          }
+        }
+        return
+      }
+
+      const single = outerSingleTouchRef.current
+      if (!single || event.touches.length !== 1) return
+
+      const touch = event.touches[0]
+      if (touch.identifier !== single.id) return
+
+      const now = Date.now()
+      const dx = touch.clientX - single.startX
+      const dy = touch.clientY - single.startY
+      const absX = Math.abs(dx)
+      const dist = Math.hypot(dx, dy)
+
+      single.lastX = touch.clientX
+      single.lastY = touch.clientY
+      if (dist > single.maxDist) {
+        single.maxDist = dist
+      }
+      pushRecentTouchSample(single.samples, touch.clientX, now)
+
+      if (!currentCardRef.current || !isFlippedRef.current) return
+      if (single.inDeadzone || single.interactive || single.hadSelectionAtStart) {
+        return
+      }
+
+      single.axisLock = resolveAxisLock(single.axisLock, dx, dy)
+
+      if (single.axisLock === 'horizontal') {
+        if (hasActiveTextSelection()) {
+          single.axisLock = 'vertical'
+          setDragFeedback(IDLE_DRAG_FEEDBACK)
+          return
+        }
+        if (event.cancelable) {
+          event.preventDefault()
+        }
+        if (absX >= SWIPE_FEEDBACK_START_PX) {
+          const vx = computeRecentVelocityX(single.samples, touch.clientX, now)
+          const thresholdMet = isHorizontalSwipeTriggered(
+            dx,
+            dy,
+            vx,
+            'horizontal',
+          )
+          setDragFeedback({
+            scope: currentDragScopeRef.current,
+            dx,
+            thresholdMet,
+            active: true,
+          })
+        } else {
+          setDragFeedback(IDLE_DRAG_FEEDBACK)
+        }
+      }
+    }
+
+    function onTouchEnd(event: globalThis.TouchEvent) {
+      lastTouchEndMsRef.current = Date.now()
+
+      if (!touchGesturesEnabledRef.current || anyModalOpenRef.current) {
+        outerSingleTouchRef.current = null
+        outerTwoFingerTouchRef.current = null
+        setDragFeedback(IDLE_DRAG_FEEDBACK)
+        return
+      }
+
+      const twoFinger = outerTwoFingerTouchRef.current
+      if (twoFinger) {
+        if (!twoFinger.invalid) {
+          for (let i = 0; i < event.changedTouches.length; i += 1) {
+            const ct = event.changedTouches[i]
+            const orig = twoFinger.starts.get(ct.identifier)
+            if (
+              orig &&
+              Math.hypot(ct.clientX - orig.x, ct.clientY - orig.y) >
+                TWO_FINGER_MAX_DISTANCE_PX
+            ) {
+              twoFinger.invalid = true
+            }
+          }
+        }
+
+        if (event.touches.length === 0) {
+          const valid =
+            !twoFinger.invalid &&
+            twoFinger.maxTouches === 2 &&
+            Date.now() - twoFinger.startTime <= TWO_FINGER_MAX_DURATION_MS &&
+            !hasActiveTextSelection()
+          outerTwoFingerTouchRef.current = null
+          if (valid) {
+            void dispatchCommandRef.current('undo')
+          }
+        }
+        return
+      }
+
+      const state = outerSingleTouchRef.current
+      outerSingleTouchRef.current = null
+      setDragFeedback(IDLE_DRAG_FEEDBACK)
+
+      if (!state) return
+
+      let ended: Touch | null = null
+      for (let i = 0; i < event.changedTouches.length; i += 1) {
+        if (event.changedTouches[i].identifier === state.id) {
+          ended = event.changedTouches[i]
+          break
+        }
+      }
+      if (!ended) return
+
+      const endT = Date.now()
+      const dx = ended.clientX - state.startX
+      const dy = ended.clientY - state.startY
+      const duration = endT - state.startTime
+
+      if (state.hadSelectionAtStart || hasActiveTextSelection()) return
+      if (!currentCardRef.current) return
+
+      if (isFlippedRef.current) {
+        const vx = computeRecentVelocityX(state.samples, ended.clientX, endT)
+        if (
+          !state.inDeadzone &&
+          !state.interactive &&
+          isHorizontalSwipeTriggered(dx, dy, vx, state.axisLock)
+        ) {
+          void dispatchCommandRef.current(dx > 0 ? 'rate-good' : 'rate-again')
+        }
+        return
+      }
+
+      if (
+        !state.interactive &&
+        !state.editableFocusedAtStart &&
+        state.maxDist <= TAP_MAX_DISTANCE_PX &&
+        Math.hypot(dx, dy) <= TAP_MAX_DISTANCE_PX &&
+        duration <= TAP_MAX_DURATION_MS
+      ) {
+        void dispatchCommandRef.current('flip')
+      }
+    }
+
+    function onTouchCancel() {
+      const state = outerSingleTouchRef.current
       outerSingleTouchRef.current = null
       outerTwoFingerTouchRef.current = null
       setDragFeedback(IDLE_DRAG_FEEDBACK)
-      return
-    }
 
-    const twoFinger = outerTwoFingerTouchRef.current
-    if (twoFinger) {
-      if (!twoFinger.invalid) {
-        for (let i = 0; i < event.changedTouches.length; i += 1) {
-          const ct = event.changedTouches[i]
-          const orig = twoFinger.starts.get(ct.identifier)
-          if (
-            orig &&
-            Math.hypot(ct.clientX - orig.x, ct.clientY - orig.y) >
-              TWO_FINGER_MAX_DISTANCE_PX
-          ) {
-            twoFinger.invalid = true
-          }
-        }
-      }
-
-      if (event.touches.length === 0) {
-        const valid =
-          !twoFinger.invalid &&
-          twoFinger.maxTouches === 2 &&
-          Date.now() - twoFinger.startTime <= TWO_FINGER_MAX_DURATION_MS &&
-          !hasActiveTextSelection()
-        outerTwoFingerTouchRef.current = null
-        if (valid) {
-          void dispatchCommand('undo')
-        }
-      }
-      return
-    }
-
-    const state = outerSingleTouchRef.current
-    outerSingleTouchRef.current = null
-    setDragFeedback(IDLE_DRAG_FEEDBACK)
-
-    if (!state) return
-
-    let ended: React.Touch | null = null
-    for (let i = 0; i < event.changedTouches.length; i += 1) {
-      if (event.changedTouches[i].identifier === state.id) {
-        ended = event.changedTouches[i]
-        break
-      }
-    }
-    if (!ended) return
-
-    const dx = ended.clientX - state.startX
-    const dy = ended.clientY - state.startY
-    const duration = Date.now() - state.startTime
-
-    if (state.hadSelectionAtStart || hasActiveTextSelection()) return
-    if (!currentCard) return
-
-    if (isFlipped) {
       if (
-        !state.inDeadzone &&
-        !state.interactive &&
-        state.axisLock !== 'vertical' &&
-        isHorizontalSwipeTriggered(dx, dy, duration)
+        !touchGesturesEnabledRef.current ||
+        anyModalOpenRef.current ||
+        !state ||
+        !currentCardRef.current ||
+        !isFlippedRef.current ||
+        state.axisLock !== 'horizontal' ||
+        state.inDeadzone ||
+        state.interactive ||
+        state.hadSelectionAtStart ||
+        hasActiveTextSelection()
       ) {
-        void dispatchCommand(dx > 0 ? 'rate-good' : 'rate-again')
+        return
       }
-      return
+
+      const now = Date.now()
+      const dx = state.lastX - state.startX
+      const dy = state.lastY - state.startY
+      const vx = computeRecentVelocityX(state.samples, state.lastX, now)
+      if (isHorizontalSwipeTriggered(dx, dy, vx, 'horizontal')) {
+        void dispatchCommandRef.current(dx > 0 ? 'rate-good' : 'rate-again')
+      }
     }
 
-    if (
-      !state.interactive &&
-      !state.editableFocusedAtStart &&
-      state.maxDist <= TAP_MAX_DISTANCE_PX &&
-      Math.hypot(dx, dy) <= TAP_MAX_DISTANCE_PX &&
-      duration <= TAP_MAX_DURATION_MS
-    ) {
-      void dispatchCommand('flip')
-    }
-  }
+    el.addEventListener('touchstart', onTouchStart, { passive: true })
+    el.addEventListener('touchmove', onTouchMove, { passive: false })
+    el.addEventListener('touchend', onTouchEnd, { passive: true })
+    el.addEventListener('touchcancel', onTouchCancel, { passive: true })
 
-  function handleTouchCancel() {
-    outerSingleTouchRef.current = null
-    outerTwoFingerTouchRef.current = null
-    setDragFeedback(IDLE_DRAG_FEEDBACK)
-  }
+    return () => {
+      el.removeEventListener('touchstart', onTouchStart)
+      el.removeEventListener('touchmove', onTouchMove)
+      el.removeEventListener('touchend', onTouchEnd)
+      el.removeEventListener('touchcancel', onTouchCancel)
+    }
+  }, [])
 
   function handleCanvasClick(event: ReactMouseEvent<HTMLDivElement>) {
     if (Date.now() - lastTouchEndMsRef.current < 500) {
@@ -3191,8 +3260,13 @@ export function StudyScreen({
         </div>
       </header>
 
-      {/* Center study canvas */}
-      <main className="mx-auto flex w-full max-w-3xl flex-1 flex-col px-3 py-4 sm:px-4 sm:py-6">
+      {/* Full-width study gesture surface (covers empty side margins on tablets too) */}
+      <div
+        ref={studyMainRef}
+        className="flex w-full flex-1 flex-col touch-pan-y overscroll-x-none"
+      >
+        {/* Center study canvas */}
+        <main className="mx-auto flex w-full max-w-3xl flex-1 flex-col px-3 py-4 sm:px-4 sm:py-6">
         {error && (
           <div
             role="alert"
@@ -3207,13 +3281,7 @@ export function StudyScreen({
             Loading due cards…
           </div>
         ) : !currentCard ? (
-          <div
-            onTouchStart={handleTouchStart}
-            onTouchMove={handleTouchMove}
-            onTouchEnd={handleTouchEnd}
-            onTouchCancel={handleTouchCancel}
-            className="flex flex-1 flex-col items-center justify-center rounded-md border border-border bg-surface px-6 py-12 text-center touch-pan-y"
-          >
+          <div className="flex flex-1 flex-col items-center justify-center rounded-md border border-border bg-surface px-6 py-12 text-center touch-pan-y overscroll-x-none">
             <span className="inline-flex h-10 w-10 items-center justify-center rounded-[2px] bg-rating-good font-serif text-base font-semibold text-[#FCFBF8]">
               完
             </span>
@@ -3321,20 +3389,19 @@ export function StudyScreen({
             </div>
 
             {/* Stationary clip container holding swipe edge pills and the movable card */}
-            <div className="relative flex min-h-[320px] flex-1 overflow-x-clip">
+            <div
+              ref={cardClipRef}
+              className="relative flex min-h-[320px] flex-1 overflow-x-clip"
+            >
               <div
                 onClick={handleCanvasClick}
-                onTouchStart={handleTouchStart}
-                onTouchMove={handleTouchMove}
-                onTouchEnd={handleTouchEnd}
-                onTouchCancel={handleTouchCancel}
                 style={{
                   transform: `translateX(${visualDragOffset}px)`,
                   transition: activeDragFeedback.active
                     ? 'none'
                     : 'transform 200ms cubic-bezier(0.22, 1, 0.36, 1)',
                 }}
-                className={`relative min-h-[320px] flex-1 overflow-hidden rounded-md border bg-surface touch-pan-y transition-colors ${cardBorderFeedbackClass} ${
+                className={`relative min-h-[320px] flex-1 overflow-hidden rounded-md border bg-surface touch-pan-y overscroll-x-none transition-colors ${cardBorderFeedbackClass} ${
                   !isFlipped ? 'cursor-pointer' : ''
                 }`}
               >
@@ -3452,7 +3519,8 @@ export function StudyScreen({
             </button>
           </div>
         )}
-      </main>
+        </main>
+      </div>
 
       {/* Bottom thumb zone */}
       {currentCard && (

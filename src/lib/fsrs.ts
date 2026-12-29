@@ -1,6 +1,15 @@
 import {
-  DefaultScheduler,
+  dateChrono,
+  defineScheduler,
+  schedulerDesiredRetentionMiddleware,
+  schedulerFuzzingMiddleware,
+  schedulerLearningStepsMiddleware,
+  schedulerMaximumIntervalMiddleware,
+  schedulerMonotonicIntervalMiddleware,
+  schedulerScheduledDaysMiddleware,
+  schedulerStatsMiddleware,
   State,
+  type DefaultScheduler,
   type DefaultSchedulerCard,
   type DefaultSchedulerRevlog,
   type Grade,
@@ -8,7 +17,12 @@ import {
   type ScheduleResult,
   type StepUnit,
 } from 'ts-fsrs'
-import { FSRS6_DEFAULT_WEIGHTS } from 'ts-fsrs/models/fsrs-6'
+import {
+  clipFSRS6Parameters,
+  FSRS6_DEFAULT_WEIGHTS,
+  FSRS6Model,
+  migrateFSRS6Parameters,
+} from 'ts-fsrs/models/fsrs-6'
 import type { EasyDayKey, EasyDaysMap } from '../types/kioku'
 
 export type KiokuScheduler = Awaited<ReturnType<typeof DefaultScheduler<'FSRS-6'>>>
@@ -35,6 +49,7 @@ const optionsSchedulerCache = new Map<string, Promise<KiokuScheduler>>()
 
 const STEP_PARSE_REGEX = /^(\d+(?:\.\d+)?)([smhd])$/i
 const MS_PER_DAY = 86_400_000
+const STUDY_DAY_ROLLOVER_HOUR = 4
 const MIN_INTRADAY_INTERVAL_MS = 60_000
 const MIN_INTRADAY_DAYS = 1 / 1440
 const WEEKDAY_KEYS: readonly EasyDayKey[] = [
@@ -46,6 +61,94 @@ const WEEKDAY_KEYS: readonly EasyDayKey[] = [
   'fri',
   'sat',
 ]
+
+/**
+ * Returns an integer local study-day number using Anki / Kioku's 4:00 AM local
+ * day rollover boundary (`00:00–03:59` local belongs to the previous study day).
+ * Using `Date.UTC(localY, localM, localD)` keeps day counting exact across DST.
+ */
+function getLocalStudyDayNumber(date: Date): number {
+  const year = date.getFullYear()
+  const month = date.getMonth()
+  const day =
+    date.getHours() < STUDY_DAY_ROLLOVER_HOUR
+      ? date.getDate() - 1
+      : date.getDate()
+  return Math.floor(Date.UTC(year, month, day) / MS_PER_DAY)
+}
+
+/**
+ * Computes non-negative elapsed study days between `from` and `to` using local
+ * 4:00 AM day rollover instead of `ts-fsrs` `dateChrono`'s UTC-midnight boundary.
+ * This prevents same-session Learning reviews that cross 00:00 UTC (e.g. 07:55 ->
+ * 08:05 in UTC+8) from jumping `elapsedDays` from 0 to 1 and bypassing FSRS-6
+ * short-term stability.
+ */
+export function studyDayDiffInDays(from: Date, to: Date): number {
+  return Math.max(0, getLocalStudyDayNumber(to) - getLocalStudyDayNumber(from))
+}
+
+const studyDayDateChrono: typeof dateChrono = {
+  ...dateChrono,
+  create(ctx) {
+    const base = dateChrono.create(ctx)
+    return {
+      ...base,
+      difference(from: Date, to: Date): number {
+        if (ctx.config.fractionalDays) {
+          return base.difference(from, to)
+        }
+        return studyDayDiffInDays(from, to)
+      },
+    }
+  },
+}
+
+const kiokuFsrs6SchedulerDefinition = defineScheduler({
+  model: FSRS6Model,
+  chrono: studyDayDateChrono,
+}).use(
+  schedulerDesiredRetentionMiddleware,
+  schedulerFuzzingMiddleware,
+  schedulerStatsMiddleware,
+  schedulerScheduledDaysMiddleware,
+  schedulerLearningStepsMiddleware,
+  schedulerMaximumIntervalMiddleware,
+  schedulerMonotonicIntervalMiddleware,
+)
+
+function createKiokuFsrs6Scheduler(options: {
+  desiredRetention: number
+  maximumInterval: number
+  learningSteps: readonly StepUnit[]
+  relearningSteps: readonly StepUnit[]
+  weights?: readonly number[]
+}): KiokuScheduler {
+  const enableShortTerm = true
+  const migrated = migrateFSRS6Parameters(
+    options.weights ? Array.from(options.weights) : undefined,
+  )
+  const clippedWeights = clipFSRS6Parameters(
+    migrated,
+    options.relearningSteps.length,
+    enableShortTerm,
+  )
+
+  return kiokuFsrs6SchedulerDefinition.create({
+    config: {
+      fractionalDays: false,
+      weights: clippedWeights,
+      enableShortTerm,
+      numRelearningSteps: options.relearningSteps.length,
+      desiredRetention: options.desiredRetention,
+      learningSteps: Array.from(options.learningSteps),
+      relearningSteps: Array.from(options.relearningSteps),
+      allowModelOverride: false,
+      enableFuzz: false,
+      maximumInterval: options.maximumInterval,
+    },
+  }) as unknown as KiokuScheduler
+}
 
 /**
  * Parses an Anki steps string (e.g. `'1m 10m'`, `'30s 5m 1d'`, or `''`) into
@@ -75,22 +178,21 @@ export function parseStepsForTsFsrs(raw: string): StepUnit[] {
 }
 
 /**
- * Lazily initializes and caches a singleton ts-fsrs v6 DefaultScheduler (FSRS-6)
+ * Lazily initializes and caches a singleton ts-fsrs v6 FSRS-6 scheduler
  * aligned with Anki's exact FSRS-6 defaults (`1m 10m` learning steps, `10m`
  * relearning step, `desiredRetention: 0.9`, `enableShortTerm: true`,
- * `allowModelOverride: false`).
+ * `allowModelOverride: false`, local 4:00 AM study-day rollover).
  */
 export function getFsrsScheduler(): Promise<KiokuScheduler> {
   if (!schedulerPromise) {
-    schedulerPromise = DefaultScheduler({
-      version: 'FSRS-6',
-      desiredRetention: 0.9,
-      maximumInterval: 36500,
-      learningSteps: ['1m', '10m'],
-      relearningSteps: ['10m'],
-      enableShortTerm: true,
-      allowModelOverride: false,
-    }).catch((error: unknown) => {
+    schedulerPromise = Promise.resolve().then(() =>
+      createKiokuFsrs6Scheduler({
+        desiredRetention: 0.9,
+        maximumInterval: 36500,
+        learningSteps: ['1m', '10m'],
+        relearningSteps: ['10m'],
+      }),
+    ).catch((error: unknown) => {
       schedulerPromise = null
       throw error
     })
@@ -101,7 +203,7 @@ export function getFsrsScheduler(): Promise<KiokuScheduler> {
 /**
  * Builds and caches a `ts-fsrs` FSRS-6 scheduler configured with the card's
  * resolved deck options (`desiredRetention`, `maximumInterval`, `weights`,
- * `learningSteps`, `relearningSteps`).
+ * `learningSteps`, `relearningSteps`) and local 4:00 AM study-day rollover.
  *
  * Legacy 34-weight FSRS-7 parameter arrays are ignored so the scheduler safely
  * falls back to FSRS-6's 21 default weights unless a valid 21-weight array is provided.
@@ -132,16 +234,15 @@ export function getSchedulerForOptions(
   const existing = optionsSchedulerCache.get(cacheKey)
   if (existing) return existing
 
-  const created = DefaultScheduler({
-    version: 'FSRS-6',
-    desiredRetention,
-    maximumInterval,
-    learningSteps,
-    relearningSteps,
-    enableShortTerm: true,
-    allowModelOverride: false,
-    ...(validWeights ? { weights: validWeights } : {}),
-  }).catch((error: unknown) => {
+  const created = Promise.resolve().then(() =>
+    createKiokuFsrs6Scheduler({
+      desiredRetention,
+      maximumInterval,
+      learningSteps,
+      relearningSteps,
+      weights: validWeights,
+    }),
+  ).catch((error: unknown) => {
     optionsSchedulerCache.delete(cacheKey)
     throw error
   })

@@ -125,7 +125,7 @@ export function buildCardSrcDoc(params: BuildCardDocumentParams): string {
     ? `
   html, body {
     touch-action: pan-y;
-    overscroll-behavior-x: contain;
+    overscroll-behavior-x: none;
   }`
     : ''
   const gestureScript = params.enableGestures
