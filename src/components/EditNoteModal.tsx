@@ -1,6 +1,17 @@
-import { useEffect, useState, type FormEvent } from 'react'
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type FormEvent,
+} from 'react'
 import { updateNoteAndSyncCards } from '../lib/db'
 import { DriveReauthError } from '../lib/driveBackup'
+import {
+  scrollFocusedFieldIntoContainer,
+  useVisualViewportMetrics,
+} from '../lib/editorViewport'
 import { formatFriendlyError } from '../lib/errors'
 import { autoIngestMissingMedia, DriveNotConnectedError } from '../lib/mediaStore'
 import type { DeckWithCounts, Note, NoteType } from '../types/kioku'
@@ -55,6 +66,14 @@ function parseTagsInput(raw: string): string[] {
   return result
 }
 
+function areStringArraysEqual(a: readonly string[], b: readonly string[]): boolean {
+  if (a.length !== b.length) return false
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i] !== b[i]) return false
+  }
+  return true
+}
+
 export function EditNoteModal({
   userId,
   note,
@@ -64,23 +83,60 @@ export function EditNoteModal({
   onClose,
   onNotify,
 }: EditNoteModalProps) {
+  const initialFields = useMemo(() => {
+    const snapshot: Record<string, string> = {}
+    for (const fieldName of noteType.fields) {
+      snapshot[fieldName] = note.fields[fieldName] ?? ''
+    }
+    return snapshot
+  }, [note.fields, noteType.fields])
+
+  const initialTags = useMemo(() => parseTagsInput(note.tags.join(' ')), [note.tags])
+
   const [fieldValues, setFieldValues] = useState<Record<string, string>>(() => ({
-    ...note.fields,
+    ...initialFields,
   }))
   const [tagsText, setTagsText] = useState<string>(() => note.tags.join(' '))
   const [mediaRevision, setMediaRevision] = useState(0)
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  const [showDiscardConfirm, setShowDiscardConfirm] = useState(false)
+
+  const scrollBodyRef = useRef<HTMLDivElement>(null)
+  const prevViewportHeightRef = useRef<number | null>(null)
+  const viewport = useVisualViewportMetrics(true)
+
+  const isDirty = useMemo(() => {
+    for (const fieldName of noteType.fields) {
+      if ((fieldValues[fieldName] ?? '') !== (initialFields[fieldName] ?? '')) {
+        return true
+      }
+    }
+    const currentTags = parseTagsInput(tagsText)
+    return !areStringArraysEqual(currentTags, initialTags)
+  }, [noteType.fields, fieldValues, initialFields, tagsText, initialTags])
+
+  const requestClose = useCallback(() => {
+    if (saving) return
+    if (!isDirty) {
+      onClose()
+      return
+    }
+    setShowDiscardConfirm(true)
+  }, [saving, isDirty, onClose])
 
   useEffect(() => {
     const previousOverflow = document.body.style.overflow
     document.body.style.overflow = 'hidden'
 
     function handleKeyDown(event: KeyboardEvent) {
-      if (event.key === 'Escape' && !saving) {
-        event.preventDefault()
-        event.stopPropagation()
-        onClose()
+      if (event.key !== 'Escape' || saving) return
+      event.preventDefault()
+      event.stopPropagation()
+      if (showDiscardConfirm) {
+        setShowDiscardConfirm(false)
+      } else {
+        requestClose()
       }
     }
 
@@ -89,7 +145,75 @@ export function EditNoteModal({
       document.body.style.overflow = previousOverflow
       window.removeEventListener('keydown', handleKeyDown, true)
     }
-  }, [saving, onClose])
+  }, [saving, showDiscardConfirm, requestClose])
+
+  // Keep focused field / caret visible when keyboard opens (visualViewport shrinks)
+  useEffect(() => {
+    const prevHeight = prevViewportHeightRef.current
+    prevViewportHeightRef.current = viewport.height
+    if (
+      prevHeight !== null &&
+      viewport.height !== null &&
+      viewport.height < prevHeight - 40
+    ) {
+      const rafId = window.requestAnimationFrame(() => {
+        scrollFocusedFieldIntoContainer(scrollBodyRef.current, {
+          topClearance: 16,
+          bottomClearance: 28,
+          behavior: 'smooth',
+        })
+      })
+      return () => window.cancelAnimationFrame(rafId)
+    }
+  }, [viewport.height])
+
+  // Adjust scroll on focusin or when typing pushes the active caret out of the visible band
+  useEffect(() => {
+    const container = scrollBodyRef.current
+    if (!container) return
+
+    let settleTimer: number | null = null
+
+    const handleFocusIn = () => {
+      window.requestAnimationFrame(() => {
+        scrollFocusedFieldIntoContainer(container, {
+          topClearance: 16,
+          bottomClearance: 28,
+          behavior: 'smooth',
+        })
+      })
+      if (settleTimer !== null) {
+        window.clearTimeout(settleTimer)
+      }
+      settleTimer = window.setTimeout(() => {
+        scrollFocusedFieldIntoContainer(container, {
+          topClearance: 16,
+          bottomClearance: 28,
+          behavior: 'smooth',
+        })
+      }, 220)
+    }
+
+    const handleInput = () => {
+      window.requestAnimationFrame(() => {
+        scrollFocusedFieldIntoContainer(container, {
+          topClearance: 16,
+          bottomClearance: 28,
+          behavior: 'auto',
+        })
+      })
+    }
+
+    container.addEventListener('focusin', handleFocusIn)
+    container.addEventListener('input', handleInput)
+    return () => {
+      container.removeEventListener('focusin', handleFocusIn)
+      container.removeEventListener('input', handleInput)
+      if (settleTimer !== null) {
+        window.clearTimeout(settleTimer)
+      }
+    }
+  }, [])
 
   async function runAutoIngest(texts: readonly string[]) {
     try {
@@ -175,45 +299,64 @@ export function EditNoteModal({
       aria-labelledby="edit-note-modal-title"
       onClick={(e) => {
         if (e.target === e.currentTarget && !saving) {
-          onClose()
+          requestClose()
         }
       }}
-      className="fixed inset-0 z-50 flex items-end justify-center bg-black/45 p-0 sm:items-center sm:p-4"
+      style={
+        viewport.height !== null
+          ? { top: `${viewport.offsetTop}px`, height: `${viewport.height}px` }
+          : undefined
+      }
+      className="fixed inset-x-0 top-0 z-50 flex h-dvh items-stretch justify-center bg-black/45 p-0 sm:items-center sm:p-4"
     >
       <form
         onSubmit={(e) => void handleSubmit(e)}
-        className="flex max-h-[90dvh] w-full flex-col overflow-hidden rounded-t-md border-x border-t border-border bg-surface text-text pb-[env(safe-area-inset-bottom)] sm:max-w-xl sm:rounded-md sm:border sm:pb-0"
+        className="flex h-full max-h-full w-full flex-col overflow-hidden bg-surface text-text sm:h-auto sm:max-h-full sm:max-w-xl sm:rounded-md sm:border sm:border-border"
       >
-        {/* Header */}
-        <div className="flex items-center justify-between border-b border-border px-4 py-3 sm:px-5">
-          <div className="min-w-0">
-            <div className="flex items-baseline gap-2">
+        {/* Sticky Top Header: Back/Close on left, Title in center, Primary Save on right */}
+        <div className="sticky top-0 z-20 flex shrink-0 items-center justify-between gap-2 border-b border-border bg-surface px-3 py-2 sm:px-4">
+          <button
+            type="button"
+            disabled={saving}
+            onClick={requestClose}
+            aria-label="Close edit note"
+            title="Close (Esc)"
+            className="inline-flex min-h-[44px] min-w-[44px] shrink-0 items-center justify-center rounded-md text-xl leading-none text-text-muted transition-colors hover:bg-surface-subtle hover:text-text disabled:opacity-40 sm:min-h-[38px] sm:min-w-[38px]"
+          >
+            ×
+          </button>
+
+          <div className="min-w-0 flex-1 text-center">
+            <div className="flex items-baseline justify-center gap-1.5">
               <h2
                 id="edit-note-modal-title"
-                className="font-serif text-lg font-semibold text-text"
+                className="truncate font-serif text-base font-semibold text-text sm:text-lg"
               >
                 Edit Note
               </h2>
-              <span className="text-xs text-text-muted">ノート編集</span>
+              <span className="hidden text-xs text-text-muted sm:inline">
+                ノート編集
+              </span>
             </div>
-            <p className="mt-0.5 truncate text-xs text-text-muted">
+            <p className="truncate text-[11px] text-text-muted">
               {noteType.name}
             </p>
           </div>
 
           <button
-            type="button"
+            type="submit"
             disabled={saving}
-            onClick={onClose}
-            aria-label="Close edit note"
-            className="inline-flex min-h-[44px] min-w-[44px] items-center justify-center rounded-md text-xl leading-none text-text-muted transition-colors hover:bg-surface-subtle hover:text-text disabled:opacity-40"
+            className="min-h-[40px] shrink-0 rounded-md bg-accent px-4 text-sm font-medium text-[#FCFBF8] transition-opacity hover:opacity-90 disabled:opacity-50 sm:min-h-[36px]"
           >
-            ×
+            {saving ? 'Saving…' : 'Save'}
           </button>
         </div>
 
-        {/* Fields */}
-        <div className="space-y-4 overflow-y-auto p-4 sm:p-5">
+        {/* Scrollable Fields Body — generous pb-32 so bottom-most Tags scrolls cleanly above keyboard */}
+        <div
+          ref={scrollBodyRef}
+          className="min-h-0 flex-1 space-y-4 overflow-y-auto px-4 pt-4 pb-32 sm:px-5 sm:pt-5"
+        >
           {error && (
             <div
               role="alert"
@@ -240,7 +383,7 @@ export function EditNoteModal({
           ))}
 
           {/* Tags */}
-          <div className="space-y-1.5">
+          <div className="scroll-mt-24 scroll-mb-24 space-y-1.5">
             <label
               htmlFor="edit-note-tags"
               className="block text-xs font-medium text-text-muted"
@@ -253,30 +396,58 @@ export function EditNoteModal({
               value={tagsText}
               onChange={(e) => setTagsText(e.target.value)}
               placeholder="e.g. jlpt-n3 grammar"
-              className="w-full rounded-md border border-border bg-bg px-3 py-2 text-sm text-text placeholder:text-text-muted/60 focus:border-accent focus:outline-none"
+              className="min-h-[44px] w-full scroll-mt-24 scroll-mb-24 rounded-md border border-border bg-bg px-3 py-2 text-sm text-text placeholder:text-text-muted/60 focus:border-accent focus:outline-none sm:min-h-[38px]"
             />
           </div>
         </div>
-
-        {/* Footer */}
-        <div className="flex items-center justify-end gap-2 border-t border-border bg-surface-subtle/30 px-4 py-3 sm:px-5">
-          <button
-            type="button"
-            disabled={saving}
-            onClick={onClose}
-            className="min-h-[44px] rounded-md border border-border bg-surface px-4 text-sm font-medium text-text-muted transition-colors hover:bg-surface-subtle hover:text-text disabled:opacity-50 sm:min-h-[38px]"
-          >
-            Cancel
-          </button>
-          <button
-            type="submit"
-            disabled={saving}
-            className="min-h-[44px] rounded-md bg-accent px-5 text-sm font-medium text-[#FCFBF8] transition-opacity hover:opacity-90 disabled:opacity-50 sm:min-h-[38px]"
-          >
-            {saving ? 'Saving…' : 'Save Changes'}
-          </button>
-        </div>
       </form>
+
+      {/* Unsaved Changes Confirmation Dialog (DESIGN.md styled) */}
+      {showDiscardConfirm && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="discard-note-changes-title"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) {
+              setShowDiscardConfirm(false)
+            }
+          }}
+          className="fixed inset-0 z-[60] flex items-center justify-center bg-black/50 p-4"
+        >
+          <div className="w-full max-w-sm rounded-md border border-border bg-surface p-5 text-text">
+            <h3
+              id="discard-note-changes-title"
+              className="font-serif text-lg font-semibold text-text"
+            >
+              Discard changes?
+            </h3>
+            <p className="mt-2 text-sm leading-relaxed text-text-muted">
+              You have unsaved edits to this note. If you leave now, your
+              changes will be lost.
+            </p>
+            <div className="mt-5 flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setShowDiscardConfirm(false)}
+                className="min-h-[42px] rounded-md border border-border bg-surface px-4 text-sm font-medium text-text transition-colors hover:bg-surface-subtle sm:min-h-[38px]"
+              >
+                Keep editing
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setShowDiscardConfirm(false)
+                  onClose()
+                }}
+                className="min-h-[42px] rounded-md bg-stamp px-4 text-sm font-medium text-[#FCFBF8] transition-opacity hover:opacity-90 sm:min-h-[38px]"
+              >
+                Discard
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   )
 }

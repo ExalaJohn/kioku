@@ -520,7 +520,7 @@ export function FieldEditor({
   const isUploading = uploadStatus !== null
 
   const toolbarActions = (
-    <div className="flex shrink-0 items-center gap-1">
+    <div className="flex flex-wrap items-center gap-1.5">
       <input
         ref={imageInputRef}
         type="file"
@@ -541,7 +541,7 @@ export function FieldEditor({
       />
 
       {uploadStatus && (
-        <span className="px-1.5 text-[11px] font-medium text-accent">
+        <span className="shrink-0 px-1.5 text-[11px] font-medium text-accent">
           {uploadStatus}
         </span>
       )}
@@ -560,7 +560,7 @@ export function FieldEditor({
         }}
         aria-label={`Attach image to ${fieldName}`}
         title="Attach image (or paste / drag-and-drop)"
-        className="inline-flex min-h-[30px] items-center justify-center rounded-sm border border-border bg-surface px-2 text-[11px] font-medium text-text-muted transition-colors hover:bg-surface-subtle hover:text-text disabled:cursor-not-allowed disabled:opacity-45"
+        className="inline-flex min-h-[34px] shrink-0 whitespace-nowrap items-center justify-center rounded-sm border border-border bg-surface px-2.5 text-[11px] font-medium text-text-muted transition-colors hover:bg-surface-subtle hover:text-text disabled:cursor-not-allowed disabled:opacity-45 sm:min-h-[30px] sm:px-2"
       >
         Image
       </button>
@@ -578,7 +578,7 @@ export function FieldEditor({
         }}
         aria-label={`Attach audio to ${fieldName}`}
         title="Attach audio clip (or paste / drag-and-drop)"
-        className="inline-flex min-h-[30px] items-center justify-center rounded-sm border border-border bg-surface px-2 text-[11px] font-medium text-text-muted transition-colors hover:bg-surface-subtle hover:text-text disabled:cursor-not-allowed disabled:opacity-45"
+        className="inline-flex min-h-[34px] shrink-0 whitespace-nowrap items-center justify-center rounded-sm border border-border bg-surface px-2.5 text-[11px] font-medium text-text-muted transition-colors hover:bg-surface-subtle hover:text-text disabled:cursor-not-allowed disabled:opacity-45 sm:min-h-[30px] sm:px-2"
       >
         Audio
       </button>
@@ -589,7 +589,7 @@ export function FieldEditor({
         aria-pressed={rawMode}
         aria-label={`Toggle Raw HTML mode for ${fieldName}`}
         title={rawMode ? 'Switch to Visual editor' : 'Switch to Raw HTML editor'}
-        className={`inline-flex min-h-[30px] min-w-[36px] items-center justify-center rounded-sm border px-2 font-mono text-xs font-semibold transition-colors ${
+        className={`inline-flex min-h-[34px] min-w-[38px] shrink-0 whitespace-nowrap items-center justify-center rounded-sm border px-2.5 font-mono text-xs font-semibold transition-colors sm:min-h-[30px] sm:min-w-[36px] sm:px-2 ${
           rawMode
             ? 'border-accent bg-accent text-[#FCFBF8]'
             : 'border-border bg-surface text-text-muted hover:bg-surface-subtle hover:text-text'
@@ -617,7 +617,7 @@ export function FieldEditor({
         onDragOver={handleDragOver}
         onDragLeave={handleDragLeave}
         onDrop={handleDrop}
-        className="relative"
+        className="relative scroll-mt-24 scroll-mb-24"
       >
         <CodeEditor
           label={fieldName}
@@ -644,16 +644,16 @@ export function FieldEditor({
       onDragOver={handleDragOver}
       onDragLeave={handleDragLeave}
       onDrop={handleDrop}
-      className={`relative overflow-hidden rounded-md border bg-surface transition-colors focus-within:border-accent ${
+      className={`relative scroll-mt-24 scroll-mb-24 overflow-hidden rounded-md border bg-surface transition-colors focus-within:border-accent ${
         isDragOver ? 'border-accent' : 'border-border'
       }`}
     >
-      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border bg-surface-subtle/60 px-3 py-1.5">
+      <div className="flex flex-col gap-1.5 border-b border-border bg-surface-subtle/60 px-3 py-2 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between sm:gap-2 sm:py-1.5">
         <div className="flex min-w-0 items-center gap-2">
           <span className="truncate text-xs font-medium text-text">
             {fieldName}
           </span>
-          <span className="text-[11px] text-text-muted">Visual</span>
+          <span className="shrink-0 text-[11px] text-text-muted">Visual</span>
         </div>
 
         {toolbarActions}
@@ -672,7 +672,7 @@ export function FieldEditor({
         onKeyUp={saveCurrentSelection}
         onMouseUp={saveCurrentSelection}
         onBlur={saveCurrentSelection}
-        className="kioku-visual-editor min-h-[108px] w-full bg-surface px-3.5 py-3 text-sm leading-relaxed text-text focus:outline-none"
+        className="kioku-visual-editor scroll-mt-24 scroll-mb-24 min-h-[108px] w-full bg-surface px-3.5 py-3 text-sm leading-relaxed text-text focus:outline-none"
       />
 
       {dropOverlay}

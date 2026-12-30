@@ -280,24 +280,24 @@ export function CodeEditor({
             : 'kioku-code-editor flex flex-col overflow-hidden rounded-md border border-border bg-surface transition-colors focus-within:border-accent'
         }
       >
-        {/* Slim Stationery Header Toolbar */}
-        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border bg-surface-subtle/60 px-3 py-1.5">
+        {/* Slim Stationery Header Toolbar — wraps cleanly on mobile without squishing */}
+        <div className="flex flex-col gap-1.5 border-b border-border bg-surface-subtle/60 px-3 py-2 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between sm:gap-2 sm:py-1.5">
           <div className="flex min-w-0 items-center gap-2">
             <span className="truncate text-xs font-medium text-text">{label}</span>
-            <span className="rounded-xs border border-border bg-surface px-1.5 py-0.5 font-mono text-[10px] font-medium text-text-muted uppercase">
+            <span className="shrink-0 rounded-xs border border-border bg-surface px-1.5 py-0.5 font-mono text-[10px] font-medium text-text-muted uppercase">
               {language}
             </span>
           </div>
 
-          <div className="flex shrink-0 items-center gap-1">
-            <div className="inline-flex items-center overflow-hidden rounded-sm border border-border bg-surface">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <div className="inline-flex shrink-0 items-center overflow-hidden rounded-sm border border-border bg-surface">
               <button
                 type="button"
                 disabled={fontSize <= MIN_FONT_SIZE}
                 onClick={() => stepFontSize(-1)}
                 aria-label={`Decrease ${label} font size`}
                 title="Zoom out code font (Ctrl + Scroll)"
-                className="min-h-[30px] min-w-[24px] px-1 font-mono text-xs text-text-muted transition-colors hover:bg-surface-subtle hover:text-text disabled:cursor-not-allowed disabled:opacity-35"
+                className="min-h-[34px] min-w-[28px] px-1.5 font-mono text-xs text-text-muted transition-colors hover:bg-surface-subtle hover:text-text disabled:cursor-not-allowed disabled:opacity-35 sm:min-h-[30px] sm:min-w-[24px] sm:px-1"
               >
                 -
               </button>
@@ -305,7 +305,7 @@ export function CodeEditor({
                 type="button"
                 onClick={() => setFontSize(DEFAULT_FONT_SIZE)}
                 title="Click to reset font size to 13px (Ctrl + Scroll to zoom)"
-                className="min-h-[30px] border-x border-border px-1.5 font-mono text-[11px] tabular-nums text-text-muted transition-colors hover:bg-surface-subtle hover:text-text"
+                className="min-h-[34px] whitespace-nowrap border-x border-border px-1.5 font-mono text-[11px] tabular-nums text-text-muted transition-colors hover:bg-surface-subtle hover:text-text sm:min-h-[30px]"
               >
                 {fontSize}px
               </button>
@@ -315,7 +315,7 @@ export function CodeEditor({
                 onClick={() => stepFontSize(1)}
                 aria-label={`Increase ${label} font size`}
                 title="Zoom in code font (Ctrl + Scroll)"
-                className="min-h-[30px] min-w-[24px] px-1 font-mono text-xs text-text-muted transition-colors hover:bg-surface-subtle hover:text-text disabled:cursor-not-allowed disabled:opacity-35"
+                className="min-h-[34px] min-w-[28px] px-1.5 font-mono text-xs text-text-muted transition-colors hover:bg-surface-subtle hover:text-text disabled:cursor-not-allowed disabled:opacity-35 sm:min-h-[30px] sm:min-w-[24px] sm:px-1"
               >
                 +
               </button>
@@ -325,7 +325,7 @@ export function CodeEditor({
               type="button"
               onClick={handleOpenFind}
               title="Find & Replace (Ctrl+F)"
-              className="min-h-[30px] rounded-sm border border-border bg-surface px-2 text-[11px] font-medium text-text-muted transition-colors hover:bg-surface-subtle hover:text-text"
+              className="min-h-[34px] shrink-0 whitespace-nowrap rounded-sm border border-border bg-surface px-2.5 text-[11px] font-medium text-text-muted transition-colors hover:bg-surface-subtle hover:text-text sm:min-h-[30px] sm:px-2"
             >
               Find
             </button>
@@ -335,7 +335,7 @@ export function CodeEditor({
               onClick={handleToggleMinimize}
               aria-expanded={!isMinimized}
               title={isMinimized ? 'Expand editor' : 'Minimize editor'}
-              className="min-h-[30px] rounded-sm border border-border bg-surface px-2 text-[11px] font-medium text-text-muted transition-colors hover:bg-surface-subtle hover:text-text"
+              className="min-h-[34px] shrink-0 whitespace-nowrap rounded-sm border border-border bg-surface px-2.5 text-[11px] font-medium text-text-muted transition-colors hover:bg-surface-subtle hover:text-text sm:min-h-[30px] sm:px-2"
             >
               {isMinimized ? 'Expand' : 'Min'}
             </button>
@@ -344,7 +344,7 @@ export function CodeEditor({
               type="button"
               onClick={handleToggleMaximize}
               title={isMaximized ? 'Restore editor (Esc)' : 'Maximize editor'}
-              className={`min-h-[30px] rounded-sm border px-2 text-[11px] font-medium transition-colors ${
+              className={`min-h-[34px] shrink-0 whitespace-nowrap rounded-sm border px-2.5 text-[11px] font-medium transition-colors sm:min-h-[30px] sm:px-2 ${
                 isMaximized
                   ? 'border-accent bg-accent text-[#FCFBF8] hover:opacity-90'
                   : 'border-border bg-surface text-text-muted hover:bg-surface-subtle hover:text-text'

@@ -9,6 +9,7 @@ export interface FontMeta {
 }
 
 export interface DriveFontBuffer {
+  id: string
   familyName: string
   buffer: ArrayBuffer
 }
@@ -112,7 +113,11 @@ export async function loadDriveFontBuffers(
     driveFonts.map(async (font): Promise<DriveFontBuffer | null> => {
       try {
         const buffer = await loadSingleDriveFontBuffer(font.drive_file_id)
-        return { familyName: font.family_name, buffer }
+        return {
+          id: font.drive_file_id,
+          familyName: font.family_name,
+          buffer,
+        }
       } catch {
         return null
       }
@@ -142,7 +147,7 @@ export function buildFontFaceCss(fonts: readonly UserFont[]): string {
     rules.push(`@font-face {
   font-family: '${family}';
   src: url('${url}') format('${font.format}');
-  font-display: swap;
+  font-display: block;
 }`)
   }
 

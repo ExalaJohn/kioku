@@ -13,7 +13,8 @@ import {
   renderAnkiCardSides,
 } from '../lib/ankiTemplates'
 import {
-  buildCardDocument,
+  buildCardThemeCss,
+  buildPersistentStudyFrameSrcDoc,
   formatInterval,
   getNextFourAmLocal,
 } from '../lib/cardRenderer'
@@ -53,7 +54,12 @@ import { getSubtreeDeckIds } from '../lib/deckTree'
 import { deleteNotes } from '../lib/deleteService'
 import { formatFriendlyError } from '../lib/errors'
 import { ACTIVE_CARD_FLAGS, CARD_FLAGS } from '../lib/flags'
-import { loadDriveFontBuffers, type DriveFontBuffer } from '../lib/fontCss'
+import {
+  buildFontFaceCss,
+  loadDriveFontBuffers,
+  rewriteRelativeFontUrls,
+  type DriveFontBuffer,
+} from '../lib/fontCss'
 import {
   getFsrsScheduler,
   getNextStudyDayRollover,
@@ -392,7 +398,29 @@ export function StudyScreen({
     cardCount: number
   } | null>(null)
   const [deletingNote, setDeletingNote] = useState(false)
-  const [driveFontBuffers, setDriveFontBuffers] = useState<DriveFontBuffer[]>([])
+  const [driveFontsState, setDriveFontsState] = useState<{
+    key: string
+    buffers: DriveFontBuffer[]
+  }>({ key: '', buffers: [] })
+  const [readyFontsKey, setReadyFontsKey] = useState('')
+  const [frontShellBootSeq, setFrontShellBootSeq] = useState(0)
+  const [backShellBootSeq, setBackShellBootSeq] = useState(0)
+  const [frontShellSrcDoc] = useState(() =>
+    buildPersistentStudyFrameSrcDoc({
+      side: 'front',
+      initialIsDark: isDark,
+      initialLegacyFontCss: buildFontFaceCss(userFonts),
+      enableGestures: true,
+    }),
+  )
+  const [backShellSrcDoc] = useState(() =>
+    buildPersistentStudyFrameSrcDoc({
+      side: 'back',
+      initialIsDark: isDark,
+      initialLegacyFontCss: buildFontFaceCss(userFonts),
+      enableGestures: true,
+    }),
+  )
   const [resolvedMedia, setResolvedMedia] =
     useState<ResolvedCardMediaState | null>(null)
   const [resolvedImages, setResolvedImages] =
@@ -423,9 +451,23 @@ export function StudyScreen({
   const anyModalOpenRef = useRef(anyModalOpen)
   const studyMainRef = useRef<HTMLDivElement>(null)
   const cardClipRef = useRef<HTMLDivElement>(null)
-  const frontIframeRef = useRef<HTMLIFrameElement>(null)
-  const backIframeRef = useRef<HTMLIFrameElement>(null)
-  const readyFramesRef = useRef<Set<string>>(new Set())
+  const frontIframeRef = useRef<HTMLIFrameElement | null>(null)
+  const backIframeRef = useRef<HTMLIFrameElement | null>(null)
+  const frontShellReadyRef = useRef(false)
+  const backShellReadyRef = useRef(false)
+  const sentFontsKeyBySideRef = useRef<{ front: string; back: string }>({
+    front: '',
+    back: '',
+  })
+  const lastRenderedCardIdBySideRef = useRef<{ front: string; back: string }>({
+    front: '',
+    back: '',
+  })
+  const lastRenderedPayloadBySideRef = useRef<{ front: string; back: string }>({
+    front: '',
+    back: '',
+  })
+  const resolvedImagesRef = useRef<ResolvedCardImagesState | null>(null)
   const audioRef = useRef<HTMLAudioElement | null>(null)
   const audioObjectUrlRef = useRef<string | null>(null)
   const playRequestIdRef = useRef(0)
@@ -776,22 +818,85 @@ export function StudyScreen({
     }
   }, [stopCurrentAudio])
 
+  const driveFontsExpectedKey = useMemo(
+    () =>
+      userFonts
+        .filter((f) => typeof f.drive_file_id === 'string' && f.drive_file_id.length > 0)
+        .map((f) => `${f.drive_file_id}:${f.family_name}`)
+        .join('|'),
+    [userFonts],
+  )
+
+  const legacyFontCss = useMemo(() => buildFontFaceCss(userFonts), [userFonts])
+
+  const activeFontsKey = useMemo(
+    () => `${driveFontsExpectedKey}::${legacyFontCss}`,
+    [driveFontsExpectedKey, legacyFontCss],
+  )
+  const activeFontsKeyRef = useRef(activeFontsKey)
+  useEffect(() => {
+    activeFontsKeyRef.current = activeFontsKey
+  }, [activeFontsKey])
+
+  const hasCustomFonts = userFonts.length > 0
+  const driveFontsLoaded =
+    driveFontsExpectedKey === '' || driveFontsState.key === driveFontsExpectedKey
+  const fontsVisible = !hasCustomFonts || readyFontsKey === activeFontsKey
+
   // Load & cache raw ArrayBuffers for Google Drive-backed custom fonts in memory
   useEffect(() => {
+    if (driveFontsExpectedKey === '') return
     let cancelled = false
 
     loadDriveFontBuffers(userFonts)
       .then((buffers) => {
         if (!cancelled) {
-          setDriveFontBuffers(buffers)
+          setDriveFontsState({ key: driveFontsExpectedKey, buffers })
         }
       })
-      .catch(() => undefined)
+      .catch(() => {
+        if (!cancelled) {
+          setDriveFontsState({ key: driveFontsExpectedKey, buffers: [] })
+        }
+      })
 
     return () => {
       cancelled = true
     }
-  }, [userFonts])
+  }, [userFonts, driveFontsExpectedKey])
+
+  // Safety timeout (350ms) so a missing/corrupt custom font never leaves the card blank
+  useEffect(() => {
+    if (!hasCustomFonts || readyFontsKey === activeFontsKey || frontShellBootSeq === 0) {
+      return
+    }
+    const timerId = window.setTimeout(() => {
+      setReadyFontsKey(activeFontsKey)
+    }, 350)
+    return () => {
+      window.clearTimeout(timerId)
+    }
+  }, [hasCustomFonts, readyFontsKey, activeFontsKey, frontShellBootSeq])
+
+  const setFrontIframeNode = useCallback((node: HTMLIFrameElement | null) => {
+    frontIframeRef.current = node
+    if (node === null) {
+      frontShellReadyRef.current = false
+      sentFontsKeyBySideRef.current.front = ''
+      lastRenderedCardIdBySideRef.current.front = ''
+      lastRenderedPayloadBySideRef.current.front = ''
+    }
+  }, [])
+
+  const setBackIframeNode = useCallback((node: HTMLIFrameElement | null) => {
+    backIframeRef.current = node
+    if (node === null) {
+      backShellReadyRef.current = false
+      sentFontsKeyBySideRef.current.back = ''
+      lastRenderedCardIdBySideRef.current.back = ''
+      lastRenderedPayloadBySideRef.current.back = ''
+    }
+  }, [])
 
   const renderedSides = useMemo(() => {
     if (!currentCard) return null
@@ -886,44 +991,6 @@ export function StudyScreen({
     }
   }, [userId, currentCard, currentCardResolvedMedia])
 
-  const frontFrameId = currentCard
-    ? `front:${currentCard.id}:${isDark ? 'dark' : 'light'}:${noteEditRev}`
-    : 'front'
-  const backFrameId = currentCard
-    ? `back:${currentCard.id}:${isDark ? 'dark' : 'light'}:${noteEditRev}`
-    : 'back'
-
-  const injectAssetsIntoFrame = useCallback(
-    (side: 'front' | 'back') => {
-      if (!currentCard) return
-      const iframe =
-        side === 'front' ? frontIframeRef.current : backIframeRef.current
-      const targetWindow = iframe?.contentWindow
-      if (!targetWindow) return
-
-      const sideImages =
-        resolvedImages?.cardId === currentCard.id ? resolvedImages[side] : {}
-      const hasImages = Object.keys(sideImages).length > 0
-      const hasFonts = driveFontBuffers.length > 0
-      if (!hasFonts && !hasImages) return
-
-      const fontsPayload = driveFontBuffers.map((font) => ({
-        familyName: font.familyName,
-        bytes: new Uint8Array(font.buffer),
-      }))
-
-      targetWindow.postMessage(
-        {
-          type: 'kioku-inject-assets',
-          fonts: fontsPayload,
-          images: sideImages,
-        },
-        '*',
-      )
-    },
-    [currentCard, driveFontBuffers, resolvedImages],
-  )
-
   const sendGestureConfigToFrame = useCallback(
     (side: 'front' | 'back') => {
       const iframe =
@@ -952,30 +1019,194 @@ export function StudyScreen({
     [touchGesturesEnabled],
   )
 
+  const syncFontsToShell = useCallback(
+    (side: 'front' | 'back') => {
+      if (!driveFontsLoaded) return
+      const isReady =
+        side === 'front'
+          ? frontShellReadyRef.current
+          : backShellReadyRef.current
+      if (!isReady) return
+      if (sentFontsKeyBySideRef.current[side] === activeFontsKey) return
+
+      const iframe =
+        side === 'front' ? frontIframeRef.current : backIframeRef.current
+      const targetWindow = iframe?.contentWindow
+      if (!targetWindow) return
+
+      const buffers =
+        driveFontsExpectedKey === '' ? [] : driveFontsState.buffers
+
+      targetWindow.postMessage(
+        {
+          type: 'kioku-set-fonts',
+          fontsKey: activeFontsKey,
+          legacyFontCss,
+          driveFonts: buffers.map((font) => ({
+            key: `${font.id}:${font.familyName}`,
+            familyName: font.familyName,
+            bytes: new Uint8Array(font.buffer),
+          })),
+        },
+        '*',
+      )
+      sentFontsKeyBySideRef.current[side] = activeFontsKey
+    },
+    [
+      driveFontsLoaded,
+      activeFontsKey,
+      legacyFontCss,
+      driveFontsExpectedKey,
+      driveFontsState.buffers,
+    ],
+  )
+
+  // Sync theme into persistent Front & Back shells (no srcdoc reload)
   useEffect(() => {
-    if (!currentCard) return
-    if (readyFramesRef.current.has(frontFrameId)) {
-      injectAssetsIntoFrame('front')
+    const themeCss = buildCardThemeCss(isDark)
+    if (frontShellReadyRef.current && frontIframeRef.current?.contentWindow) {
+      frontIframeRef.current.contentWindow.postMessage(
+        { type: 'kioku-set-theme', isDark, themeCss },
+        '*',
+      )
+    }
+    if (backShellReadyRef.current && backIframeRef.current?.contentWindow) {
+      backIframeRef.current.contentWindow.postMessage(
+        { type: 'kioku-set-theme', isDark, themeCss },
+        '*',
+      )
+    }
+  }, [isDark, frontShellBootSeq, backShellBootSeq])
+
+  // Sync fonts into persistent shells ONLY when fonts actually change or shell boots
+  useEffect(() => {
+    if (frontShellReadyRef.current) {
+      syncFontsToShell('front')
       sendGestureConfigToFrame('front')
     }
-    if (readyFramesRef.current.has(backFrameId)) {
-      injectAssetsIntoFrame('back')
+    if (backShellReadyRef.current) {
+      syncFontsToShell('back')
       sendGestureConfigToFrame('back')
     }
   }, [
-    currentCard,
-    frontFrameId,
-    backFrameId,
-    injectAssetsIntoFrame,
+    frontShellBootSeq,
+    backShellBootSeq,
+    syncFontsToShell,
     sendGestureConfigToFrame,
   ])
 
   useEffect(() => {
+    resolvedImagesRef.current = resolvedImages
+  }, [resolvedImages])
+
+  // Render active card HTML + CSS into persistent Front & Back shells via postMessage
+  useEffect(() => {
+    if (!currentCard || !renderedSides) return
+
+    const cardCss = rewriteRelativeFontUrls(currentCard.noteType.css, userFonts)
+    const sideImages =
+      resolvedImagesRef.current?.cardId === currentCard.id
+        ? resolvedImagesRef.current
+        : null
+
+    const pushSide = (side: 'front' | 'back') => {
+      const isReady =
+        side === 'front'
+          ? frontShellReadyRef.current
+          : backShellReadyRef.current
+      if (!isReady) return
+
+      const rawHtml =
+        side === 'front' ? renderedSides.frontHtml : renderedSides.backHtml
+      if (!currentCardResolvedMedia && hasPotentialMedia(rawHtml)) {
+        return
+      }
+      const html = currentCardResolvedMedia
+        ? side === 'front'
+          ? currentCardResolvedMedia.frontHtml
+          : currentCardResolvedMedia.backHtml
+        : rawHtml
+
+      const renderSignature = `${currentCard.id}::${noteEditRev}::${cardCss}::${html}`
+      if (lastRenderedPayloadBySideRef.current[side] === renderSignature) {
+        return
+      }
+
+      const iframe =
+        side === 'front' ? frontIframeRef.current : backIframeRef.current
+      const targetWindow = iframe?.contentWindow
+      if (!targetWindow) return
+
+      const resetScroll =
+        lastRenderedCardIdBySideRef.current[side] !== currentCard.id
+      lastRenderedCardIdBySideRef.current[side] = currentCard.id
+      lastRenderedPayloadBySideRef.current[side] = renderSignature
+
+      targetWindow.postMessage(
+        {
+          type: 'kioku-render-card',
+          cardId: currentCard.id,
+          html,
+          cardCss,
+          images: sideImages ? sideImages[side] : undefined,
+          resetScroll,
+          focusTypeans: false,
+        },
+        '*',
+      )
+    }
+
+    pushSide('front')
+    pushSide('back')
+  }, [
+    currentCard,
+    renderedSides,
+    currentCardResolvedMedia,
+    userFonts,
+    noteEditRev,
+    frontShellBootSeq,
+    backShellBootSeq,
+  ])
+
+  // Inject Drive images once resolved asynchronously without re-rendering #qa
+  useEffect(() => {
+    if (!currentCard || resolvedImages?.cardId !== currentCard.id) return
+    if (
+      frontShellReadyRef.current &&
+      frontIframeRef.current?.contentWindow &&
+      Object.keys(resolvedImages.front).length > 0
+    ) {
+      frontIframeRef.current.contentWindow.postMessage(
+        {
+          type: 'kioku-inject-images',
+          cardId: currentCard.id,
+          images: resolvedImages.front,
+        },
+        '*',
+      )
+    }
+    if (
+      backShellReadyRef.current &&
+      backIframeRef.current?.contentWindow &&
+      Object.keys(resolvedImages.back).length > 0
+    ) {
+      backIframeRef.current.contentWindow.postMessage(
+        {
+          type: 'kioku-inject-images',
+          cardId: currentCard.id,
+          images: resolvedImages.back,
+        },
+        '*',
+      )
+    }
+  }, [currentCard, resolvedImages])
+
+  useEffect(() => {
     function handleResize() {
-      if (readyFramesRef.current.has(frontFrameId)) {
+      if (frontShellReadyRef.current) {
         sendGestureConfigToFrame('front')
       }
-      if (readyFramesRef.current.has(backFrameId)) {
+      if (backShellReadyRef.current) {
         sendGestureConfigToFrame('back')
       }
     }
@@ -984,7 +1215,7 @@ export function StudyScreen({
     return () => {
       window.removeEventListener('resize', handleResize)
     }
-  }, [frontFrameId, backFrameId, sendGestureConfigToFrame])
+  }, [sendGestureConfigToFrame])
 
   useEffect(() => {
     function handleMessage(event: MessageEvent) {
@@ -998,6 +1229,8 @@ export function StudyScreen({
 
       const payload = event.data as {
         type?: unknown
+        side?: unknown
+        fontsKey?: unknown
         frameId?: unknown
         filename?: unknown
         value?: unknown
@@ -1009,18 +1242,23 @@ export function StudyScreen({
       } | null
       if (!payload) return
 
+      if (payload.type === 'kioku-shell-ready') {
+        if (fromFront && !frontShellReadyRef.current) {
+          frontShellReadyRef.current = true
+          setFrontShellBootSeq((prev) => prev + 1)
+        } else if (fromBack && !backShellReadyRef.current) {
+          backShellReadyRef.current = true
+          setBackShellBootSeq((prev) => prev + 1)
+        }
+        return
+      }
+
       if (
-        payload.type === 'kioku-frame-ready' &&
-        typeof payload.frameId === 'string'
+        payload.type === 'kioku-fonts-ready' &&
+        typeof payload.fontsKey === 'string'
       ) {
-        if (fromFront && payload.frameId === frontFrameId) {
-          readyFramesRef.current.add(frontFrameId)
-          injectAssetsIntoFrame('front')
-          sendGestureConfigToFrame('front')
-        } else if (fromBack && payload.frameId === backFrameId) {
-          readyFramesRef.current.add(backFrameId)
-          injectAssetsIntoFrame('back')
-          sendGestureConfigToFrame('back')
+        if (fromFront && payload.fontsKey === activeFontsKeyRef.current) {
+          setReadyFontsKey(payload.fontsKey)
         }
         return
       }
@@ -1143,13 +1381,7 @@ export function StudyScreen({
     return () => {
       window.removeEventListener('message', handleMessage)
     }
-  }, [
-    frontFrameId,
-    backFrameId,
-    injectAssetsIntoFrame,
-    sendGestureConfigToFrame,
-    playSoundByFilename,
-  ])
+  }, [playSoundByFilename])
 
   // Replay sounds respecting `skip_question_on_replay`
   const currentSideReplaySounds = useMemo<string[]>(() => {
@@ -1238,68 +1470,6 @@ export function StudyScreen({
     currentCardOptions.show_timer,
     currentCardOptions.stop_timer_on_answer,
     currentCardOptions.max_answer_seconds,
-  ])
-
-  // Only legacy Supabase Storage fonts belong in the iframe key
-  const legacyFontsKey = useMemo(
-    () =>
-      userFonts
-        .filter((f) => !f.drive_file_id && Boolean(f.public_url))
-        .map((f) => `${f.id}:${f.family_name}:${f.public_url ?? ''}`)
-        .join('|'),
-    [userFonts],
-  )
-
-  const frontSrcDoc = useMemo(() => {
-    if (!currentCard || !renderedSides) return ''
-    const rawFront = renderedSides.frontHtml
-    if (!currentCardResolvedMedia && hasPotentialMedia(rawFront)) {
-      return ''
-    }
-    const renderedHtml = currentCardResolvedMedia?.frontHtml ?? rawFront
-    return buildCardDocument({
-      noteType: currentCard.noteType,
-      fields: currentCard.note.fields,
-      side: 'front',
-      isDark,
-      frameId: frontFrameId,
-      userFonts,
-      renderedHtml,
-      enableGestures: true,
-    })
-  }, [
-    currentCard,
-    renderedSides,
-    currentCardResolvedMedia,
-    isDark,
-    frontFrameId,
-    userFonts,
-  ])
-
-  const backSrcDoc = useMemo(() => {
-    if (!currentCard || !renderedSides) return ''
-    const rawBack = renderedSides.backHtml
-    if (!currentCardResolvedMedia && hasPotentialMedia(rawBack)) {
-      return ''
-    }
-    const renderedHtml = currentCardResolvedMedia?.backHtml ?? rawBack
-    return buildCardDocument({
-      noteType: currentCard.noteType,
-      fields: currentCard.note.fields,
-      side: 'back',
-      isDark,
-      frameId: backFrameId,
-      userFonts,
-      renderedHtml,
-      enableGestures: true,
-    })
-  }, [
-    currentCard,
-    renderedSides,
-    currentCardResolvedMedia,
-    isDark,
-    backFrameId,
-    userFonts,
   ])
 
   const resetCardTimer = useCallback(() => {
@@ -3419,17 +3589,22 @@ export function StudyScreen({
                   !isFlipped ? 'cursor-pointer' : ''
                 }`}
               >
-                {/* Stacked sandboxed iframes — Back is pre-mounted behind Front so flip/unflip never reloads */}
-                {frontSrcDoc && (
+                {/* Persistent sandboxed iframes — mounted ONCE per session so document.fonts stays warm with zero FOUT */}
+                <div
+                  className={`absolute inset-0 h-full w-full ${
+                    fontsVisible ? 'opacity-100' : 'opacity-0'
+                  }`}
+                >
                   <iframe
-                    ref={frontIframeRef}
-                    key={`front-${currentCard.id}-${isDark ? 'dark' : 'light'}-${noteEditRev}-${legacyFontsKey}`}
+                    ref={setFrontIframeNode}
+                    key="study-front-shell"
                     sandbox="allow-scripts"
-                    srcDoc={frontSrcDoc}
+                    srcDoc={frontShellSrcDoc}
                     onLoad={() => {
-                      readyFramesRef.current.add(frontFrameId)
-                      injectAssetsIntoFrame('front')
-                      sendGestureConfigToFrame('front')
+                      if (!frontShellReadyRef.current) {
+                        frontShellReadyRef.current = true
+                        setFrontShellBootSeq((prev) => prev + 1)
+                      }
                     }}
                     title="Flashcard question"
                     aria-hidden={isFlipped}
@@ -3439,17 +3614,16 @@ export function StudyScreen({
                         : 'z-10 opacity-100 pointer-events-auto'
                     }`}
                   />
-                )}
-                {backSrcDoc && (
                   <iframe
-                    ref={backIframeRef}
-                    key={`back-${currentCard.id}-${isDark ? 'dark' : 'light'}-${noteEditRev}-${legacyFontsKey}`}
+                    ref={setBackIframeNode}
+                    key="study-back-shell"
                     sandbox="allow-scripts"
-                    srcDoc={backSrcDoc}
+                    srcDoc={backShellSrcDoc}
                     onLoad={() => {
-                      readyFramesRef.current.add(backFrameId)
-                      injectAssetsIntoFrame('back')
-                      sendGestureConfigToFrame('back')
+                      if (!backShellReadyRef.current) {
+                        backShellReadyRef.current = true
+                        setBackShellBootSeq((prev) => prev + 1)
+                      }
                     }}
                     title="Flashcard answer"
                     aria-hidden={!isFlipped}
@@ -3459,7 +3633,7 @@ export function StudyScreen({
                         : 'z-0 opacity-0 pointer-events-none'
                     }`}
                   />
-                )}
+                </div>
               </div>
 
               {/* Clean directional edge pills during horizontal swipe on Back side */}

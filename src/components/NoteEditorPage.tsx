@@ -1,6 +1,7 @@
 import {
   useCallback,
   useEffect,
+  useMemo,
   useRef,
   useState,
   type FormEvent,
@@ -20,6 +21,10 @@ import {
   getHierarchicalDeckOptions,
 } from '../lib/deckTree'
 import { DriveReauthError } from '../lib/driveBackup'
+import {
+  scrollFocusedFieldIntoWindow,
+  useVisualViewportMetrics,
+} from '../lib/editorViewport'
 import { formatFriendlyError } from '../lib/errors'
 import {
   isLocalFolderSupported,
@@ -66,6 +71,20 @@ function hasVisibleContent(html: string): boolean {
     .replace(/&nbsp;/gi, ' ')
     .trim()
   return stripped.length > 0
+}
+
+function parseTagsInput(raw: string): string[] {
+  const seen = new Set<string>()
+  const result: string[] = []
+  for (const token of raw.split(/\s+/)) {
+    const clean = token.trim()
+    if (!clean) continue
+    const lower = clean.toLowerCase()
+    if (seen.has(lower)) continue
+    seen.add(lower)
+    result.push(clean)
+  }
+  return result
 }
 
 function getCaptureKey(item: RecentCaptureItem): string {
@@ -115,11 +134,18 @@ export function NoteEditorPage({
   const [fieldValues, setFieldValues] = useState<Record<string, string>>(
     () => (editingTarget ? { ...editingTarget.fields } : {}),
   )
+  const [tagsText, setTagsText] = useState<string>(() =>
+    editingTarget ? editingTarget.tags.join(' ') : '',
+  )
   const [activeFieldName, setActiveFieldName] = useState<string>('')
   const [resetKey, setResetKey] = useState(0)
   const [mediaRevision, setMediaRevision] = useState(0)
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  const [showDiscardConfirm, setShowDiscardConfirm] = useState(false)
+  const formContainerRef = useRef<HTMLFormElement>(null)
+  const prevViewportHeightRef = useRef<number | null>(null)
+  const viewport = useVisualViewportMetrics(true)
 
   // Linked Local Folders & Recent Captures state (desktop Chromium only)
   const [localStripExpanded, setLocalStripExpanded] = useState(true)
@@ -164,6 +190,103 @@ export function NoteEditorPage({
 
   const selectedNoteType =
     noteTypes.find((nt) => nt.id === effectiveNoteTypeId) ?? null
+
+  const isDirty = useMemo(() => {
+    if (!selectedNoteType) return false
+    if (editingTarget) {
+      for (const fieldName of selectedNoteType.fields) {
+        if (
+          (fieldValues[fieldName] ?? '') !==
+          (editingTarget.fields[fieldName] ?? '')
+        ) {
+          return true
+        }
+      }
+      const nextTags = parseTagsInput(tagsText)
+      const prevTags = parseTagsInput(editingTarget.tags.join(' '))
+      if (nextTags.length !== prevTags.length) return true
+      return nextTags.some((t, idx) => t !== prevTags[idx])
+    }
+    for (const fieldName of selectedNoteType.fields) {
+      if (hasVisibleContent(fieldValues[fieldName] ?? '')) {
+        return true
+      }
+    }
+    return parseTagsInput(tagsText).length > 0
+  }, [selectedNoteType, editingTarget, fieldValues, tagsText])
+
+  const requestCloseOrBack = useCallback(() => {
+    if (saving) return
+    if (!isDirty) {
+      if (isEditing) {
+        onCancelEdit()
+      } else {
+        onGoToDecks()
+      }
+      return
+    }
+    setShowDiscardConfirm(true)
+  }, [saving, isDirty, isEditing, onCancelEdit, onGoToDecks])
+
+  // Keep active field / caret visible above Android virtual keyboard
+  useEffect(() => {
+    const prevHeight = prevViewportHeightRef.current
+    prevViewportHeightRef.current = viewport.height
+    if (
+      prevHeight !== null &&
+      viewport.height !== null &&
+      viewport.height < prevHeight - 40
+    ) {
+      const rafId = window.requestAnimationFrame(() => {
+        scrollFocusedFieldIntoWindow(formContainerRef.current, 128, 28, 'smooth')
+      })
+      return () => window.cancelAnimationFrame(rafId)
+    }
+  }, [viewport.height])
+
+  useEffect(() => {
+    const formEl = formContainerRef.current
+    if (!formEl) return
+
+    let settleTimer: number | null = null
+
+    const handleFocusIn = () => {
+      window.requestAnimationFrame(() => {
+        scrollFocusedFieldIntoWindow(formEl, 128, 28, 'smooth')
+      })
+      if (settleTimer !== null) window.clearTimeout(settleTimer)
+      settleTimer = window.setTimeout(() => {
+        scrollFocusedFieldIntoWindow(formEl, 128, 28, 'smooth')
+      }, 220)
+    }
+
+    const handleInput = () => {
+      window.requestAnimationFrame(() => {
+        scrollFocusedFieldIntoWindow(formEl, 128, 28, 'auto')
+      })
+    }
+
+    formEl.addEventListener('focusin', handleFocusIn)
+    formEl.addEventListener('input', handleInput)
+    return () => {
+      formEl.removeEventListener('focusin', handleFocusIn)
+      formEl.removeEventListener('input', handleInput)
+      if (settleTimer !== null) window.clearTimeout(settleTimer)
+    }
+  }, [])
+
+  useEffect(() => {
+    if (!showDiscardConfirm) return
+    function handleKeyDown(event: KeyboardEvent) {
+      if (event.key === 'Escape') {
+        event.preventDefault()
+        event.stopPropagation()
+        setShowDiscardConfirm(false)
+      }
+    }
+    window.addEventListener('keydown', handleKeyDown, true)
+    return () => window.removeEventListener('keydown', handleKeyDown, true)
+  }, [showDiscardConfirm])
 
   const effectiveActiveFieldName =
     selectedNoteType && selectedNoteType.fields.includes(activeFieldName)
@@ -470,6 +593,8 @@ export function NoteEditorPage({
       // Auto-ingest any missing local media tags before saving the note
       await runAutoIngest(Object.values(fieldsPayload))
 
+      const nextTags = parseTagsInput(tagsText)
+
       if (editingTarget) {
         const previousFields = { ...editingTarget.fields }
         const previousTags = [...editingTarget.tags]
@@ -478,7 +603,7 @@ export function NoteEditorPage({
           noteId: editingTarget.noteId,
           noteType: selectedNoteType,
           fields: fieldsPayload,
-          tags: editingTarget.tags,
+          tags: nextTags,
           allDecks: decks,
         })
         pushUndo({
@@ -495,7 +620,7 @@ export function NoteEditorPage({
             await redoNoteEditSnapshot(userId, {
               noteId: editingTarget.noteId,
               nextFields: fieldsPayload,
-              nextTags: editingTarget.tags,
+              nextTags,
               addedCardRows: res.addedCardRows,
             })
           },
@@ -533,7 +658,7 @@ export function NoteEditorPage({
           noteType: selectedNoteType,
           deckId: effectiveDeckId,
           fields: fieldsPayload,
-          tags: [],
+          tags: nextTags,
           allDecks: decks,
         })
         pushUndo({
@@ -548,6 +673,7 @@ export function NoteEditorPage({
         })
         onRememberSelection(selectedNoteType.id, effectiveDeckId)
         setFieldValues({})
+        setTagsText('')
         setResetKey((prev) => prev + 1)
         const cardWord = res.createdCount === 1 ? 'card' : 'cards'
         const overrideSuffix =
@@ -602,29 +728,45 @@ export function NoteEditorPage({
   const skippedFolderIdSet = new Set(skippedFolders.map((s) => s.id))
 
   return (
-    <section className="space-y-5">
-      <div className="flex items-end justify-between gap-3">
-        <div className="flex items-baseline gap-2.5">
-          <h1 className="font-serif text-2xl font-semibold tracking-tight text-text">
-            {isEditing ? 'Edit Note' : 'Add Note'}
-          </h1>
-          <span className="text-xs tracking-wider text-text-muted">
-            {isEditing ? 'ノート編集' : 'ノート追加'}
-          </span>
-        </div>
-
-        {isEditing && (
+    <section className="space-y-4">
+      <form
+        ref={formContainerRef}
+        onSubmit={handleSubmit}
+        className="space-y-4 pb-32"
+      >
+        {/* Sticky Top Header Bar — Back on left, Title in center, Save on right (stays visible above soft keyboard) */}
+        <div className="sticky top-14 z-10 -mx-4 flex items-center justify-between gap-2 border-b border-border bg-surface px-3 py-2 sm:mx-0 sm:rounded-md sm:border sm:px-3.5">
           <button
             type="button"
-            onClick={onCancelEdit}
-            className="min-h-[44px] rounded-md border border-border bg-surface px-3 text-xs font-medium text-text-muted transition-colors hover:bg-surface-subtle hover:text-text sm:min-h-[36px]"
+            disabled={saving}
+            onClick={requestCloseOrBack}
+            aria-label={isEditing ? 'Cancel edit' : 'Back to Decks'}
+            title={isEditing ? 'Cancel' : 'Back to Decks'}
+            className="inline-flex min-h-[40px] min-w-[40px] shrink-0 items-center justify-center rounded-md border border-border bg-bg px-2.5 text-xs font-medium text-text-muted transition-colors hover:bg-surface-subtle hover:text-text disabled:opacity-45 sm:min-h-[36px]"
           >
-            Cancel
+            <span aria-hidden="true">←</span>
+            <span className="ml-1 hidden sm:inline">
+              {isEditing ? 'Back' : 'Decks'}
+            </span>
           </button>
-        )}
-      </div>
 
-      <form onSubmit={handleSubmit} className="space-y-4">
+          <div className="flex min-w-0 flex-1 items-baseline justify-center gap-2">
+            <h1 className="truncate font-serif text-lg font-semibold tracking-tight text-text sm:text-xl">
+              {isEditing ? 'Edit Note' : 'Add Note'}
+            </h1>
+            <span className="hidden text-xs tracking-wider text-text-muted sm:inline">
+              {isEditing ? 'ノート編集' : 'ノート追加'}
+            </span>
+          </div>
+
+          <button
+            type="submit"
+            disabled={saving || !selectedNoteType}
+            className="min-h-[40px] shrink-0 rounded-md bg-accent px-4 text-sm font-medium text-[#FCFBF8] transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50 sm:min-h-[36px]"
+          >
+            {saving ? 'Saving…' : 'Save'}
+          </button>
+        </div>
         {/* Top Control Bar: Add Note shows Note Type + Deck; Edit Note hides Deck (Anki parity) */}
         {isEditing ? (
           <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-border bg-surface px-3.5 py-3">
@@ -923,6 +1065,26 @@ export function NoteEditorPage({
           </div>
         )}
 
+        {/* Tags */}
+        {selectedNoteType && (
+          <div className="scroll-mt-28 scroll-mb-24 space-y-1.5 rounded-md border border-border bg-surface p-3.5">
+            <label
+              htmlFor="note-editor-tags"
+              className="block text-xs font-medium text-text-muted"
+            >
+              Tags (space-separated)
+            </label>
+            <input
+              id="note-editor-tags"
+              type="text"
+              value={tagsText}
+              onChange={(e) => setTagsText(e.target.value)}
+              placeholder="e.g. jlpt-n3 grammar"
+              className="min-h-[44px] w-full scroll-mt-28 scroll-mb-24 rounded-md border border-border bg-bg px-3 py-2 text-sm text-text placeholder:text-text-muted/60 focus:border-accent focus:outline-none sm:min-h-[38px]"
+            />
+          </div>
+        )}
+
         {error && (
           <div
             role="alert"
@@ -931,31 +1093,61 @@ export function NoteEditorPage({
             {error}
           </div>
         )}
-
-        {/* Anchored Save bar */}
-        <div className="flex items-center justify-end gap-2 border-t border-border pt-4">
-          {isEditing && (
-            <button
-              type="button"
-              onClick={onCancelEdit}
-              className="min-h-[44px] rounded-md border border-border bg-surface px-4 text-sm font-medium text-text-muted transition-colors hover:bg-surface-subtle hover:text-text sm:min-h-[40px]"
-            >
-              Cancel
-            </button>
-          )}
-          <button
-            type="submit"
-            disabled={saving || !selectedNoteType}
-            className="min-h-[44px] w-full rounded-md bg-accent px-6 text-sm font-medium text-[#FCFBF8] transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50 sm:min-h-[40px] sm:w-auto"
-          >
-            {saving
-              ? 'Saving…'
-              : isEditing
-                ? 'Save Changes'
-                : 'Save Note'}
-          </button>
-        </div>
       </form>
+
+      {/* Unsaved Changes Confirmation Dialog */}
+      {showDiscardConfirm && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="note-editor-discard-title"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) {
+              setShowDiscardConfirm(false)
+            }
+          }}
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"
+        >
+          <div className="w-full max-w-sm rounded-md border border-border bg-surface p-5 text-text">
+            <h2
+              id="note-editor-discard-title"
+              className="font-serif text-lg font-semibold text-text"
+            >
+              Discard changes?
+            </h2>
+            <p className="mt-2 text-sm leading-relaxed text-text-muted">
+              You have unsaved edits in this note. If you leave now, your
+              changes will be lost.
+            </p>
+            <div className="mt-5 flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setShowDiscardConfirm(false)}
+                className="min-h-[42px] rounded-md border border-border bg-surface px-4 text-sm font-medium text-text transition-colors hover:bg-surface-subtle sm:min-h-[38px]"
+              >
+                Keep editing
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setShowDiscardConfirm(false)
+                  if (isEditing) {
+                    onCancelEdit()
+                  } else {
+                    setFieldValues({})
+                    setTagsText('')
+                    setResetKey((prev) => prev + 1)
+                    onGoToDecks()
+                  }
+                }}
+                className="min-h-[42px] rounded-md bg-stamp px-4 text-sm font-medium text-[#FCFBF8] transition-opacity hover:opacity-90 sm:min-h-[38px]"
+              >
+                Discard
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </section>
   )
 }

@@ -76,6 +76,15 @@
   }
 }
 
+.kioku-no-scrollbar {
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+
+.kioku-no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
 .kioku-visual-editor:empty::before {
   content: attr(data-placeholder);
   color: var(--text-muted);
