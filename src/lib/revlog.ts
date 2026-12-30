@@ -4,50 +4,40 @@ import type {
   ManualResetRevlogRow,
   RevlogReviewType,
 } from '../types/kioku'
+import {
+  compareRevlogRowsChronologically,
+  extractSubMsNanos,
+  getStudyDayNumber,
+  isManualResetRevlogRow,
+  isValidRatedRevlogRow,
+  preprocessRevlogsForFsrs6,
+  type FsrsRevlogInputRow,
+  type PreprocessedCardReview,
+  type PreprocessedFsrsHistory,
+  type StudyDayRolloverOptions,
+} from './fsrsRevlogCore.ts'
 
-export interface RevlogRowLike {
-  id?: string | null
-  card_id?: string | null
-  rating?: number | null
+export {
+  compareRevlogRowsChronologically,
+  extractSubMsNanos,
+  getStudyDayNumber,
+  isManualResetRevlogRow,
+  isValidRatedRevlogRow,
+  preprocessRevlogsForFsrs6,
+  type FsrsRevlogInputRow,
+  type PreprocessedCardReview,
+  type PreprocessedFsrsHistory,
+  type StudyDayRolloverOptions,
+}
+
+export interface RevlogRowLike extends FsrsRevlogInputRow {
   review_type?: RevlogReviewType | string | null
-  fsrs_log?: Record<string, unknown> | null
-  reviewed_at?: string | null
 }
 
 function asRecord(value: unknown): Record<string, unknown> | null {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
     ? (value as Record<string, unknown>)
     : null
-}
-
-/**
- * Returns `true` if a `revlog` row represents an Anki-parity Manual Reset marker
- * (`rating === 0`, `review_type === 'manual'`, or `fsrs_log.type === 'manual'` / `manual_reset === true`).
- */
-export function isManualResetRevlogRow(row: RevlogRowLike): boolean {
-  if (row.rating === 0) return true
-  if (typeof row.review_type === 'string' && row.review_type.toLowerCase() === 'manual') {
-    return true
-  }
-  const fsrsLog = asRecord(row.fsrs_log)
-  if (fsrsLog) {
-    if (fsrsLog.manual_reset === true) return true
-    if (typeof fsrsLog.type === 'string' && fsrsLog.type.toLowerCase() === 'manual') {
-      return true
-    }
-    if (fsrsLog.rating === 0) return true
-  }
-  return false
-}
-
-/**
- * Returns `true` only for real FSRS rated reviews (`rating` integer in 1..4)
- * that are NOT manual reset markers.
- */
-export function isValidRatedRevlogRow(row: RevlogRowLike): boolean {
-  if (isManualResetRevlogRow(row)) return false
-  const rating = Number(row.rating)
-  return Number.isInteger(rating) && rating >= 1 && rating <= 4
 }
 
 /**
@@ -117,42 +107,6 @@ export function createManualResetRevlogRow(
 }
 
 /**
- * Extracts sub-millisecond fractional digits (up to 9 digits) from an ISO timestamp
- * so Postgres microsecond timestamps tie-break deterministically when `Date.parse`
- * resolves to the same millisecond.
- */
-function extractSubMsNanos(iso: string | null | undefined): number {
-  if (typeof iso !== 'string') return 0
-  const match = /\.(\d+)/.exec(iso)
-  if (!match) return 0
-  const frac = match[1].padEnd(9, '0').slice(3, 9)
-  const parsed = Number.parseInt(frac, 10)
-  return Number.isFinite(parsed) ? parsed : 0
-}
-
-/**
- * Chronological comparator for `revlog` rows (`reviewed_at` ascending,
- * sub-millisecond precision tie-break, then `id` ascending).
- */
-export function compareRevlogRowsChronologically(
-  a: Pick<RevlogRowLike, 'id' | 'reviewed_at'>,
-  b: Pick<RevlogRowLike, 'id' | 'reviewed_at'>,
-): number {
-  const aMs = typeof a.reviewed_at === 'string' ? Date.parse(a.reviewed_at) : Number.NaN
-  const bMs = typeof b.reviewed_at === 'string' ? Date.parse(b.reviewed_at) : Number.NaN
-  const safeAMs = Number.isFinite(aMs) ? aMs : 0
-  const safeBMs = Number.isFinite(bMs) ? bMs : 0
-  if (safeAMs !== safeBMs) return safeAMs - safeBMs
-
-  const subDiff = extractSubMsNanos(a.reviewed_at) - extractSubMsNanos(b.reviewed_at)
-  if (subDiff !== 0) return subDiff
-
-  const aId = typeof a.id === 'string' ? a.id : ''
-  const bId = typeof b.id === 'string' ? b.id : ''
-  return aId.localeCompare(bId)
-}
-
-/**
  * Groups `revlog` rows by `card_id`, sorts each card's history chronologically,
  * and applies Anki-parity Manual Reset truncation:
  * - Whenever a Manual Reset marker is encountered for a card, discards all
@@ -162,37 +116,14 @@ export function compareRevlogRowsChronologically(
 export function extractPostResetReviewsByCard<T extends RevlogRowLike>(
   rows: readonly T[],
 ): Map<string, T[]> {
-  const byCard = new Map<string, T[]>()
-  for (const row of rows) {
-    const cardId = typeof row.card_id === 'string' ? row.card_id : ''
-    if (!cardId) continue
-    const list = byCard.get(cardId)
-    if (list) {
-      list.push(row)
-    } else {
-      byCard.set(cardId, [row])
-    }
-  }
-
+  const preprocessed = preprocessRevlogsForFsrs6(rows)
   const result = new Map<string, T[]>()
-  for (const [cardId, cardRows] of byCard.entries()) {
-    const sorted = [...cardRows].sort(compareRevlogRowsChronologically)
-    let reviews: T[] = []
-    for (const row of sorted) {
-      if (isManualResetRevlogRow(row)) {
-        reviews = []
-        continue
-      }
-      if (!isValidRatedRevlogRow(row)) {
-        continue
-      }
-      reviews.push(row)
-    }
-    if (reviews.length > 0) {
-      result.set(cardId, reviews)
-    }
+  for (const [cardId, entries] of preprocessed.byCard.entries()) {
+    result.set(
+      cardId,
+      entries.map((entry) => entry.row),
+    )
   }
-
   return result
 }
 

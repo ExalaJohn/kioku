@@ -8,10 +8,11 @@ import {
   applyEasyDaysPostPass,
   hydrateFsrsCard,
   parseStepsForTsFsrs,
+  STUDY_DAY_ROLLOVER_HOUR,
 } from './fsrs'
 import {
-  extractPostResetReviewsByCard,
   isManualResetRevlogRow,
+  preprocessRevlogsForFsrs6,
   type RevlogRowLike,
 } from './revlog'
 import { supabase } from './supabase'
@@ -469,7 +470,8 @@ export async function rescheduleReviewCardsForDecks(
 // FSRS-6 Optimize Suggester
 // ============================================================================
 
-export const FSRS_OPTIMIZE_MIN_REVIEWS = 100
+/** Anki's traditional minimum trainable long-term reviews before suggesting full optimization. */
+export const FSRS_OPTIMIZE_MIN_REVIEWS = 400
 export const FSRS_OPTIMIZE_STALE_DAYS = 30
 
 export interface PresetOptimizeSuggestion {
@@ -484,8 +486,13 @@ export interface PresetOptimizeSuggestion {
 }
 
 /**
- * Counts valid review logs (`rating` 1..4) per preset across all decks
- * assigned to that preset (decks with `preset_id === null` map to the Default preset).
+ * Counts FSRS-6 **trainable long-term reviews** per preset across all active
+ * (non-suspended) cards assigned to that preset (decks with `preset_id === null`
+ * map to the Default preset):
+ * - Uses the shared `preprocessRevlogsForFsrs6` pipeline (Manual Reset `rating = 0`
+ *   truncation + local 4:00 AM study-day rollover).
+ * - Counts ONLY post-reset reviews with `delta_t >= 1` study day (excluding Day-1
+ *   New taps and same-day `delta_t === 0` learning/relearning steps).
  */
 export async function fetchValidReviewCountsByPreset(
   userId: string,
@@ -508,7 +515,8 @@ export async function fetchValidReviewCountsByPreset(
     presetIdByDeckId.set(d.id, d.preset_id ?? defaultPresetId)
   }
 
-  // 1. Map each card_id -> effective preset_id (paginated)
+  // 1. Map each active (non-suspended) card_id -> effective preset_id (paginated),
+  //    matching the optimizer API's default scope.
   const presetIdByCardId = new Map<string, string>()
   let cardOffset = 0
   while (true) {
@@ -516,6 +524,7 @@ export async function fetchValidReviewCountsByPreset(
       .from('cards')
       .select('id, deck_id')
       .eq('user_id', userId)
+      .eq('suspended', false)
       .order('id', { ascending: true })
       .range(cardOffset, cardOffset + FETCH_PAGE_SIZE - 1)
 
@@ -541,8 +550,8 @@ export async function fetchValidReviewCountsByPreset(
     return countsByPreset
   }
 
-  // 2. Count valid post-reset revlog rows (rating 1..4 after each card's last
-  //    Manual Reset marker) per preset (paginated)
+  // 2. Collect revlog rows for active cards and run the shared FSRS-6 preprocessor
+  //    (Manual Reset truncation + local 4:00 AM study-day delta_t >= 1 counting).
   const relevantRevlogs: Array<{
     id: string
     card_id: string
@@ -590,13 +599,16 @@ export async function fetchValidReviewCountsByPreset(
     revOffset += FETCH_PAGE_SIZE
   }
 
-  const postResetByCard = extractPostResetReviewsByCard(relevantRevlogs)
-  for (const [cardId, postResetReviews] of postResetByCard.entries()) {
+  const preprocessed = preprocessRevlogsForFsrs6(relevantRevlogs, {
+    rolloverHour: STUDY_DAY_ROLLOVER_HOUR,
+  })
+  for (const [cardId, trainableCount] of preprocessed.trainableCountByCard.entries()) {
+    if (trainableCount <= 0) continue
     const presetId = presetIdByCardId.get(cardId)
     if (!presetId) continue
     countsByPreset.set(
       presetId,
-      (countsByPreset.get(presetId) ?? 0) + postResetReviews.length,
+      (countsByPreset.get(presetId) ?? 0) + trainableCount,
     )
   }
 
@@ -606,10 +618,10 @@ export async function fetchValidReviewCountsByPreset(
 /**
  * Evaluates whether a preset is ready for FSRS-6 optimization:
  * - Not snoozed (`fsrs_optimize_dismissed_until` is null or in the past), AND
- * - Never optimized (`fsrs_params` null/empty): `totalReviews >= 100`
+ * - Never optimized (`fsrs_params` null/empty): `totalReviews >= 400` trainable long-term reviews
  * - Already optimized (21 weights):
- *   - `totalReviews >= Math.max((lastReviews ?? 100) * 2, (lastReviews ?? 0) + 100)` (doubling milestone), OR
- *   - `daysSinceLastOptimized >= 30 && newReviewsSinceLast >= 100`.
+ *   - `totalReviews >= Math.max((lastReviews ?? 400) * 2, (lastReviews ?? 0) + 400)` (doubling milestone), OR
+ *   - `daysSinceLastOptimized >= 30 && newReviewsSinceLast >= 400`.
  */
 export function evaluatePresetOptimizeStatus(
   preset: Pick<

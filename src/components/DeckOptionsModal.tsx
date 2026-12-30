@@ -703,14 +703,13 @@ export function DeckOptionsModal({
         presetId: selectedPreset.id,
         reviewCount: result.reviewCount,
       }
-      setReviewCountsByPreset((prev) => {
-        const next = new Map(prev)
-        next.set(
-          selectedPreset.id,
-          Math.max(prev.get(selectedPreset.id) ?? 0, result.reviewCount),
-        )
-        return next
-      })
+      if (!values.fsrs_search_filter.trim()) {
+        setReviewCountsByPreset((prev) => {
+          const next = new Map(prev)
+          next.set(selectedPreset.id, result.reviewCount)
+          return next
+        })
+      }
       setCurrentOptimizeFeedback({
         kind: 'ok',
         presetId: selectedPreset.id,
@@ -801,14 +800,13 @@ export function DeckOptionsModal({
             },
           )
 
-          setReviewCountsByPreset((prev) => {
-            const next = new Map(prev)
-            next.set(
-              preset.id,
-              Math.max(prev.get(preset.id) ?? 0, result.reviewCount),
-            )
-            return next
-          })
+          if (!preset.fsrs_search_filter.trim()) {
+            setReviewCountsByPreset((prev) => {
+              const next = new Map(prev)
+              next.set(preset.id, result.reviewCount)
+              return next
+            })
+          }
 
           updatedCount += 1
           previousOptimizedPresets.push({
@@ -2388,17 +2386,17 @@ export function DeckOptionsModal({
                       selectedPresetOptimizeStatus.eligible ? (
                         <p className="rounded-sm border border-accent/35 bg-accent/5 px-2.5 py-1.5 text-[11px] font-medium tabular-nums text-accent">
                           {selectedPresetOptimizeStatus.hasOptimizedWeights
-                            ? `Ready to optimize (${selectedPresetOptimizeStatus.newReviewsSinceLast.toLocaleString()} reviews since last run).`
-                            : `Ready to optimize (${selectedPresetOptimizeStatus.totalReviews.toLocaleString()} reviews logged).`}
+                            ? `Ready to optimize (${selectedPresetOptimizeStatus.newReviewsSinceLast.toLocaleString()} trainable reviews since last run).`
+                            : `Ready to optimize (${selectedPresetOptimizeStatus.totalReviews.toLocaleString()} trainable reviews).`}
                         </p>
                       ) : !selectedPresetOptimizeStatus.hasOptimizedWeights &&
                         selectedPresetOptimizeStatus.totalReviews <
                           FSRS_OPTIMIZE_MIN_REVIEWS ? (
                         <p className="text-[11px] tabular-nums text-text-muted">
                           {selectedPresetOptimizeStatus.totalReviews.toLocaleString()}{' '}
-                          / {FSRS_OPTIMIZE_MIN_REVIEWS} reviews logged — optimize
-                          becomes recommended at {FSRS_OPTIMIZE_MIN_REVIEWS}{' '}
-                          reviews.
+                          / {FSRS_OPTIMIZE_MIN_REVIEWS} trainable reviews —
+                          optimize becomes recommended at{' '}
+                          {FSRS_OPTIMIZE_MIN_REVIEWS} reviews.
                         </p>
                       ) : selectedPresetOptimizeStatus.hasOptimizedWeights &&
                         selectedPresetOptimizeStatus.daysSinceLastOptimized !==
@@ -2496,9 +2494,10 @@ export function DeckOptionsModal({
                                 {currentOptimizeFeedback.message}
                               </p>
                               <p className="mt-1 tabular-nums text-[11px] text-text-muted">
-                                Reviews found: {currentOptimizeFeedback.reviewCount}{' '}
+                                Trainable reviews:{' '}
+                                {currentOptimizeFeedback.reviewCount.toLocaleString()}{' '}
                                 · Training items:{' '}
-                                {currentOptimizeFeedback.itemCount}
+                                {currentOptimizeFeedback.itemCount.toLocaleString()}
                               </p>
                             </div>
                           )}
@@ -2531,7 +2530,8 @@ export function DeckOptionsModal({
                                 <span className="font-medium text-text">
                                   {currentOptimizeFeedback.reviewCount.toLocaleString()}
                                 </span>{' '}
-                                reviews ({currentOptimizeFeedback.itemCount.toLocaleString()}{' '}
+                                trainable reviews (
+                                {currentOptimizeFeedback.itemCount.toLocaleString()}{' '}
                                 training items)
                               </p>
 

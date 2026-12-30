@@ -7,6 +7,10 @@ import {
 } from '@open-spaced-repetition/binding'
 import { createClient } from '@supabase/supabase-js'
 import { FSRS6_DEFAULT_WEIGHTS } from 'ts-fsrs/models/fsrs-6'
+import {
+  extractSubMsNanos,
+  preprocessRevlogsForFsrs6,
+} from '../../src/lib/fsrsRevlogCore.ts'
 
 export const maxDuration = 60
 
@@ -87,61 +91,6 @@ interface RevlogRow {
   review_type?: string | null
   fsrs_log: Record<string, unknown> | null
   reviewed_at: string
-}
-
-function isManualResetRevlogRow(row: {
-  rating?: number | null
-  review_type?: string | null
-  fsrs_log?: Record<string, unknown> | null
-}): boolean {
-  if (row.rating === 0) return true
-  if (
-    typeof row.review_type === 'string' &&
-    row.review_type.toLowerCase() === 'manual'
-  ) {
-    return true
-  }
-  const fsrsLog =
-    typeof row.fsrs_log === 'object' &&
-    row.fsrs_log !== null &&
-    !Array.isArray(row.fsrs_log)
-      ? row.fsrs_log
-      : null
-  if (fsrsLog) {
-    if (fsrsLog.manual_reset === true) return true
-    if (
-      typeof fsrsLog.type === 'string' &&
-      fsrsLog.type.toLowerCase() === 'manual'
-    ) {
-      return true
-    }
-    if (fsrsLog.rating === 0) return true
-  }
-  return false
-}
-
-function extractSubMsNanos(iso: string): number {
-  const match = /\.(\d+)/.exec(iso)
-  if (!match) return 0
-  const frac = match[1].padEnd(9, '0').slice(3, 9)
-  const parsed = Number.parseInt(frac, 10)
-  return Number.isFinite(parsed) ? parsed : 0
-}
-
-function compareRevlogRowsChronologically(
-  a: Pick<RevlogRow, 'id' | 'reviewed_at'>,
-  b: Pick<RevlogRow, 'id' | 'reviewed_at'>,
-): number {
-  const aMs = Date.parse(a.reviewed_at)
-  const bMs = Date.parse(b.reviewed_at)
-  const safeAMs = Number.isFinite(aMs) ? aMs : 0
-  const safeBMs = Number.isFinite(bMs) ? bMs : 0
-  if (safeAMs !== safeBMs) return safeAMs - safeBMs
-
-  const subDiff = extractSubMsNanos(a.reviewed_at) - extractSubMsNanos(b.reviewed_at)
-  if (subDiff !== 0) return subDiff
-
-  return a.id.localeCompare(b.id)
 }
 
 function jsonResponse(body: unknown, status = 200): Response {
@@ -674,22 +623,26 @@ export async function POST(request: Request): Promise<Response> {
       revlogOffset += PAGE_SIZE
     }
 
-    // 6. Convert revlog history to FSRS-6 training items via binding CSV converter.
-    //    Anki parity: sort each card's revlog rows chronologically, discard all
-    //    earlier reviews whenever a Manual Reset marker is encountered so the
-    //    first post-reset review starts fresh with delta_t = 0, and never emit
-    //    Manual Reset markers (rating = 0) as FSRSReview items.
-    const revlogsByCard = new Map<string, RevlogRow[]>()
-    for (const row of revlogs) {
-      if (!row.card_id) continue
-      const existing = revlogsByCard.get(row.card_id)
-      if (existing) {
-        existing.push(row)
-      } else {
-        revlogsByCard.set(row.card_id, [row])
+    // 6. Preprocess revlog history with the shared FSRS-6 pipeline:
+    //    - Chronological sort + Manual Reset (rating = 0) truncation per card
+    //    - Compute study-day delta_t in the user's timezone using rolloverHour
+    //    - Keep delta_t === 0 same-day steps in CSV for FSRS-6 short-term weights (w17-w19)
+    //    - Report & threshold `reviewCount` on trainable long-term reviews (`delta_t >= 1`)
+    const preprocessed = (() => {
+      try {
+        return preprocessRevlogsForFsrs6(revlogs, {
+          timezone,
+          rolloverHour: nextDayStartsAt,
+        })
+      } catch {
+        return preprocessRevlogsForFsrs6(revlogs, {
+          timezone: fallbackTimezone,
+          rolloverHour: nextDayStartsAt,
+        })
       }
-    }
+    })()
 
+    const trainableReviewCount = preprocessed.trainableReviewCount
     const normalizedReviews: Array<{
       id: string
       cardId: string
@@ -699,41 +652,21 @@ export async function POST(request: Request): Promise<Response> {
       fsrsLog: Record<string, unknown> | null
     }> = []
 
-    for (const cardRows of revlogsByCard.values()) {
-      const sortedCardRows = [...cardRows].sort(compareRevlogRowsChronologically)
-      let cardReviews: typeof normalizedReviews = []
-
-      for (const row of sortedCardRows) {
-        if (isManualResetRevlogRow(row)) {
-          cardReviews = []
-          continue
-        }
-
-        const rating = Number(row.rating)
-        if (!Number.isInteger(rating) || rating < 1 || rating > 4) continue
-
-        const timestampMs = Date.parse(row.reviewed_at)
-        if (!Number.isFinite(timestampMs)) continue
-
+    for (const cardEntries of preprocessed.byCard.values()) {
+      for (const entry of cardEntries) {
+        const rawLog = entry.row.fsrs_log
         const fsrsLog =
-          typeof row.fsrs_log === 'object' &&
-          row.fsrs_log !== null &&
-          !Array.isArray(row.fsrs_log)
-            ? row.fsrs_log
+          typeof rawLog === 'object' && rawLog !== null && !Array.isArray(rawLog)
+            ? rawLog
             : null
-
-        cardReviews.push({
-          id: row.id,
-          cardId: row.card_id,
-          timestampMs: Math.round(timestampMs),
-          reviewedAt: row.reviewed_at,
-          rating,
+        normalizedReviews.push({
+          id: entry.id,
+          cardId: entry.cardId,
+          timestampMs: entry.timestampMs,
+          reviewedAt: entry.reviewedAt,
+          rating: entry.rating,
           fsrsLog,
         })
-      }
-
-      for (const entry of cardReviews) {
-        normalizedReviews.push(entry)
       }
     }
 
@@ -749,7 +682,6 @@ export async function POST(request: Request): Promise<Response> {
       'card_id,review_time,review_rating,review_state,review_duration',
     ]
     const seenCardIds = new Set<string>()
-    const validReviewCount = normalizedReviews.length
 
     for (const entry of normalizedReviews) {
       const isFirstForCard = !seenCardIds.has(entry.cardId)
@@ -767,12 +699,12 @@ export async function POST(request: Request): Promise<Response> {
       )
     }
 
-    if (validReviewCount < MIN_TRAINING_ITEMS) {
+    if (trainableReviewCount < MIN_TRAINING_ITEMS) {
       const insufficientResponse: OptimizeApiResponse = {
         status: 'insufficient_data',
-        reviewCount: validReviewCount,
+        reviewCount: trainableReviewCount,
         itemCount: 0,
-        message: `Found ${validReviewCount} valid ${validReviewCount === 1 ? 'review' : 'reviews'}. At least ${MIN_TRAINING_ITEMS} training items are required to optimize FSRS-6 parameters.`,
+        message: `Found ${trainableReviewCount} trainable ${trainableReviewCount === 1 ? 'review' : 'reviews'}. At least ${MIN_TRAINING_ITEMS} trainable reviews are required to optimize FSRS-6 parameters.`,
       }
       return jsonResponse(insufficientResponse, 200)
     }
@@ -803,9 +735,9 @@ export async function POST(request: Request): Promise<Response> {
     if (items.length < MIN_TRAINING_ITEMS) {
       const insufficientResponse: OptimizeApiResponse = {
         status: 'insufficient_data',
-        reviewCount: validReviewCount,
+        reviewCount: trainableReviewCount,
         itemCount: items.length,
-        message: `Found ${validReviewCount} reviews (${items.length} training items). At least ${MIN_TRAINING_ITEMS} training items are required to optimize FSRS-6 parameters.`,
+        message: `Found ${trainableReviewCount} trainable ${trainableReviewCount === 1 ? 'review' : 'reviews'} (${items.length} training items). At least ${MIN_TRAINING_ITEMS} training items are required to optimize FSRS-6 parameters.`,
       }
       return jsonResponse(insufficientResponse, 200)
     }
@@ -827,9 +759,9 @@ export async function POST(request: Request): Promise<Response> {
       if (/insufficient|not enough|too few|empty/i.test(message)) {
         const insufficientResponse: OptimizeApiResponse = {
           status: 'insufficient_data',
-          reviewCount: validReviewCount,
+          reviewCount: trainableReviewCount,
           itemCount: items.length,
-          message: `Not enough review history to optimize (${validReviewCount} reviews, ${items.length} training items).`,
+          message: `Not enough review history to optimize (${trainableReviewCount} trainable reviews, ${items.length} training items).`,
         }
         return jsonResponse(insufficientResponse, 200)
       }
@@ -887,7 +819,7 @@ export async function POST(request: Request): Promise<Response> {
     const okResponse: OptimizeApiResponse = {
       status: 'ok',
       parameters,
-      reviewCount: validReviewCount,
+      reviewCount: trainableReviewCount,
       itemCount: items.length,
       health,
     }
