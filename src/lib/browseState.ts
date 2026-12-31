@@ -8,6 +8,7 @@ export type BrowseStatusChip =
   | 'due'
   | 'suspended'
   | 'buried'
+  | 'duplicates'
 
 export type BrowseSortMode =
   | 'added-asc'
@@ -24,6 +25,7 @@ export interface PersistedBrowseViewState {
   filterFlag: BrowseFlagFilter
   statusChip: BrowseStatusChip
   sortMode: BrowseSortMode
+  sortExplicit?: boolean
   searchQuery: string
   scrollY: number
 }
@@ -36,6 +38,7 @@ const VALID_STATUS_CHIPS = new Set<BrowseStatusChip>([
   'due',
   'suspended',
   'buried',
+  'duplicates',
 ])
 
 const VALID_SORT_MODES = new Set<BrowseSortMode>([
@@ -59,6 +62,7 @@ export function createDefaultBrowseViewState(
     filterFlag: 'all',
     statusChip: 'all',
     sortMode: 'added-asc',
+    sortExplicit: false,
     searchQuery: '',
     scrollY: 0,
   }
@@ -108,6 +112,7 @@ export function readPersistedBrowseViewState(
       VALID_SORT_MODES.has(rec.sortMode as BrowseSortMode)
         ? (rec.sortMode as BrowseSortMode)
         : 'added-asc'
+    const sortExplicit = rec.sortExplicit === true
     const searchQuery = typeof rec.searchQuery === 'string' ? rec.searchQuery : ''
     const scrollY =
       typeof rec.scrollY === 'number' &&
@@ -122,6 +127,7 @@ export function readPersistedBrowseViewState(
       filterFlag,
       statusChip,
       sortMode,
+      sortExplicit,
       searchQuery,
       scrollY,
     }

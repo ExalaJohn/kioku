@@ -25,7 +25,8 @@ import {
   bulkSetCardsFlag,
   bulkSetCardsSuspended,
   deleteCreatedNoteForUndo,
-  duplicateNoteFromCard,
+  duplicateNotesFromCards,
+  fetchAllNotesForDuplicateDetection,
   fetchBrowseCards,
   redoCardsReset,
   redoNoteEditSnapshot,
@@ -48,6 +49,10 @@ import {
   getHierarchicalDeckOptions,
 } from '../lib/deckTree'
 import { deleteNotes } from '../lib/deleteService'
+import {
+  detectDuplicateNotes,
+  type DuplicateNoteInput,
+} from '../lib/duplicates'
 import { formatFriendlyError } from '../lib/errors'
 import {
   ACTIVE_CARD_FLAGS,
@@ -117,6 +122,7 @@ type BrowseSearchStateOp =
   | 'suspended'
   | 'buried'
   | 'flagged'
+  | 'dupe'
 
 interface ParsedBrowseSearch {
   includeStates: Set<BrowseSearchStateOp>
@@ -138,6 +144,7 @@ const STATUS_CHIP_DEFS: ReadonlyArray<{ id: BrowseStatusChip; label: string }> =
   { id: 'due', label: 'Due now' },
   { id: 'suspended', label: 'Suspended' },
   { id: 'buried', label: 'Buried' },
+  { id: 'duplicates', label: 'Duplicates' },
 ]
 
 function tokenizeBrowseQuery(raw: string): string[] {
@@ -194,7 +201,11 @@ function parseBrowseSearchQuery(raw: string): ParsedBrowseSearch {
 
       if (key === 'is' && val) {
         const normalizedState =
-          val === 'learning' || val === 'relearning' ? 'learn' : val
+          val === 'learning' || val === 'relearning'
+            ? 'learn'
+            : val === 'duplicate' || val === 'duplicates'
+              ? 'dupe'
+              : val
         if (
           normalizedState === 'new' ||
           normalizedState === 'learn' ||
@@ -202,7 +213,8 @@ function parseBrowseSearchQuery(raw: string): ParsedBrowseSearch {
           normalizedState === 'due' ||
           normalizedState === 'suspended' ||
           normalizedState === 'buried' ||
-          normalizedState === 'flagged'
+          normalizedState === 'flagged' ||
+          normalizedState === 'dupe'
         ) {
           if (negated) parsed.excludeStates.add(normalizedState)
           else parsed.includeStates.add(normalizedState)
@@ -456,6 +468,9 @@ export function BrowsePage({
     initialView.statusChip,
   )
   const [sortMode, setSortMode] = useState<BrowseSortMode>(initialView.sortMode)
+  const [sortExplicit, setSortExplicit] = useState<boolean>(
+    initialView.sortExplicit ?? false,
+  )
   const [searchQuery, setSearchQuery] = useState<string>(
     initialView.searchQuery,
   )
@@ -464,6 +479,7 @@ export function BrowsePage({
   const [loadedState, setLoadedState] = useState<{
     deckScope: string
     cards: CardWithNote[]
+    allNotes: DuplicateNoteInput[]
     loadedAtMs: number
     error: string | null
   } | null>(null)
@@ -474,7 +490,7 @@ export function BrowsePage({
   const [selectMode, setSelectMode] = useState(false)
 
   const [busy, setBusy] = useState(false)
-  const [duplicatingCardId, setDuplicatingCardId] = useState<string | null>(null)
+  const [duplicatingNotes, setDuplicatingNotes] = useState(false)
   const [actionError, setActionError] = useState<string | null>(null)
   const [editingCard, setEditingCard] = useState<CardWithNote | null>(null)
   const [showDeleteModal, setShowDeleteModal] = useState(false)
@@ -528,6 +544,13 @@ export function BrowsePage({
         : [],
     [loadedState, effectiveFilterDeckId],
   )
+  const allNotes = useMemo(
+    () =>
+      loadedState && loadedState.deckScope === effectiveFilterDeckId
+        ? loadedState.allNotes
+        : [],
+    [loadedState, effectiveFilterDeckId],
+  )
   const loadedAtMs =
     loadedState && loadedState.deckScope === effectiveFilterDeckId
       ? loadedState.loadedAtMs
@@ -552,6 +575,7 @@ export function BrowsePage({
         filterFlag,
         statusChip,
         sortMode,
+        sortExplicit,
         searchQuery,
         scrollY: nextScroll,
       })
@@ -563,6 +587,7 @@ export function BrowsePage({
       filterFlag,
       statusChip,
       sortMode,
+      sortExplicit,
       searchQuery,
     ],
   )
@@ -624,12 +649,16 @@ export function BrowsePage({
   useEffect(() => {
     let cancelled = false
 
-    fetchBrowseCards(userId, effectiveFilterDeckId, decks, noteTypes)
-      .then((cards) => {
+    Promise.all([
+      fetchBrowseCards(userId, effectiveFilterDeckId, decks, noteTypes),
+      fetchAllNotesForDuplicateDetection(userId),
+    ])
+      .then(([cards, notesForDuplicates]) => {
         if (!cancelled) {
           setLoadedState({
             deckScope: effectiveFilterDeckId,
             cards,
+            allNotes: notesForDuplicates,
             loadedAtMs: Date.now(),
             error: null,
           })
@@ -640,6 +669,8 @@ export function BrowsePage({
           setLoadedState((prev) => ({
             deckScope: effectiveFilterDeckId,
             cards: prev?.deckScope === effectiveFilterDeckId ? prev.cards : [],
+            allNotes:
+              prev?.deckScope === effectiveFilterDeckId ? prev.allNotes : [],
             loadedAtMs: Date.now(),
             error: formatFriendlyError(err, 'Unable to load cards.'),
           }))
@@ -660,6 +691,11 @@ export function BrowsePage({
     }
   }, [])
 
+  const duplicateInfo = useMemo(
+    () => detectDuplicateNotes(allNotes, noteTypes),
+    [allNotes, noteTypes],
+  )
+
   const cardDisplayList = useMemo(() => {
     const nowDate = new Date(effectiveNowMs)
     return allCards.map((card) => {
@@ -678,6 +714,11 @@ export function BrowsePage({
       const isDueNow = isCardDueForBrowse(card, nowDate)
       const noteCreatedIso = card.note.created_at || card.created_at
       const noteCreatedMs = parseTimestampMs(noteCreatedIso)
+      const isDuplicate = duplicateInfo.duplicateNoteIds.has(card.note_id)
+      const duplicateGroupKey =
+        duplicateInfo.groupKeyByNoteId.get(card.note_id) ?? ''
+      const duplicateNormalizedFirstField =
+        duplicateInfo.normalizedFirstFieldByNoteId.get(card.note_id) ?? ''
 
       return {
         card,
@@ -687,35 +728,16 @@ export function BrowsePage({
         secondaryText,
         isBuried,
         isDueNow,
+        isDuplicate,
+        duplicateGroupKey,
+        duplicateNormalizedFirstField,
         dueMs,
         noteCreatedIso,
         noteCreatedMs,
         scheduleBadge,
       }
     })
-  }, [allCards, effectiveNowMs])
-
-  const statusChipCounts = useMemo<Record<BrowseStatusChip, number>>(() => {
-    const counts: Record<BrowseStatusChip, number> = {
-      all: cardDisplayList.length,
-      new: 0,
-      learning: 0,
-      review: 0,
-      due: 0,
-      suspended: 0,
-      buried: 0,
-    }
-    for (const entry of cardDisplayList) {
-      const kind = entry.scheduleBadge.stateKind
-      if (kind === 'new') counts.new += 1
-      else if (kind === 'learning' || kind === 'relearning') counts.learning += 1
-      else if (kind === 'review') counts.review += 1
-      if (entry.isDueNow) counts.due += 1
-      if (entry.card.suspended) counts.suspended += 1
-      if (entry.isBuried) counts.buried += 1
-    }
-    return counts
-  }, [cardDisplayList])
+  }, [allCards, effectiveNowMs, duplicateInfo])
 
   const deckNoteTypeOptions = useMemo(() => {
     const map = new Map<string, { id: string; name: string; count: number }>()
@@ -749,7 +771,13 @@ export function BrowsePage({
     [cardDisplayList],
   )
 
-  const visibleEntries = useMemo(() => {
+  const isDuplicateGroupingActive =
+    (statusChip === 'duplicates' || parsedSearch.includeStates.has('dupe')) &&
+    !sortExplicit
+
+  // Apply Note Type, Flag, and Search filters first so all status chip counts
+  // (including Duplicates) consistently reflect active non-status filters.
+  const entriesMatchingNonStatusFilters = useMemo(() => {
     const matchesStateOp = (
       entry: (typeof cardDisplayList)[number],
       op: BrowseSearchStateOp,
@@ -772,35 +800,13 @@ export function BrowsePage({
           return entry.isBuried
         case 'flagged':
           return entry.card.flag > 0
+        case 'dupe':
+          return entry.isDuplicate
       }
     }
 
-    const filtered = cardDisplayList.filter((entry) => {
-      // 1. Quick filter chip
-      if (statusChip === 'new' && entry.scheduleBadge.stateKind !== 'new') {
-        return false
-      }
-      if (
-        statusChip === 'learning' &&
-        entry.scheduleBadge.stateKind !== 'learning' &&
-        entry.scheduleBadge.stateKind !== 'relearning'
-      ) {
-        return false
-      }
-      if (statusChip === 'review' && entry.scheduleBadge.stateKind !== 'review') {
-        return false
-      }
-      if (statusChip === 'due' && !entry.isDueNow) {
-        return false
-      }
-      if (statusChip === 'suspended' && !entry.card.suspended) {
-        return false
-      }
-      if (statusChip === 'buried' && !entry.isBuried) {
-        return false
-      }
-
-      // 2. Note type & flag dropdowns
+    return cardDisplayList.filter((entry) => {
+      // 1. Note type & flag dropdowns
       if (
         effectiveFilterNoteTypeId !== 'all' &&
         entry.card.note.note_type_id !== effectiveFilterNoteTypeId
@@ -818,7 +824,7 @@ export function BrowsePage({
         return false
       }
 
-      // 3. Anki-style search operators (`is:*`, `-is:*`, `flag:*`, `-flag:*`, `note:*`, `-note:*`)
+      // 2. Anki-style search operators (`is:*`, `-is:*`, `flag:*`, `-flag:*`, `note:*`, `-note:*`)
       for (const op of parsedSearch.includeStates) {
         if (!matchesStateOp(entry, op)) return false
       }
@@ -868,7 +874,7 @@ export function BrowsePage({
         return false
       }
 
-      // 4. Plain text search terms (all terms must match)
+      // 3. Plain text search terms (all terms must match)
       if (parsedSearch.textTerms.length > 0) {
         const haystackPrimary = entry.primaryText.toLowerCase()
         const haystackSecondary = entry.secondaryText.toLowerCase()
@@ -893,10 +899,72 @@ export function BrowsePage({
 
       return true
     })
+  }, [
+    cardDisplayList,
+    effectiveFilterNoteTypeId,
+    filterFlag,
+    parsedSearch,
+  ])
 
-    // 5. Deterministic sorting:
-    //    Added (Oldest first): (note.created_at ?? card.created_at) ASC, card.ord ASC, card.id ASC
-    //    Added (Newest first): (note.created_at ?? card.created_at) DESC, card.ord ASC, card.id ASC
+  const statusChipCounts = useMemo<Record<BrowseStatusChip, number>>(() => {
+    const counts: Record<BrowseStatusChip, number> = {
+      all: entriesMatchingNonStatusFilters.length,
+      new: 0,
+      learning: 0,
+      review: 0,
+      due: 0,
+      suspended: 0,
+      buried: 0,
+      duplicates: 0,
+    }
+    for (const entry of entriesMatchingNonStatusFilters) {
+      const kind = entry.scheduleBadge.stateKind
+      if (kind === 'new') counts.new += 1
+      else if (kind === 'learning' || kind === 'relearning') counts.learning += 1
+      else if (kind === 'review') counts.review += 1
+      if (entry.isDueNow) counts.due += 1
+      if (entry.card.suspended) counts.suspended += 1
+      if (entry.isBuried) counts.buried += 1
+      if (entry.isDuplicate) counts.duplicates += 1
+    }
+    return counts
+  }, [entriesMatchingNonStatusFilters])
+
+  const visibleEntries = useMemo(() => {
+    const filtered = entriesMatchingNonStatusFilters.filter((entry) => {
+      if (statusChip === 'new' && entry.scheduleBadge.stateKind !== 'new') {
+        return false
+      }
+      if (
+        statusChip === 'learning' &&
+        entry.scheduleBadge.stateKind !== 'learning' &&
+        entry.scheduleBadge.stateKind !== 'relearning'
+      ) {
+        return false
+      }
+      if (statusChip === 'review' && entry.scheduleBadge.stateKind !== 'review') {
+        return false
+      }
+      if (statusChip === 'due' && !entry.isDueNow) {
+        return false
+      }
+      if (statusChip === 'suspended' && !entry.card.suspended) {
+        return false
+      }
+      if (statusChip === 'buried' && !entry.isBuried) {
+        return false
+      }
+      if (statusChip === 'duplicates' && !entry.isDuplicate) {
+        return false
+      }
+      return true
+    })
+
+    // Deterministic sorting:
+    //   Duplicates active (unless user explicitly overrode sort):
+    //     note_type_id -> normalized first field -> note created ASC -> card.ord ASC -> card.id ASC
+    //   Added (Oldest first): (note.created_at ?? card.created_at) ASC, card.ord ASC, card.id ASC
+    //   Added (Newest first): (note.created_at ?? card.created_at) DESC, card.ord ASC, card.id ASC
     const compareCreatedAsc = (
       a: (typeof cardDisplayList)[number],
       b: (typeof cardDisplayList)[number],
@@ -913,6 +981,23 @@ export function BrowsePage({
 
     const sorted = [...filtered]
     sorted.sort((a, b) => {
+      if (isDuplicateGroupingActive) {
+        const ntIdCmp = a.card.note.note_type_id.localeCompare(
+          b.card.note.note_type_id,
+        )
+        if (ntIdCmp !== 0) return ntIdCmp
+        if (a.duplicateNormalizedFirstField !== b.duplicateNormalizedFirstField) {
+          const fieldCmp = a.duplicateNormalizedFirstField.localeCompare(
+            b.duplicateNormalizedFirstField,
+          )
+          if (fieldCmp !== 0) return fieldCmp
+          return a.duplicateNormalizedFirstField < b.duplicateNormalizedFirstField
+            ? -1
+            : 1
+        }
+        return compareCreatedAsc(a, b)
+      }
+
       if (sortMode === 'added-asc') {
         return compareCreatedAsc(a, b)
       }
@@ -974,11 +1059,9 @@ export function BrowsePage({
 
     return sorted
   }, [
-    cardDisplayList,
+    entriesMatchingNonStatusFilters,
     statusChip,
-    effectiveFilterNoteTypeId,
-    filterFlag,
-    parsedSearch,
+    isDuplicateGroupingActive,
     sortMode,
   ])
 
@@ -1033,12 +1116,14 @@ export function BrowsePage({
     setFilterNoteTypeId('all')
     setFilterFlag('all')
     setStatusChip('all')
+    setSortExplicit(false)
     setSearchQuery('')
     clearSelection()
     scrollYRef.current = 0
     writePersistedBrowseViewState(userId, {
       ...createDefaultBrowseViewState('all'),
       sortMode,
+      sortExplicit: false,
     })
   }, [clearSelection, userId, sortMode])
 
@@ -1133,6 +1218,14 @@ export function BrowsePage({
                   },
                 }
               : c,
+          ),
+          allNotes: prev.allNotes.map((n) =>
+            n.id === noteId
+              ? {
+                  ...n,
+                  fields,
+                }
+              : n,
           ),
         }
       })
@@ -1754,40 +1847,52 @@ export function BrowsePage({
     }
   }
 
-  async function handleDuplicateNote(card: CardWithNote) {
-    if (busy || duplicatingCardId) return
-    const noteType = noteTypes.find((nt) => nt.id === card.note.note_type_id)
-    if (!noteType) {
-      setActionError('Unable to find the Note Type for this card.')
-      return
-    }
+  async function handleBulkDuplicateNotes() {
+    if (selectedCount === 0 || busy || duplicatingNotes) return
     setActionError(null)
-    setDuplicatingCardId(card.id)
+    setDuplicatingNotes(true)
     try {
-      const res = await duplicateNoteFromCard(userId, card, noteType, decks)
+      const selectedCards = activeSelectedEntries.map((e) => e.card)
+      const res = await duplicateNotesFromCards(
+        userId,
+        selectedCards,
+        noteTypes,
+        decks,
+      )
+      if (res.duplicatedNoteCount === 0) {
+        setActionError('Unable to find the Note Type for the selected cards.')
+        return
+      }
       pushUndo({
-        label: 'Duplicate Note',
-        deckId: card.deck_id,
+        label:
+          res.duplicatedNoteCount === 1 ? 'Duplicate Note' : 'Duplicate Notes',
+        deckId: selectedCards[0]?.deck_id,
         undo: async () => {
-          await deleteCreatedNoteForUndo(userId, res.noteId)
+          for (const noteId of res.createdNoteIds) {
+            await deleteCreatedNoteForUndo(userId, noteId)
+          }
         },
         redo: async () => {
           await restoreDeletedNotesSnapshot(userId, res.createdSnapshot)
         },
       })
-      const cardWord = res.createdCount === 1 ? 'card' : 'cards'
+      const cardWord = res.createdCardCount === 1 ? 'card' : 'cards'
       const overrideSuffix =
         res.overriddenDeckNames.length > 0
           ? ` (override → ${res.overriddenDeckNames.join(', ')})`
           : ''
+      const noteLabel =
+        res.duplicatedNoteCount === 1
+          ? 'Duplicated note'
+          : `Duplicated ${res.duplicatedNoteCount} notes`
       await refreshAfterBulkChange(
-        `Duplicated note · ${res.createdCount} ${cardWord} created${overrideSuffix}`,
+        `${noteLabel} · ${res.createdCardCount} ${cardWord} created${overrideSuffix}`,
         { canUndo: true },
       )
     } catch (err: unknown) {
-      setActionError(formatFriendlyError(err, 'Unable to duplicate note.'))
+      setActionError(formatFriendlyError(err, 'Unable to duplicate selected notes.'))
     } finally {
-      setDuplicatingCardId(null)
+      setDuplicatingNotes(false)
     }
   }
 
@@ -1906,7 +2011,7 @@ export function BrowsePage({
             type="search"
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
-            placeholder="Search cards or filters (is:new, flag:red, tag:jlpt, note:Recall)…"
+            placeholder="Search cards or filters (is:new, is:dupe, flag:red, tag:jlpt, note:Recall)…"
             aria-label="Search cards"
             className="min-h-[44px] w-full rounded-md border border-border bg-bg px-3 text-sm text-text placeholder:text-text-muted/60 focus:border-accent focus:outline-none sm:min-h-[38px]"
           />
@@ -1927,7 +2032,12 @@ export function BrowsePage({
                   key={chip.id}
                   type="button"
                   aria-pressed={active}
-                  onClick={() => setStatusChip(chip.id)}
+                  onClick={() => {
+                    setStatusChip(chip.id)
+                    if (chip.id === 'duplicates') {
+                      setSortExplicit(false)
+                    }
+                  }}
                   className={`inline-flex min-h-[32px] items-center gap-1.5 rounded-sm border px-2.5 text-xs font-medium transition-colors sm:min-h-[28px] ${
                     active
                       ? 'border-accent/60 bg-accent/10 text-accent'
@@ -1989,10 +2099,18 @@ export function BrowsePage({
 
             <select
               aria-label="Sort cards"
-              value={sortMode}
-              onChange={(e) => setSortMode(e.target.value as BrowseSortMode)}
+              value={isDuplicateGroupingActive ? 'duplicates-group' : sortMode}
+              onChange={(e) => {
+                const next = e.target.value
+                if (next === 'duplicates-group') return
+                setSortMode(next as BrowseSortMode)
+                setSortExplicit(true)
+              }}
               className="min-h-[38px] flex-1 rounded-md border border-border bg-bg px-2.5 text-xs text-text focus:border-accent focus:outline-none sm:min-h-[32px] sm:flex-initial"
             >
+              {isDuplicateGroupingActive && (
+                <option value="duplicates-group">Duplicates (Grouped)</option>
+              )}
               <option value="added-asc">Added (Oldest first)</option>
               <option value="added-desc">Added (Newest first)</option>
               <option value="note-type">Note type (A–Z)</option>
@@ -2141,18 +2259,15 @@ export function BrowsePage({
               Reposition…
             </button>
 
-            {selectedCount === 1 && (
-              <button
-                type="button"
-                disabled={busy || duplicatingCardId !== null}
-                onClick={() =>
-                  void handleDuplicateNote(activeSelectedEntries[0].card)
-                }
-                className="min-h-[36px] rounded-md border border-border bg-bg px-2.5 text-xs font-medium text-text transition-colors hover:bg-surface-subtle disabled:opacity-50"
-              >
-                {duplicatingCardId ? 'Duplicating…' : 'Duplicate Note'}
-              </button>
-            )}
+            <button
+              type="button"
+              disabled={busy || duplicatingNotes}
+              title={`Duplicate ${selectedUniqueNoteIds.length} selected ${selectedUniqueNoteIds.length === 1 ? 'note' : 'notes'}`}
+              onClick={() => void handleBulkDuplicateNotes()}
+              className="min-h-[36px] rounded-md border border-border bg-bg px-2.5 text-xs font-medium text-text transition-colors hover:bg-surface-subtle disabled:opacity-50"
+            >
+              {duplicatingNotes ? 'Duplicating…' : 'Duplicate'}
+            </button>
 
             {decks.length > 0 && (
               <button
@@ -2385,19 +2500,7 @@ export function BrowsePage({
                       </div>
                     </div>
 
-                    <div className="flex shrink-0 items-center gap-1.5">
-                      <button
-                        type="button"
-                        disabled={duplicatingCardId === card.id || busy}
-                        onClick={(e) => {
-                          e.stopPropagation()
-                          void handleDuplicateNote(card)
-                        }}
-                        title="Duplicate this note into new cards"
-                        className="min-h-[38px] shrink-0 rounded-md border border-border bg-surface px-2.5 text-xs font-medium text-text-muted transition-colors hover:bg-surface-subtle hover:text-text disabled:opacity-45 sm:min-h-[32px]"
-                      >
-                        {duplicatingCardId === card.id ? '…' : 'Duplicate'}
-                      </button>
+                    <div className="flex shrink-0 items-center">
                       <button
                         type="button"
                         onClick={(e) => {

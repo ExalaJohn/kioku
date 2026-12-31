@@ -1231,7 +1231,7 @@ export async function updateNoteAndSyncCards(
 /**
  * Duplicates a note from Browse: copies note type, fields, and tags, and
  * generates fresh New cards — routing overridden Card Types to `deck_override_id`
- * and non-overridden cards to the clicked card's `deck_id`.
+ * and non-overridden cards to the source card's `deck_id`.
  */
 export async function duplicateNoteFromCard(
   userId: string,
@@ -1247,6 +1247,109 @@ export async function duplicateNoteFromCard(
     tags: [...sourceCard.note.tags],
     allDecks,
   })
+}
+
+export interface DuplicateNotesBatchResult {
+  duplicatedNoteCount: number
+  createdCardCount: number
+  overriddenDeckNames: string[]
+  createdNoteIds: string[]
+  createdSnapshot: DeletedNotesSnapshot
+}
+
+/**
+ * Duplicates one or more selected Browse cards, deduplicating by `note_id` so
+ * each selected note is cloned at most once. Runs sequentially so every newly
+ * generated card receives a distinct global `New #` position (`new_pos`).
+ */
+export async function duplicateNotesFromCards(
+  userId: string,
+  selectedCards: readonly CardWithNote[],
+  noteTypes: readonly NoteType[],
+  allDecks: readonly Pick<Deck, 'id' | 'name'>[],
+): Promise<DuplicateNotesBatchResult> {
+  const noteTypeById = new Map(noteTypes.map((nt) => [nt.id, nt]))
+  const uniqueCardsByNote: CardWithNote[] = []
+  const seenNoteIds = new Set<string>()
+
+  for (const card of selectedCards) {
+    if (!card.note_id || seenNoteIds.has(card.note_id)) continue
+    seenNoteIds.add(card.note_id)
+    uniqueCardsByNote.push(card)
+  }
+
+  const createdNoteIds: string[] = []
+  const combinedSnapshot: DeletedNotesSnapshot = {
+    notes: [],
+    cards: [],
+    revlog: [],
+  }
+  const overriddenNames = new Set<string>()
+  let createdCardCount = 0
+
+  for (const sourceCard of uniqueCardsByNote) {
+    const noteType = noteTypeById.get(sourceCard.note.note_type_id)
+    if (!noteType) continue
+    const res = await duplicateNoteFromCard(userId, sourceCard, noteType, allDecks)
+    createdNoteIds.push(res.noteId)
+    createdCardCount += res.createdCount
+    combinedSnapshot.notes.push(...res.createdSnapshot.notes)
+    combinedSnapshot.cards.push(...res.createdSnapshot.cards)
+    combinedSnapshot.revlog.push(...res.createdSnapshot.revlog)
+    for (const name of res.overriddenDeckNames) {
+      overriddenNames.add(name)
+    }
+  }
+
+  return {
+    duplicatedNoteCount: createdNoteIds.length,
+    createdCardCount,
+    overriddenDeckNames: Array.from(overriddenNames),
+    createdNoteIds,
+    createdSnapshot: combinedSnapshot,
+  }
+}
+
+/**
+ * Fetches lightweight note records (`id, note_type_id, fields`) across ALL decks
+ * for Anki-parity duplicate detection (`notes` has no `deck_id`).
+ */
+export async function fetchAllNotesForDuplicateDetection(
+  userId: string,
+): Promise<Array<{ id: string; note_type_id: string; fields: Record<string, string> }>> {
+  const results: Array<{
+    id: string
+    note_type_id: string
+    fields: Record<string, string>
+  }> = []
+  let offset = 0
+
+  while (true) {
+    const { data, error } = await supabase
+      .from('notes')
+      .select('id, note_type_id, fields')
+      .eq('user_id', userId)
+      .order('id', { ascending: true })
+      .range(offset, offset + PAGE_SIZE - 1)
+
+    if (error) {
+      throw new Error(error.message)
+    }
+
+    const batch = data ?? []
+    for (const row of batch) {
+      results.push({
+        id: String(row.id),
+        note_type_id: String(row.note_type_id),
+        fields: normalizeNoteFields(row.fields),
+      })
+    }
+
+    if (batch.length < PAGE_SIZE) break
+    offset += PAGE_SIZE
+  }
+
+  return results
 }
 
 export interface EmptyCardEntry {
