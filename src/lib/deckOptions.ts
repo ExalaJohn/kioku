@@ -11,6 +11,7 @@ import {
   type RevlogRowLike,
 } from './revlog.ts'
 import { supabase } from './supabase'
+import { withUndo, type UndoTx } from './undoEngine'
 import type {
   AutoAdvanceAnswerAction,
   AutoAdvanceConfig,
@@ -780,16 +781,16 @@ export async function createDeckPreset(
   userId: string,
   name: string,
   values: DeckPresetValues = DEFAULT_PRESET_VALUES,
+  tx?: UndoTx,
+  label = 'Create preset',
 ): Promise<DeckPreset> {
   const trimmed = name.trim()
   if (!trimmed) {
     throw new Error('Preset name cannot be empty.')
   }
 
-  const selectCols = getPresetSelectCols()
-  const { data, error } = await supabase
-    .from('deck_presets')
-    .insert({
+  const run = async (activeTx: UndoTx): Promise<DeckPreset> => {
+    const inserted = await activeTx.insert('deck_presets', {
       user_id: userId,
       name: trimmed,
       is_default: false,
@@ -797,51 +798,53 @@ export async function createDeckPreset(
       auto_advance: { ...values.auto_advance },
       easy_days: { ...values.easy_days },
     })
-    .select(selectCols)
-    .single()
-
-  if (error || !data) {
-    throw new Error(error?.message ?? 'Failed to create preset.')
+    const row = inserted[0]
+    if (!row) {
+      throw new Error('Failed to create preset.')
+    }
+    return normalizeDeckPreset(row)
   }
 
-  return normalizeDeckPreset(data as unknown as Record<string, unknown>)
+  if (tx) return run(tx)
+  return withUndo(label, userId, run)
 }
 
 export async function cloneDeckPreset(
   userId: string,
   source: DeckPreset,
   newName: string,
+  tx?: UndoTx,
 ): Promise<DeckPreset> {
-  return createDeckPreset(userId, newName, extractPresetValues(source))
+  return createDeckPreset(
+    userId,
+    newName,
+    extractPresetValues(source),
+    tx,
+    'Clone preset',
+  )
 }
 
 export async function renameDeckPreset(
   userId: string,
   presetId: string,
   newName: string,
+  tx?: UndoTx,
 ): Promise<DeckPreset> {
   const trimmed = newName.trim()
   if (!trimmed) {
     throw new Error('Preset name cannot be empty.')
   }
 
-  const selectCols = getPresetSelectCols()
-  const { data, error } = await supabase
-    .from('deck_presets')
-    .update({
+  const run = async (activeTx: UndoTx): Promise<DeckPreset> => {
+    const updated = await activeTx.updateById('deck_presets', presetId, {
       name: trimmed,
       updated_at: new Date().toISOString(),
     })
-    .eq('user_id', userId)
-    .eq('id', presetId)
-    .select(selectCols)
-    .single()
-
-  if (error || !data) {
-    throw new Error(error?.message ?? 'Failed to rename preset.')
+    return normalizeDeckPreset(updated)
   }
 
-  return normalizeDeckPreset(data as unknown as Record<string, unknown>)
+  if (tx) return run(tx)
+  return withUndo('Rename preset', userId, run)
 }
 
 export interface DeckPresetOptimizeTrackingPatch {
@@ -855,6 +858,8 @@ export async function updateDeckPreset(
   presetId: string,
   values: DeckPresetValues,
   trackingPatch?: DeckPresetOptimizeTrackingPatch,
+  tx?: UndoTx,
+  label = 'Update deck options',
 ): Promise<DeckPreset> {
   const basePayload = {
     ...values,
@@ -866,44 +871,27 @@ export async function updateDeckPreset(
   const canWriteTracking =
     Boolean(trackingPatch) && optimizeTrackingColsSupported !== false
 
-  const payloadWithTracking = canWriteTracking
+  const payload = canWriteTracking
     ? { ...basePayload, ...trackingPatch }
     : basePayload
 
-  let selectCols = getPresetSelectCols()
-  let { data, error } = await supabase
-    .from('deck_presets')
-    .update(payloadWithTracking)
-    .eq('user_id', userId)
-    .eq('id', presetId)
-    .select(selectCols)
-    .single()
-
-  if (error && isMissingOptimizeColumnError(error)) {
-    optimizeTrackingColsSupported = false
-    selectCols = DECK_PRESET_BASE_SELECT_COLS
-    const retry = await supabase
-      .from('deck_presets')
-      .update(basePayload)
-      .eq('user_id', userId)
-      .eq('id', presetId)
-      .select(selectCols)
-      .single()
-    data = retry.data
-    error = retry.error
-  } else if (!error && selectCols === DECK_PRESET_TRACKING_SELECT_COLS) {
-    optimizeTrackingColsSupported = true
+  const run = async (activeTx: UndoTx): Promise<DeckPreset> => {
+    const updated = await activeTx.updateById('deck_presets', presetId, payload)
+    const hasTrackingCols =
+      'fsrs_last_optimized_at' in updated ||
+      'fsrs_last_optimized_reviews' in updated ||
+      'fsrs_optimize_dismissed_until' in updated
+    if (hasTrackingCols) {
+      optimizeTrackingColsSupported = true
+    } else if (trackingPatch) {
+      optimizeTrackingColsSupported = false
+      writeLocalOptimizeTracking(presetId, trackingPatch)
+    }
+    return normalizeDeckPreset(updated)
   }
 
-  if (trackingPatch && optimizeTrackingColsSupported === false) {
-    writeLocalOptimizeTracking(presetId, trackingPatch)
-  }
-
-  if (error || !data) {
-    throw new Error(error?.message ?? 'Failed to update preset.')
-  }
-
-  return normalizeDeckPreset(data as unknown as Record<string, unknown>)
+  if (tx) return run(tx)
+  return withUndo(label, userId, run)
 }
 
 /**
@@ -926,27 +914,21 @@ export async function snoozePresetOptimizationReminder(
     return dismissedUntilIso
   }
 
-  const { error } = await supabase
-    .from('deck_presets')
-    .update({
+  await withUndo('Snooze optimization reminder', userId, async (tx) => {
+    const updated = await tx.updateById('deck_presets', presetId, {
       fsrs_optimize_dismissed_until: dismissedUntilIso,
       updated_at: new Date().toISOString(),
     })
-    .eq('user_id', userId)
-    .eq('id', presetId)
-
-  if (error) {
-    if (isMissingOptimizeColumnError(error)) {
+    if (!('fsrs_optimize_dismissed_until' in updated)) {
       optimizeTrackingColsSupported = false
       writeLocalOptimizeTracking(presetId, {
         fsrs_optimize_dismissed_until: dismissedUntilIso,
       })
-      return dismissedUntilIso
+    } else {
+      optimizeTrackingColsSupported = true
     }
-    throw new Error(error.message)
-  }
+  })
 
-  optimizeTrackingColsSupported = true
   return dismissedUntilIso
 }
 
@@ -956,6 +938,7 @@ export async function snoozePresetOptimizationReminder(
 export async function deleteDeckPreset(
   userId: string,
   presetId: string,
+  tx?: UndoTx,
 ): Promise<{ defaultPresetId: string; reassignedDecks: number }> {
   const { data: target, error: targetErr } = await supabase
     .from('deck_presets')
@@ -976,31 +959,35 @@ export async function deleteDeckPreset(
 
   const defaultPreset = await ensureDefaultDeckPreset(userId)
 
-  const { data: reassignedRows, error: reassignErr } = await supabase
+  const { data: affectedDecks, error: affectedErr } = await supabase
     .from('decks')
-    .update({ preset_id: defaultPreset.id })
+    .select('id')
     .eq('user_id', userId)
     .eq('preset_id', presetId)
-    .select('id')
 
-  if (reassignErr) {
-    throw new Error(reassignErr.message)
+  if (affectedErr) {
+    throw new Error(affectedErr.message)
   }
 
-  const { error: deleteErr } = await supabase
-    .from('deck_presets')
-    .delete()
-    .eq('user_id', userId)
-    .eq('id', presetId)
+  const affectedDeckIds = (affectedDecks ?? [])
+    .map((r) => String(r.id))
+    .filter(Boolean)
 
-  if (deleteErr) {
-    throw new Error(deleteErr.message)
+  const run = async (activeTx: UndoTx) => {
+    if (affectedDeckIds.length > 0) {
+      await activeTx.updateByIds('decks', affectedDeckIds, {
+        preset_id: defaultPreset.id,
+      })
+    }
+    await activeTx.deleteByIds('deck_presets', [presetId])
+    return {
+      defaultPresetId: defaultPreset.id,
+      reassignedDecks: affectedDeckIds.length,
+    }
   }
 
-  return {
-    defaultPresetId: defaultPreset.id,
-    reassignedDecks: (reassignedRows ?? []).length,
-  }
+  if (tx) return run(tx)
+  return withUndo('Delete preset', userId, run)
 }
 
 /**
@@ -1011,26 +998,24 @@ export async function applyPresetToSubdecks(
   targetDeck: Pick<Deck, 'id' | 'name'>,
   presetId: string,
   allDecks: readonly Pick<Deck, 'id' | 'name'>[],
+  tx?: UndoTx,
 ): Promise<{ updatedDecks: number }> {
   const subtreeIds = getSubtreeDeckIds(targetDeck, allDecks)
   if (subtreeIds.length === 0) {
     return { updatedDecks: 0 }
   }
 
-  const { data, error } = await supabase
-    .from('decks')
-    .update({ preset_id: presetId })
-    .eq('user_id', userId)
-    .in('id', subtreeIds)
-    .select('id')
-
-  if (error) {
-    throw new Error(error.message)
+  const run = async (activeTx: UndoTx) => {
+    const updated = await activeTx.updateByIds('decks', subtreeIds, {
+      preset_id: presetId,
+    })
+    return { updatedDecks: updated.length }
   }
 
-  return {
-    updatedDecks: (data ?? []).length,
-  }
+  if (tx) return run(tx)
+  return withUndo('Assign preset to subdecks', userId, run, {
+    meta: { deckId: targetDeck.id },
+  })
 }
 
 export async function fetchDeckDailyOverride(
@@ -1089,162 +1074,74 @@ export interface SaveDeckOptionsInput {
  */
 export async function saveDeckOptions(
   input: SaveDeckOptionsInput,
+  tx?: UndoTx,
 ): Promise<{ updatedPreset: DeckPreset; subdecksUpdated: number }> {
-  const updatedPreset = await updateDeckPreset(
-    input.userId,
-    input.presetId,
-    input.presetValues,
-    input.optimizeTrackingPatch,
-  )
+  const run = async (activeTx: UndoTx) => {
+    const updatedPreset = await updateDeckPreset(
+      input.userId,
+      input.presetId,
+      input.presetValues,
+      input.optimizeTrackingPatch,
+      activeTx,
+    )
 
-  const { error: deckErr } = await supabase
-    .from('decks')
-    .update({
+    await activeTx.updateById('decks', input.deck.id, {
       preset_id: input.presetId,
       new_limit_override: input.deckOverrides.new_limit_override,
       review_limit_override: input.deckOverrides.review_limit_override,
       desired_retention_override: input.deckOverrides.desired_retention_override,
     })
-    .eq('user_id', input.userId)
-    .eq('id', input.deck.id)
 
-  if (deckErr) {
-    throw new Error(deckErr.message)
-  }
+    const hasTodayOverride =
+      input.todayOverrides.new_limit !== null ||
+      input.todayOverrides.review_limit !== null
 
-  const hasTodayOverride =
-    input.todayOverrides.new_limit !== null ||
-    input.todayOverrides.review_limit !== null
+    const existingOverride = await fetchDeckDailyOverride(
+      input.userId,
+      input.deck.id,
+      input.todayOverrides.studyDate,
+    )
 
-  if (hasTodayOverride) {
-    const { error: dailyErr } = await supabase
-      .from('deck_daily_overrides')
-      .upsert(
-        {
+    if (hasTodayOverride) {
+      if (existingOverride) {
+        await activeTx.updateById('deck_daily_overrides', existingOverride.id, {
+          new_limit: input.todayOverrides.new_limit,
+          review_limit: input.todayOverrides.review_limit,
+          updated_at: new Date().toISOString(),
+        })
+      } else {
+        await activeTx.insert('deck_daily_overrides', {
           user_id: input.userId,
           deck_id: input.deck.id,
           study_date: input.todayOverrides.studyDate,
           new_limit: input.todayOverrides.new_limit,
           review_limit: input.todayOverrides.review_limit,
           updated_at: new Date().toISOString(),
-        },
-        { onConflict: 'deck_id,study_date' },
+        })
+      }
+    } else if (existingOverride) {
+      await activeTx.deleteByIds('deck_daily_overrides', [existingOverride.id])
+    }
+
+    let subdecksUpdated = 0
+    if (input.applyToAllSubdecks) {
+      const res = await applyPresetToSubdecks(
+        input.userId,
+        input.deck,
+        input.presetId,
+        input.allDecks,
+        activeTx,
       )
-    if (dailyErr) {
-      throw new Error(dailyErr.message)
+      subdecksUpdated = res.updatedDecks
     }
-  } else {
-    const { error: delErr } = await supabase
-      .from('deck_daily_overrides')
-      .delete()
-      .eq('user_id', input.userId)
-      .eq('deck_id', input.deck.id)
-      .eq('study_date', input.todayOverrides.studyDate)
-    if (delErr) {
-      throw new Error(delErr.message)
-    }
+
+    return { updatedPreset, subdecksUpdated }
   }
 
-  let subdecksUpdated = 0
-  if (input.applyToAllSubdecks) {
-    const res = await applyPresetToSubdecks(
-      input.userId,
-      input.deck,
-      input.presetId,
-      input.allDecks,
-    )
-    subdecksUpdated = res.updatedDecks
-  }
-
-  return { updatedPreset, subdecksUpdated }
-}
-
-export interface DeckOptionDeckStateSnapshot {
-  id: string
-  preset_id: string | null
-  new_limit_override: number | null
-  review_limit_override: number | null
-  desired_retention_override: number | null
-}
-
-export interface DeckOptionsUndoSnapshot {
-  editedPresetId: string
-  previousPresetValues: DeckPresetValues
-  previousOptimizeTracking: DeckPresetOptimizeTrackingPatch
-  deckId: string
-  previousDeckStates: DeckOptionDeckStateSnapshot[]
-  previousTodayOverride: {
-    studyDate: string
-    new_limit: number | null
-    review_limit: number | null
-  }
-}
-
-/**
- * Restores a Deck Options save snapshot: reverts the edited preset row
- * (including FSRS params & optimize tracking), restores affected deck rows
- * (`preset_id` and per-deck overrides), and restores the `Today only` daily override.
- */
-export async function restoreDeckOptionsSnapshot(
-  userId: string,
-  snapshot: DeckOptionsUndoSnapshot,
-): Promise<void> {
-  await updateDeckPreset(
-    userId,
-    snapshot.editedPresetId,
-    snapshot.previousPresetValues,
-    snapshot.previousOptimizeTracking,
-  )
-
-  for (const deckState of snapshot.previousDeckStates) {
-    const { error: deckErr } = await supabase
-      .from('decks')
-      .update({
-        preset_id: deckState.preset_id,
-        new_limit_override: deckState.new_limit_override,
-        review_limit_override: deckState.review_limit_override,
-        desired_retention_override: deckState.desired_retention_override,
-      })
-      .eq('user_id', userId)
-      .eq('id', deckState.id)
-
-    if (deckErr) {
-      throw new Error(deckErr.message)
-    }
-  }
-
-  const hasTodayOverride =
-    snapshot.previousTodayOverride.new_limit !== null ||
-    snapshot.previousTodayOverride.review_limit !== null
-
-  if (hasTodayOverride) {
-    const { error: dailyErr } = await supabase
-      .from('deck_daily_overrides')
-      .upsert(
-        {
-          user_id: userId,
-          deck_id: snapshot.deckId,
-          study_date: snapshot.previousTodayOverride.studyDate,
-          new_limit: snapshot.previousTodayOverride.new_limit,
-          review_limit: snapshot.previousTodayOverride.review_limit,
-          updated_at: new Date().toISOString(),
-        },
-        { onConflict: 'deck_id,study_date' },
-      )
-    if (dailyErr) {
-      throw new Error(dailyErr.message)
-    }
-  } else {
-    const { error: delErr } = await supabase
-      .from('deck_daily_overrides')
-      .delete()
-      .eq('user_id', userId)
-      .eq('deck_id', snapshot.deckId)
-      .eq('study_date', snapshot.previousTodayOverride.studyDate)
-    if (delErr) {
-      throw new Error(delErr.message)
-    }
-  }
+  if (tx) return run(tx)
+  return withUndo('Update deck options', input.userId, run, {
+    meta: { deckId: input.deck.id },
+  })
 }
 
 // ============================================================================

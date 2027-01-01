@@ -16,6 +16,7 @@ import {
   type RevlogRowLike,
 } from './revlog'
 import { supabase } from './supabase'
+import { UNDO_BATCH_SIZE, withUndo, type UndoTx } from './undoEngine'
 import type {
   Deck,
   DeckPreset,
@@ -26,7 +27,6 @@ import type {
 
 const MS_PER_DAY = 86_400_000
 const FETCH_PAGE_SIZE = 1000
-const UPDATE_BATCH_SIZE = 100
 const DECK_IN_BATCH_THRESHOLD = 150
 
 export interface FsrsOptimizeHealthMetrics {
@@ -285,6 +285,7 @@ export function detectSchedulingChanges(input: {
  */
 export async function rescheduleReviewCardsForDecks(
   input: RescheduleCardsInput,
+  tx?: UndoTx,
 ): Promise<RescheduleCardsResult> {
   if (input.affectedDecks.length === 0) {
     return { scannedReviewCards: 0, rescheduledCount: 0 }
@@ -307,7 +308,7 @@ export async function rescheduleReviewCardsForDecks(
   )
   const algorithm = new FSRS6Algorithm(weights, true, FSRS6_MODEL_BOUNDS)
 
-  const rawRowsToUpdate: Array<Record<string, unknown>> = []
+  const updatesToApply: Array<{ id: string; patch: Record<string, unknown> }> = []
   let scannedReviewCards = 0
   let offset = 0
   const nowIso = new Date().toISOString()
@@ -419,18 +420,22 @@ export async function rescheduleReviewCardsForDecks(
         continue
       }
 
-      rawRowsToUpdate.push({
-        ...row,
-        due: nextDueIso,
-        fsrs_state: adjustedCard,
-        updated_at: nowIso,
+      const cardId = typeof row.id === 'string' ? row.id : String(row.id ?? '')
+      if (!cardId) continue
+      updatesToApply.push({
+        id: cardId,
+        patch: {
+          due: nextDueIso,
+          fsrs_state: adjustedCard,
+          updated_at: nowIso,
+        },
       })
     }
 
     input.onProgress?.({
       phase: 'loading',
       processed: scannedReviewCards,
-      total: rawRowsToUpdate.length,
+      total: updatesToApply.length,
       rescheduled: 0,
     })
 
@@ -439,25 +444,28 @@ export async function rescheduleReviewCardsForDecks(
   }
 
   let rescheduledCount = 0
-  const totalToUpdate = rawRowsToUpdate.length
+  const totalToUpdate = updatesToApply.length
 
-  for (let i = 0; i < totalToUpdate; i += UPDATE_BATCH_SIZE) {
-    const chunk = rawRowsToUpdate.slice(i, i + UPDATE_BATCH_SIZE)
-    const { error } = await supabase
-      .from('cards')
-      .upsert(chunk, { onConflict: 'id' })
-
-    if (error) {
-      throw new Error(error.message)
+  const applyUpdates = async (activeTx: UndoTx) => {
+    for (let i = 0; i < totalToUpdate; i += UNDO_BATCH_SIZE) {
+      const chunk = updatesToApply.slice(i, i + UNDO_BATCH_SIZE)
+      await activeTx.updateMany('cards', chunk)
+      rescheduledCount += chunk.length
+      input.onProgress?.({
+        phase: 'updating',
+        processed: rescheduledCount,
+        total: totalToUpdate,
+        rescheduled: rescheduledCount,
+      })
     }
+  }
 
-    rescheduledCount += chunk.length
-    input.onProgress?.({
-      phase: 'updating',
-      processed: rescheduledCount,
-      total: totalToUpdate,
-      rescheduled: rescheduledCount,
-    })
+  if (totalToUpdate > 0) {
+    if (tx) {
+      await applyUpdates(tx)
+    } else {
+      await withUndo('Reschedule cards', input.userId, applyUpdates)
+    }
   }
 
   return {

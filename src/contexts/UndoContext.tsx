@@ -5,28 +5,22 @@ import {
   useEffect,
   useMemo,
   useRef,
-  useState,
+  useSyncExternalStore,
   type ReactNode,
 } from 'react'
 import { formatFriendlyError } from '../lib/errors'
+import {
+  clearUndoHistory,
+  getUndoHistorySnapshot,
+  performGlobalRedo,
+  performGlobalUndo,
+  setUndoHistoryCallbacks,
+  subscribeUndoHistory,
+  type UndoEntry,
+  type UndoHistoryEvent,
+} from '../lib/undoEngine'
 
-const MAX_HISTORY_ENTRIES = 25
-
-export interface UndoEntry {
-  id: string
-  label: string
-  timestamp: number
-  deckId?: string
-  cardId?: string
-  meta?: {
-    deckId?: string
-    cardId?: string
-  }
-  undo: () => Promise<void>
-  redo: () => Promise<void>
-}
-
-export type PushUndoInput = Omit<UndoEntry, 'id' | 'timestamp'>
+export type { UndoEntry, UndoHistoryEvent }
 
 /**
  * Optional local Undo interceptor (used by StudyScreen so Unflip runs before
@@ -41,7 +35,6 @@ export interface UndoRedoActions {
 }
 
 interface UndoContextValue {
-  pushUndo: (entry: PushUndoInput) => void
   performUndo: () => Promise<UndoEntry | null>
   performRedo: () => Promise<UndoEntry | null>
   clearUndo: () => void
@@ -53,6 +46,7 @@ interface UndoContextValue {
   isRedoing: boolean
   isBusy: boolean
   undoVersion: number
+  lastHistoryEvent: UndoHistoryEvent | null
   registerLocalUndoHandler: (handler: LocalUndoHandler | null) => void
 }
 
@@ -70,16 +64,6 @@ function isEditableOrCodeEditorTarget(target: EventTarget | null): boolean {
   return target instanceof HTMLElement && target.isContentEditable
 }
 
-function generateHistoryId(): string {
-  if (
-    typeof crypto !== 'undefined' &&
-    typeof crypto.randomUUID === 'function'
-  ) {
-    return crypto.randomUUID()
-  }
-  return `hist-${Date.now()}-${Math.random().toString(36).slice(2, 9)}`
-}
-
 interface UndoProviderProps {
   children: ReactNode
   onUndoSuccess?: (entry: UndoEntry, actions: UndoRedoActions) => void
@@ -95,24 +79,17 @@ export function UndoProvider({
   onUndoError,
   onRedoError,
 }: UndoProviderProps) {
-  const [undoStack, setUndoStack] = useState<UndoEntry[]>([])
-  const [redoStack, setRedoStack] = useState<UndoEntry[]>([])
-  const [isUndoing, setIsUndoing] = useState(false)
-  const [isRedoing, setIsRedoing] = useState(false)
-  const [undoVersion, setUndoVersion] = useState(0)
+  const snapshot = useSyncExternalStore(
+    subscribeUndoHistory,
+    getUndoHistorySnapshot,
+    getUndoHistorySnapshot,
+  )
 
-  const undoStackRef = useRef<UndoEntry[]>([])
-  const redoStackRef = useRef<UndoEntry[]>([])
-  const isBusyRef = useRef(false)
   const localUndoHandlerRef = useRef<LocalUndoHandler | null>(null)
   const onUndoSuccessRef = useRef(onUndoSuccess)
   const onRedoSuccessRef = useRef(onRedoSuccess)
   const onUndoErrorRef = useRef(onUndoError)
   const onRedoErrorRef = useRef(onRedoError)
-  const actionsRef = useRef<UndoRedoActions>({
-    performUndo: async () => null,
-    performRedo: async () => null,
-  })
 
   useEffect(() => {
     onUndoSuccessRef.current = onUndoSuccess
@@ -130,29 +107,9 @@ export function UndoProvider({
     onRedoErrorRef.current = onRedoError
   }, [onRedoError])
 
-  const pushUndo = useCallback((input: PushUndoInput) => {
-    const entry: UndoEntry = {
-      ...input,
-      id: generateHistoryId(),
-      timestamp: Date.now(),
-    }
-    const nextUndo = [...undoStackRef.current, entry].slice(-MAX_HISTORY_ENTRIES)
-    undoStackRef.current = nextUndo
-    setUndoStack(nextUndo)
-
-    // Standard undo/redo behavior: any new action clears the redo stack
-    if (redoStackRef.current.length > 0) {
-      redoStackRef.current = []
-      setRedoStack([])
-    }
-  }, [])
-
-  const clearUndo = useCallback(() => {
-    undoStackRef.current = []
-    redoStackRef.current = []
-    setUndoStack([])
-    setRedoStack([])
-  }, [])
+  const performUndo = useCallback(() => performGlobalUndo(), [])
+  const performRedo = useCallback(() => performGlobalRedo(), [])
+  const clearUndo = useCallback(() => clearUndoHistory(), [])
 
   const registerLocalUndoHandler = useCallback(
     (handler: LocalUndoHandler | null) => {
@@ -161,80 +118,29 @@ export function UndoProvider({
     [],
   )
 
-  const performUndo = useCallback(async (): Promise<UndoEntry | null> => {
-    if (isBusyRef.current) return null
-    const current = undoStackRef.current
-    if (current.length === 0) return null
-
-    const top = current[current.length - 1]
-    const remaining = current.slice(0, -1)
-    undoStackRef.current = remaining
-    setUndoStack(remaining)
-
-    isBusyRef.current = true
-    setIsUndoing(true)
-
-    try {
-      await top.undo()
-      const nextRedo = [...redoStackRef.current, top].slice(-MAX_HISTORY_ENTRIES)
-      redoStackRef.current = nextRedo
-      setRedoStack(nextRedo)
-      setUndoVersion((v) => v + 1)
-      onUndoSuccessRef.current?.(top, actionsRef.current)
-      return top
-    } catch (err: unknown) {
-      // Restore entry onto undoStack if DB restore failed
-      const restored = [...undoStackRef.current, top].slice(-MAX_HISTORY_ENTRIES)
-      undoStackRef.current = restored
-      setUndoStack(restored)
-      onUndoErrorRef.current?.(
-        formatFriendlyError(err, `Unable to undo ${top.label.toLowerCase()}.`),
-      )
-      return null
-    } finally {
-      isBusyRef.current = false
-      setIsUndoing(false)
-    }
-  }, [])
-
-  const performRedo = useCallback(async (): Promise<UndoEntry | null> => {
-    if (isBusyRef.current) return null
-    const current = redoStackRef.current
-    if (current.length === 0) return null
-
-    const top = current[current.length - 1]
-    const remaining = current.slice(0, -1)
-    redoStackRef.current = remaining
-    setRedoStack(remaining)
-
-    isBusyRef.current = true
-    setIsRedoing(true)
-
-    try {
-      await top.redo()
-      const nextUndo = [...undoStackRef.current, top].slice(-MAX_HISTORY_ENTRIES)
-      undoStackRef.current = nextUndo
-      setUndoStack(nextUndo)
-      setUndoVersion((v) => v + 1)
-      onRedoSuccessRef.current?.(top, actionsRef.current)
-      return top
-    } catch (err: unknown) {
-      // Restore entry onto redoStack if DB redo failed
-      const restored = [...redoStackRef.current, top].slice(-MAX_HISTORY_ENTRIES)
-      redoStackRef.current = restored
-      setRedoStack(restored)
-      onRedoErrorRef.current?.(
-        formatFriendlyError(err, `Unable to redo ${top.label.toLowerCase()}.`),
-      )
-      return null
-    } finally {
-      isBusyRef.current = false
-      setIsRedoing(false)
-    }
-  }, [])
-
   useEffect(() => {
-    actionsRef.current = { performUndo, performRedo }
+    const actions: UndoRedoActions = { performUndo, performRedo }
+    setUndoHistoryCallbacks({
+      onUndoSuccess: (entry) => {
+        onUndoSuccessRef.current?.(entry, actions)
+      },
+      onRedoSuccess: (entry) => {
+        onRedoSuccessRef.current?.(entry, actions)
+      },
+      onUndoError: (entry, err) => {
+        onUndoErrorRef.current?.(
+          formatFriendlyError(err, `Unable to undo ${entry.label.toLowerCase()}.`),
+        )
+      },
+      onRedoError: (entry, err) => {
+        onRedoErrorRef.current?.(
+          formatFriendlyError(err, `Unable to redo ${entry.label.toLowerCase()}.`),
+        )
+      },
+    })
+    return () => {
+      setUndoHistoryCallbacks({})
+    }
   }, [performUndo, performRedo])
 
   // Global keyboard shortcuts:
@@ -265,8 +171,10 @@ export function UndoProvider({
         return
       }
 
+      const current = getUndoHistorySnapshot()
+
       if (isRedoShortcut) {
-        if (redoStackRef.current.length === 0 || isBusyRef.current) return
+        if (!current.canRedo || current.isBusy) return
         event.preventDefault()
         void performRedo()
         return
@@ -276,18 +184,15 @@ export function UndoProvider({
       if (localHandler) {
         event.preventDefault()
         void Promise.resolve(localHandler()).then((handledLocally) => {
-          if (
-            !handledLocally &&
-            undoStackRef.current.length > 0 &&
-            !isBusyRef.current
-          ) {
+          const latest = getUndoHistorySnapshot()
+          if (!handledLocally && latest.canUndo && !latest.isBusy) {
             void performUndo()
           }
         })
         return
       }
 
-      if (undoStackRef.current.length === 0 || isBusyRef.current) return
+      if (!current.canUndo || current.isBusy) return
       event.preventDefault()
       void performUndo()
     }
@@ -298,43 +203,35 @@ export function UndoProvider({
     }
   }, [performUndo, performRedo])
 
-  const canUndo = undoStack.length > 0
-  const topUndoLabel =
-    undoStack.length > 0 ? undoStack[undoStack.length - 1].label : null
-  const canRedo = redoStack.length > 0
-  const topRedoLabel =
-    redoStack.length > 0 ? redoStack[redoStack.length - 1].label : null
-  const isBusy = isUndoing || isRedoing
-
   const value = useMemo<UndoContextValue>(
     () => ({
-      pushUndo,
       performUndo,
       performRedo,
       clearUndo,
-      canUndo,
-      topUndoLabel,
-      canRedo,
-      topRedoLabel,
-      isUndoing,
-      isRedoing,
-      isBusy,
-      undoVersion,
+      canUndo: snapshot.canUndo,
+      topUndoLabel: snapshot.topUndoLabel,
+      canRedo: snapshot.canRedo,
+      topRedoLabel: snapshot.topRedoLabel,
+      isUndoing: snapshot.isUndoing,
+      isRedoing: snapshot.isRedoing,
+      isBusy: snapshot.isBusy,
+      undoVersion: snapshot.undoVersion,
+      lastHistoryEvent: snapshot.lastHistoryEvent,
       registerLocalUndoHandler,
     }),
     [
-      pushUndo,
       performUndo,
       performRedo,
       clearUndo,
-      canUndo,
-      topUndoLabel,
-      canRedo,
-      topRedoLabel,
-      isUndoing,
-      isRedoing,
-      isBusy,
-      undoVersion,
+      snapshot.canUndo,
+      snapshot.topUndoLabel,
+      snapshot.canRedo,
+      snapshot.topRedoLabel,
+      snapshot.isUndoing,
+      snapshot.isRedoing,
+      snapshot.isBusy,
+      snapshot.undoVersion,
+      snapshot.lastHistoryEvent,
       registerLocalUndoHandler,
     ],
   )

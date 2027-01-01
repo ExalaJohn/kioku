@@ -24,12 +24,11 @@ import {
   getLocalStudyDateString,
   parseAndValidateFsrsParameters,
   renameDeckPreset,
-  restoreDeckOptionsSnapshot,
   saveDeckOptions,
   updateDeckPreset,
   validateStepsInput,
-  type DeckOptionsUndoSnapshot,
 } from '../lib/deckOptions'
+import { withUndo } from '../lib/db'
 import { getSubtreeDeckIds } from '../lib/deckTree'
 import { formatFriendlyError } from '../lib/errors'
 import {
@@ -309,7 +308,7 @@ export function DeckOptionsModal({
   onSaved,
   onNotify,
 }: DeckOptionsModalProps) {
-  const { pushUndo, clearUndo } = useUndo()
+  const { undoVersion } = useUndo()
   const studyDate = useMemo(() => getLocalStudyDateString(), [])
 
   const [loading, setLoading] = useState(true)
@@ -467,6 +466,7 @@ export function DeckOptionsModal({
     deck.desired_retention_override,
     studyDate,
     allDecks,
+    undoVersion,
   ])
 
   // When opened from the Decks optimize suggester banner, scroll & focus the FSRS section
@@ -738,22 +738,13 @@ export function DeckOptionsModal({
 
     const targetPresets = [...presets]
     const summaryRows: OptimizeAllPresetSummaryRow[] = []
-    const previousOptimizedPresets: Array<{
-      id: string
-      beforeValues: DeckPresetValues
-      beforeTracking: {
-        fsrs_last_optimized_at: string | null
-        fsrs_last_optimized_reviews: number | null
-        fsrs_optimize_dismissed_until: string | null
-      }
-      afterValues: DeckPresetValues
-      afterTracking: {
-        fsrs_last_optimized_at: string | null
-        fsrs_last_optimized_reviews: number | null
-        fsrs_optimize_dismissed_until: string | null
-      }
+    const optimizedPresetsToSave: Array<{
+      preset: DeckPreset
+      roundedWeights: number[]
+      reviewCount: number
+      itemCount: number
+      health: FsrsOptimizeHealthResult | null
     }> = []
-    let updatedCount = 0
 
     try {
       for (let i = 0; i < targetPresets.length; i += 1) {
@@ -784,78 +775,9 @@ export function DeckOptionsModal({
             continue
           }
 
-          const roundedWeights = roundWeightsTo4Decimals(result.parameters)
-          const nowIso = new Date().toISOString()
-          const updatedPreset = await updateDeckPreset(
-            userId,
-            preset.id,
-            {
-              ...extractPresetValues(preset),
-              fsrs_params: roundedWeights,
-            },
-            {
-              fsrs_last_optimized_at: nowIso,
-              fsrs_last_optimized_reviews: result.reviewCount,
-              fsrs_optimize_dismissed_until: null,
-            },
-          )
-
-          if (!preset.fsrs_search_filter.trim()) {
-            setReviewCountsByPreset((prev) => {
-              const next = new Map(prev)
-              next.set(preset.id, result.reviewCount)
-              return next
-            })
-          }
-
-          updatedCount += 1
-          previousOptimizedPresets.push({
-            id: preset.id,
-            beforeValues: extractPresetValues(preset),
-            beforeTracking: {
-              fsrs_last_optimized_at: preset.fsrs_last_optimized_at,
-              fsrs_last_optimized_reviews: preset.fsrs_last_optimized_reviews,
-              fsrs_optimize_dismissed_until:
-                preset.fsrs_optimize_dismissed_until,
-            },
-            afterValues: extractPresetValues(updatedPreset),
-            afterTracking: {
-              fsrs_last_optimized_at: updatedPreset.fsrs_last_optimized_at,
-              fsrs_last_optimized_reviews:
-                updatedPreset.fsrs_last_optimized_reviews,
-              fsrs_optimize_dismissed_until:
-                updatedPreset.fsrs_optimize_dismissed_until,
-            },
-          })
-          setPresets((prev) =>
-            prev.map((p) => (p.id === updatedPreset.id ? updatedPreset : p)),
-          )
-
-          if (preset.id === selectedPresetId) {
-            const formatted = formatOptimizedWeights(roundedWeights)
-            setValues((prev) => ({
-              ...prev,
-              fsrs_params: roundedWeights,
-            }))
-            setFsrsText(formatted)
-            setBaseline((prev) =>
-              prev && prev.presetId === updatedPreset.id
-                ? {
-                    ...prev,
-                    values: {
-                      ...prev.values,
-                      fsrs_params: roundedWeights,
-                    },
-                    fsrsText: formatted,
-                  }
-                : prev,
-            )
-          }
-
-          summaryRows.push({
-            presetId: preset.id,
-            presetName: preset.name,
-            outcome: 'updated',
+          optimizedPresetsToSave.push({
+            preset,
+            roundedWeights: roundWeightsTo4Decimals(result.parameters),
             reviewCount: result.reviewCount,
             itemCount: result.itemCount,
             health: result.health,
@@ -870,31 +792,85 @@ export function DeckOptionsModal({
         }
       }
 
-      if (updatedCount > 0) {
-        pushUndo({
-          label: 'Deck Options',
-          deckId: deck.id,
-          undo: async () => {
-            for (const snap of previousOptimizedPresets) {
-              await updateDeckPreset(
+      if (optimizedPresetsToSave.length > 0) {
+        const nowIso = new Date().toISOString()
+        const savedPresets = await withUndo(
+          optimizedPresetsToSave.length === 1
+            ? 'Optimize FSRS preset'
+            : `Optimize ${optimizedPresetsToSave.length} FSRS presets`,
+          userId,
+          async (tx) => {
+            const results: Array<{
+              updatedPreset: DeckPreset
+              item: (typeof optimizedPresetsToSave)[number]
+            }> = []
+            for (const item of optimizedPresetsToSave) {
+              const updatedPreset = await updateDeckPreset(
                 userId,
-                snap.id,
-                snap.beforeValues,
-                snap.beforeTracking,
+                item.preset.id,
+                {
+                  ...extractPresetValues(item.preset),
+                  fsrs_params: item.roundedWeights,
+                },
+                {
+                  fsrs_last_optimized_at: nowIso,
+                  fsrs_last_optimized_reviews: item.reviewCount,
+                  fsrs_optimize_dismissed_until: null,
+                },
+                tx,
               )
+              results.push({ updatedPreset, item })
             }
+            return results
           },
-          redo: async () => {
-            for (const snap of previousOptimizedPresets) {
-              await updateDeckPreset(
-                userId,
-                snap.id,
-                snap.afterValues,
-                snap.afterTracking,
-              )
-            }
-          },
-        })
+          { meta: { deckId: deck.id } },
+        )
+
+        for (const { updatedPreset, item } of savedPresets) {
+          if (!item.preset.fsrs_search_filter.trim()) {
+            setReviewCountsByPreset((prev) => {
+              const next = new Map(prev)
+              next.set(item.preset.id, item.reviewCount)
+              return next
+            })
+          }
+
+          setPresets((prev) =>
+            prev.map((p) => (p.id === updatedPreset.id ? updatedPreset : p)),
+          )
+
+          if (item.preset.id === selectedPresetId) {
+            const formatted = formatOptimizedWeights(item.roundedWeights)
+            setValues((prev) => ({
+              ...prev,
+              fsrs_params: item.roundedWeights,
+            }))
+            setFsrsText(formatted)
+            setBaseline((prev) =>
+              prev && prev.presetId === updatedPreset.id
+                ? {
+                    ...prev,
+                    values: {
+                      ...prev.values,
+                      fsrs_params: item.roundedWeights,
+                    },
+                    fsrsText: formatted,
+                  }
+                : prev,
+            )
+          }
+
+          summaryRows.push({
+            presetId: item.preset.id,
+            presetName: item.preset.name,
+            outcome: 'updated',
+            reviewCount: item.reviewCount,
+            itemCount: item.itemCount,
+            health: item.health,
+          })
+        }
+
+        const updatedCount = savedPresets.length
         await onSaved()
         onNotify(
           `Optimized and saved ${updatedCount} ${updatedCount === 1 ? 'preset' : 'presets'}`,
@@ -990,153 +966,104 @@ export function DeckOptionsModal({
         }
       : undefined
 
-    const affectedDeckIdsForUndo = applyToAllSubdecks
-      ? new Set(getSubtreeDeckIds(deck, allDecks))
-      : new Set([deck.id])
-
-    const previousDeckStates = allDecks
-      .filter((d) => affectedDeckIdsForUndo.has(d.id))
-      .map((d) => ({
-        id: d.id,
-        preset_id: d.preset_id,
-        new_limit_override: d.new_limit_override,
-        review_limit_override: d.review_limit_override,
-        desired_retention_override: d.desired_retention_override,
-      }))
-
-    const optionsUndoSnapshot: DeckOptionsUndoSnapshot = {
-      editedPresetId: selectedPreset.id,
-      previousPresetValues: extractPresetValues(selectedPreset),
-      previousOptimizeTracking: {
-        fsrs_last_optimized_at: selectedPreset.fsrs_last_optimized_at,
-        fsrs_last_optimized_reviews: selectedPreset.fsrs_last_optimized_reviews,
-        fsrs_optimize_dismissed_until:
-          selectedPreset.fsrs_optimize_dismissed_until,
-      },
-      deckId: deck.id,
-      previousDeckStates,
-      previousTodayOverride: {
-        studyDate,
-        new_limit: baseline?.todayOverrides.new_limit ?? null,
-        review_limit: baseline?.todayOverrides.review_limit ?? null,
-      },
-    }
-
     setSaving(true)
     setRescheduleProgress(null)
     try {
-      const { updatedPreset, subdecksUpdated } = await saveDeckOptions({
+      const { finalPreset, subdecksUpdated, rescheduledCount } = await withUndo(
+        'Update deck options',
         userId,
-        deck,
-        allDecks,
-        presetId: selectedPreset.id,
-        presetValues: sanitizedValues,
-        deckOverrides,
-        todayOverrides: {
-          studyDate,
-          new_limit: todayOverrides.new_limit,
-          review_limit: todayOverrides.review_limit,
+        async (tx) => {
+          const { updatedPreset, subdecksUpdated: subCount } =
+            await saveDeckOptions(
+              {
+                userId,
+                deck,
+                allDecks,
+                presetId: selectedPreset.id,
+                presetValues: sanitizedValues,
+                deckOverrides,
+                todayOverrides: {
+                  studyDate,
+                  new_limit: todayOverrides.new_limit,
+                  review_limit: todayOverrides.review_limit,
+                },
+                applyToAllSubdecks,
+                optimizeTrackingPatch,
+              },
+              tx,
+            )
+
+          let resolvedPreset = updatedPreset
+          let rescheduled: number | null = null
+
+          if (shouldReschedule) {
+            const subtreeIdSet = applyToAllSubdecks
+              ? new Set(getSubtreeDeckIds(deck, allDecks))
+              : null
+            const fallbackDefaultId = defaultPreset?.id ?? ''
+
+            const updatedDeckSnapshots = allDecks.map((d) => {
+              if (d.id === deck.id) {
+                return {
+                  ...d,
+                  preset_id: selectedPreset.id,
+                  desired_retention_override:
+                    deckOverrides.desired_retention_override,
+                }
+              }
+              if (subtreeIdSet?.has(d.id)) {
+                return {
+                  ...d,
+                  preset_id: selectedPreset.id,
+                }
+              }
+              return d
+            })
+
+            const affectedDecks =
+              !schedulingChanges.presetSchedulingChanged &&
+              schedulingChanges.deckRetentionChanged
+                ? updatedDeckSnapshots.filter((d) => d.id === deck.id)
+                : updatedDeckSnapshots.filter(
+                    (d) =>
+                      (d.preset_id ?? fallbackDefaultId) === selectedPreset.id,
+                  )
+
+            const rescheduleRes = await rescheduleReviewCardsForDecks(
+              {
+                userId,
+                affectedDecks,
+                presetValues: sanitizedValues,
+                onProgress: setRescheduleProgress,
+              },
+              tx,
+            )
+            rescheduled = rescheduleRes.rescheduledCount
+
+            // Reset reschedule_on_change back to false (Anki parity)
+            resolvedPreset = await updateDeckPreset(
+              userId,
+              updatedPreset.id,
+              {
+                ...extractPresetValues(updatedPreset),
+                reschedule_on_change: false,
+              },
+              undefined,
+              tx,
+            )
+          }
+
+          return {
+            finalPreset: resolvedPreset,
+            subdecksUpdated: subCount,
+            rescheduledCount: rescheduled,
+          }
         },
-        applyToAllSubdecks,
-        optimizeTrackingPatch,
-      })
+        { meta: { deckId: deck.id } },
+      )
 
       if (pendingOptimizedMetaRef.current?.presetId === selectedPreset.id) {
         pendingOptimizedMetaRef.current = null
-      }
-
-      let finalPreset = updatedPreset
-      let rescheduledCount: number | null = null
-
-      if (shouldReschedule) {
-        const subtreeIdSet = applyToAllSubdecks
-          ? new Set(getSubtreeDeckIds(deck, allDecks))
-          : null
-        const fallbackDefaultId = defaultPreset?.id ?? ''
-
-        const updatedDeckSnapshots = allDecks.map((d) => {
-          if (d.id === deck.id) {
-            return {
-              ...d,
-              preset_id: selectedPreset.id,
-              desired_retention_override:
-                deckOverrides.desired_retention_override,
-            }
-          }
-          if (subtreeIdSet?.has(d.id)) {
-            return {
-              ...d,
-              preset_id: selectedPreset.id,
-            }
-          }
-          return d
-        })
-
-        const affectedDecks =
-          !schedulingChanges.presetSchedulingChanged &&
-          schedulingChanges.deckRetentionChanged
-            ? updatedDeckSnapshots.filter((d) => d.id === deck.id)
-            : updatedDeckSnapshots.filter(
-                (d) => (d.preset_id ?? fallbackDefaultId) === selectedPreset.id,
-              )
-
-        const rescheduleRes = await rescheduleReviewCardsForDecks({
-          userId,
-          affectedDecks,
-          presetValues: sanitizedValues,
-          onProgress: setRescheduleProgress,
-        })
-        rescheduledCount = rescheduleRes.rescheduledCount
-        clearUndo()
-
-        // Reset reschedule_on_change back to false (Anki parity)
-        finalPreset = await updateDeckPreset(userId, updatedPreset.id, {
-          ...extractPresetValues(updatedPreset),
-          reschedule_on_change: false,
-        })
-      } else {
-        const afterDeckStates = previousDeckStates.map((d) =>
-          d.id === deck.id
-            ? {
-                id: d.id,
-                preset_id: finalPreset.id,
-                new_limit_override: deckOverrides.new_limit_override,
-                review_limit_override: deckOverrides.review_limit_override,
-                desired_retention_override:
-                  deckOverrides.desired_retention_override,
-              }
-            : {
-                ...d,
-                preset_id: finalPreset.id,
-              },
-        )
-        const afterOptionsSnapshot: DeckOptionsUndoSnapshot = {
-          editedPresetId: finalPreset.id,
-          previousPresetValues: extractPresetValues(finalPreset),
-          previousOptimizeTracking: {
-            fsrs_last_optimized_at: finalPreset.fsrs_last_optimized_at,
-            fsrs_last_optimized_reviews: finalPreset.fsrs_last_optimized_reviews,
-            fsrs_optimize_dismissed_until:
-              finalPreset.fsrs_optimize_dismissed_until,
-          },
-          deckId: deck.id,
-          previousDeckStates: afterDeckStates,
-          previousTodayOverride: {
-            studyDate,
-            new_limit: todayOverrides.new_limit,
-            review_limit: todayOverrides.review_limit,
-          },
-        }
-        pushUndo({
-          label: 'Deck Options',
-          deckId: deck.id,
-          undo: async () => {
-            await restoreDeckOptionsSnapshot(userId, optionsUndoSnapshot)
-          },
-          redo: async () => {
-            await restoreDeckOptionsSnapshot(userId, afterOptionsSnapshot)
-          },
-        })
       }
 
       const formattedFsrs = formatFsrsParameters(finalPreset.fsrs_params)
@@ -1159,6 +1086,8 @@ export function DeckOptionsModal({
       if (rescheduledCount !== null) {
         onNotify(
           `Rescheduled ${rescheduledCount} ${rescheduledCount === 1 ? 'card' : 'cards'}`,
+          'success',
+          { canUndo: true },
         )
       } else if (applyToAllSubdecks) {
         onNotify(
@@ -1230,6 +1159,7 @@ export function DeckOptionsModal({
             ? `Deleted "${selectedPreset.name}" (${res.reassignedDecks} ${res.reassignedDecks === 1 ? 'deck' : 'decks'} moved to Default)`
             : `Deleted "${selectedPreset.name}"`,
           'info',
+          { canUndo: true },
         )
       } catch (err: unknown) {
         setPresetModalError(
@@ -1255,21 +1185,29 @@ export function DeckOptionsModal({
         setPresets(refreshed)
         applyPresetToForm(created)
         setPresetModal(null)
-        onNotify(`Created preset "${created.name}"`)
+        onNotify(`Created preset "${created.name}"`, 'success', {
+          canUndo: true,
+        })
       } else if (presetModal.mode === 'clone' && selectedPreset) {
         const cloned = await cloneDeckPreset(userId, selectedPreset, trimmed)
         const refreshed = await fetchDeckPresets(userId)
         setPresets(refreshed)
         applyPresetToForm(cloned)
         setPresetModal(null)
-        onNotify(`Cloned "${selectedPreset.name}" as "${cloned.name}"`)
+        onNotify(
+          `Cloned "${selectedPreset.name}" as "${cloned.name}"`,
+          'success',
+          { canUndo: true },
+        )
       } else if (presetModal.mode === 'rename' && selectedPreset) {
         const renamed = await renameDeckPreset(userId, selectedPreset.id, trimmed)
         setPresets((prev) =>
           prev.map((p) => (p.id === renamed.id ? renamed : p)),
         )
         setPresetModal(null)
-        onNotify(`Renamed preset to "${renamed.name}"`)
+        onNotify(`Renamed preset to "${renamed.name}"`, 'success', {
+          canUndo: true,
+        })
       }
     } catch (err: unknown) {
       setPresetModalError(

@@ -26,22 +26,11 @@ import {
   countCardsForNote,
   fetchDueStudyCards,
   fetchUpcomingReviewLoadByDate,
-  redoCardReviewSnapshot,
-  redoCardsReset,
-  redoNoteEditSnapshot,
   resetCards,
-  restoreCardReviewSnapshot,
-  restoreCardsBuriedSnapshots,
-  restoreCardsFlagSnapshots,
-  restoreCardsScheduleSnapshots,
-  restoreCardsSuspendedSnapshots,
-  restoreDeletedNotesSnapshot,
-  restoreNoteEditSnapshot,
   saveCardReview,
   setCardsDueDate,
-  snapshotNotesForDeletion,
   suspendCard,
-  undoCardsReset,
+  withUndo,
 } from '../lib/db'
 import {
   DEFAULT_AUTO_ADVANCE,
@@ -107,6 +96,9 @@ import {
   type TouchAxisLock,
   type TouchVelocitySample,
 } from '../lib/touchGestures'
+import {
+  subscribeUndoHistoryEvent,
+} from '../lib/undoEngine'
 import type {
   CardFlag,
   DeckWithCounts,
@@ -348,7 +340,6 @@ export function StudyScreen({
 }: StudyScreenProps) {
   const isTouchPrimary = useIsTouchPrimary()
   const {
-    pushUndo,
     performUndo,
     performRedo,
     canUndo: canGlobalUndo,
@@ -358,6 +349,8 @@ export function StudyScreen({
     isBusy: isHistoryBusy,
     registerLocalUndoHandler,
   } = useUndo()
+
+  const pendingRestoreCardIdRef = useRef<string | null>(null)
 
   const [queue, setQueue] = useState<StudyCard[]>([])
   const [countsAnchor, setCountsAnchor] = useState<Date>(() => new Date())
@@ -430,7 +423,6 @@ export function StudyScreen({
   const [displayElapsedMs, setDisplayElapsedMs] = useState(0)
   const [autoAdvancePaused, setAutoAdvancePaused] = useState(false)
 
-  const isMountedRef = useRef(true)
   const deckRef = useRef(deck)
   const allDecksRef = useRef(allDecks)
   const queueRef = useRef(queue)
@@ -492,13 +484,6 @@ export function StudyScreen({
   useEffect(() => {
     currentCardRef.current = currentCard
   }, [currentCard])
-
-  useEffect(() => {
-    isMountedRef.current = true
-    return () => {
-      isMountedRef.current = false
-    }
-  }, [])
 
   useEffect(() => {
     deckRef.current = deck
@@ -681,7 +666,7 @@ export function StudyScreen({
 
         if (cancelled) return
 
-        const orderedQueue = resolvedCtx
+        let orderedQueue = resolvedCtx
           ? buildStudyQueue({
               cards: dueCards,
               selectedDeck: activeDeck,
@@ -693,6 +678,20 @@ export function StudyScreen({
             })
           : dueCards
 
+        const restoreCardId = pendingRestoreCardIdRef.current
+        pendingRestoreCardIdRef.current = null
+        if (restoreCardId) {
+          const restoreIdx = orderedQueue.findIndex(
+            (c) => c.id === restoreCardId,
+          )
+          if (restoreIdx > 0) {
+            const copy = [...orderedQueue]
+            const [restored] = copy.splice(restoreIdx, 1)
+            copy.unshift(restored)
+            orderedQueue = copy
+          }
+        }
+
         reviewLoadByDateRef.current = reviewLoad
         setStudyDate(effectiveStudyDate)
         setDefaultScheduler(baseScheduler)
@@ -700,6 +699,9 @@ export function StudyScreen({
         setSchedulersByDeckId(schedMap)
         setQueue(orderedQueue)
         setCountsAnchor(now)
+        typedAnswerRef.current = ''
+        typeansFocusedRef.current = false
+        setSubmittedTypedAnswer('')
         setIsFlipped(false)
         setPreviewIntervals(null)
         questionStartedAtMsRef.current = Date.now()
@@ -1544,18 +1546,11 @@ export function StudyScreen({
         try {
           const now = new Date()
           const targetCard = currentCard
-          const buriedSnapshot = {
-            id: targetCard.id,
-            buried_until: targetCard.buried_until,
-            buried_until_date: targetCard.buried_until_date ?? null,
-          }
           const buriedUntil = getNextFourAmLocal(now)
-          const afterBuriedSnapshot = {
-            id: targetCard.id,
-            buried_until: buriedUntil.toISOString(),
-            buried_until_date: studyDate,
-          }
-          await buryCard(userId, targetCard.id, buriedUntil, studyDate)
+          await buryCard(userId, targetCard.id, buriedUntil, studyDate, undefined, {
+            deckId: targetCard.deck_id,
+            cardId: targetCard.id,
+          })
 
           setQueue((prev) =>
             promoteReadyCard(
@@ -1570,49 +1565,6 @@ export function StudyScreen({
           setIsFlipped(false)
           setPreviewIntervals(null)
           resetCardTimer()
-
-          pushUndo({
-            label: 'Bury',
-            deckId: targetCard.deck_id,
-            cardId: targetCard.id,
-            undo: async () => {
-              await restoreCardsBuriedSnapshots(userId, [buriedSnapshot])
-              if (isMountedRef.current) {
-                setQueue((prev) => [
-                  targetCard,
-                  ...prev.filter((item) => item.id !== targetCard.id),
-                ])
-                setCountsAnchor(new Date())
-                typedAnswerRef.current = ''
-                typeansFocusedRef.current = false
-                setSubmittedTypedAnswer('')
-                setIsFlipped(false)
-                setPreviewIntervals(null)
-                resetCardTimer()
-                triggerUndoFlash('Undid bury')
-              }
-            },
-            redo: async () => {
-              await restoreCardsBuriedSnapshots(userId, [afterBuriedSnapshot])
-              if (isMountedRef.current) {
-                const redoNow = new Date()
-                setQueue((prev) =>
-                  promoteReadyCard(
-                    prev.filter((item) => item.id !== targetCard.id),
-                    redoNow,
-                  ),
-                )
-                setCountsAnchor(redoNow)
-                typedAnswerRef.current = ''
-                typeansFocusedRef.current = false
-                setSubmittedTypedAnswer('')
-                setIsFlipped(false)
-                setPreviewIntervals(null)
-                resetCardTimer()
-                triggerUndoFlash('Redid bury')
-              }
-            },
-          })
 
           onNotify('Card buried until 4:00 AM', 'info', { canUndo: true })
         } catch (err: unknown) {
@@ -1629,11 +1581,10 @@ export function StudyScreen({
         try {
           const now = new Date()
           const targetCard = currentCard
-          const suspendedSnapshot = {
-            id: targetCard.id,
-            suspended: targetCard.suspended,
-          }
-          await suspendCard(userId, targetCard.id)
+          await suspendCard(userId, targetCard.id, undefined, {
+            deckId: targetCard.deck_id,
+            cardId: targetCard.id,
+          })
 
           setQueue((prev) =>
             promoteReadyCard(
@@ -1648,49 +1599,6 @@ export function StudyScreen({
           setIsFlipped(false)
           setPreviewIntervals(null)
           resetCardTimer()
-
-          pushUndo({
-            label: 'Suspend',
-            deckId: targetCard.deck_id,
-            cardId: targetCard.id,
-            undo: async () => {
-              await restoreCardsSuspendedSnapshots(userId, [suspendedSnapshot])
-              if (isMountedRef.current) {
-                setQueue((prev) => [
-                  targetCard,
-                  ...prev.filter((item) => item.id !== targetCard.id),
-                ])
-                setCountsAnchor(new Date())
-                typedAnswerRef.current = ''
-                typeansFocusedRef.current = false
-                setSubmittedTypedAnswer('')
-                setIsFlipped(false)
-                setPreviewIntervals(null)
-                resetCardTimer()
-                triggerUndoFlash('Undid suspend')
-              }
-            },
-            redo: async () => {
-              await suspendCard(userId, targetCard.id)
-              if (isMountedRef.current) {
-                const redoNow = new Date()
-                setQueue((prev) =>
-                  promoteReadyCard(
-                    prev.filter((item) => item.id !== targetCard.id),
-                    redoNow,
-                  ),
-                )
-                setCountsAnchor(redoNow)
-                typedAnswerRef.current = ''
-                typeansFocusedRef.current = false
-                setSubmittedTypedAnswer('')
-                setIsFlipped(false)
-                setPreviewIntervals(null)
-                resetCardTimer()
-                triggerUndoFlash('Redid suspend')
-              }
-            },
-          })
 
           onNotify('Card suspended', 'info', { canUndo: true })
         } catch (err: unknown) {
@@ -1743,13 +1651,78 @@ export function StudyScreen({
           reviewLoadByDateRef.current,
         )
 
-        const { revlogId, revlogRow } = await saveCardReview({
-          userId,
-          cardId: reviewedCard.id,
-          updatedCard: result.card,
-          revlog: result.revlog,
-          durationMs: cappedDurationMs,
-        })
+        const { addedLeechTag, suspendedByLeech, buriedSiblingIds } =
+          await withUndo(
+            'Review card',
+            userId,
+            async (tx) => {
+              await saveCardReview(
+                {
+                  userId,
+                  cardId: reviewedCard.id,
+                  updatedCard: result.card,
+                  revlog: result.revlog,
+                  durationMs: cappedDurationMs,
+                },
+                tx,
+              )
+
+              let leechTagged = false
+              let leechSuspended = false
+              if (wasReviewCard && grade === Rating.Again) {
+                const newLapses = result.card.lapses ?? 0
+                if (
+                  shouldTriggerLeech(
+                    newLapses,
+                    currentCardOptions.leech_threshold,
+                  )
+                ) {
+                  leechTagged = await addTagToNote(
+                    userId,
+                    reviewedCard.note.id,
+                    'leech',
+                    tx,
+                  )
+                  if (currentCardOptions.leech_action === 'suspend') {
+                    await suspendCard(userId, reviewedCard.id, tx)
+                    leechSuspended = true
+                  }
+                }
+              }
+
+              const buriedSiblings = await burySiblingCards(
+                userId,
+                reviewedCard.note_id,
+                reviewedCard.id,
+                studyDate,
+                currentCardOptions,
+                now,
+                tx,
+              )
+
+              return {
+                addedLeechTag: leechTagged,
+                suspendedByLeech: leechSuspended,
+                buriedSiblingIds: buriedSiblings,
+              }
+            },
+            {
+              meta: {
+                deckId: reviewedCard.deck_id,
+                cardId: reviewedCard.id,
+              },
+            },
+          )
+
+        if (addedLeechTag || suspendedByLeech) {
+          onNotify(
+            suspendedByLeech
+              ? 'Card marked as a leech and suspended'
+              : 'Card marked as a leech',
+            'info',
+            { canUndo: true },
+          )
+        }
 
         // Update local review load map for Easy Days tie-breaking in this session
         if (result.card.state === State.Review) {
@@ -1760,42 +1733,7 @@ export function StudyScreen({
           )
         }
 
-        // Lapses & Leech handling when a Review card is rated Again
-        let addedLeechTag = false
-        let suspendedByLeech = false
-        if (wasReviewCard && grade === Rating.Again) {
-          const newLapses = result.card.lapses ?? 0
-          if (
-            shouldTriggerLeech(newLapses, currentCardOptions.leech_threshold)
-          ) {
-            addedLeechTag = await addTagToNote(
-              userId,
-              reviewedCard.note.id,
-              'leech',
-            )
-            if (currentCardOptions.leech_action === 'suspend') {
-              await suspendCard(userId, reviewedCard.id)
-              suspendedByLeech = true
-              onNotify('Card marked as a leech and suspended', 'info', {
-                canUndo: true,
-              })
-            } else {
-              onNotify('Card marked as a leech', 'info', { canUndo: true })
-            }
-          }
-        }
-
-        // Sibling burying immediately after grading
-        const buriedSiblingIds = await burySiblingCards(
-          userId,
-          reviewedCard.note_id,
-          reviewedCard.id,
-          studyDate,
-          currentCardOptions,
-          now,
-        )
         const buriedSiblingIdSet = new Set(buriedSiblingIds)
-
         const updatedTags = addedLeechTag
           ? [...reviewedCard.note.tags, 'leech']
           : reviewedCard.note.tags
@@ -1818,13 +1756,6 @@ export function StudyScreen({
           !suspendedByLeech &&
           classifyCardQueue(updatedStudyCard, now, studyDate) !== null
 
-        const removedSiblings =
-          buriedSiblingIdSet.size > 0
-            ? queueRef.current
-                .slice(1)
-                .filter((c) => buriedSiblingIdSet.has(c.id))
-            : []
-
         setQueue((prev) => {
           const rest = prev.filter((c) => c.id !== reviewedCard.id)
           const filteredRest =
@@ -1835,104 +1766,6 @@ export function StudyScreen({
             ? [...filteredRest, updatedStudyCard]
             : filteredRest
           return promoteReadyCard(nextQueue, now)
-        })
-
-        // Snapshot exact pre-review and post-review states so Undo & Redo work anywhere.
-        // Track mutable `currentRevlogId` so repeated Undo -> Redo -> Undo updates cleanly
-        // even if `revlog.id` is an identity column on re-insert.
-        let currentRevlogId = revlogId
-
-        const reviewRestoreBase = {
-          cardId: reviewedCard.id,
-          fsrs_state: reviewedCard.fsrs_state,
-          due: reviewedCard.due,
-          suspended: reviewedCard.suspended,
-          buried_until: reviewedCard.buried_until,
-          buried_until_date: reviewedCard.buried_until_date ?? null,
-          noteId: reviewedCard.note.id,
-          addedLeechTag,
-          buriedSiblingIds,
-        }
-
-        const reviewRedoBase = {
-          cardId: reviewedCard.id,
-          fsrs_state: result.card,
-          due: result.card.dueAt.toISOString(),
-          suspended: suspendedByLeech,
-          noteId: reviewedCard.note.id,
-          addedLeechTag,
-          buriedSiblingIds,
-          studyDate,
-        }
-
-        pushUndo({
-          label: 'Review',
-          deckId: reviewedCard.deck_id,
-          cardId: reviewedCard.id,
-          meta: {
-            deckId: reviewedCard.deck_id,
-            cardId: reviewedCard.id,
-          },
-          undo: async () => {
-            await restoreCardReviewSnapshot(userId, {
-              ...reviewRestoreBase,
-              revlogId: currentRevlogId,
-            })
-            if (isMountedRef.current) {
-              setQueue((prev) => {
-                const withoutCurrent = prev.filter(
-                  (item) => item.id !== reviewedCard.id,
-                )
-                const existingIds = new Set(withoutCurrent.map((c) => c.id))
-                const siblingsToRestore = removedSiblings.filter(
-                  (s) => !existingIds.has(s.id),
-                )
-                return [reviewedCard, ...withoutCurrent, ...siblingsToRestore]
-              })
-              setCountsAnchor(new Date())
-              typedAnswerRef.current = ''
-              typeansFocusedRef.current = false
-              setSubmittedTypedAnswer('')
-              setIsFlipped(false)
-              setPreviewIntervals(null)
-              setReviewedCount((prev) => Math.max(0, prev - 1))
-              resetCardTimer()
-              triggerUndoFlash('Undid review')
-            }
-          },
-          redo: async () => {
-            currentRevlogId = await redoCardReviewSnapshot(userId, {
-              ...reviewRedoBase,
-              revlogRow: { ...revlogRow, id: currentRevlogId },
-            })
-            if (isMountedRef.current) {
-              const redoNow = new Date()
-              setQueue((prev) => {
-                const rest = prev.filter((item) => item.id !== reviewedCard.id)
-                const filteredRest =
-                  buriedSiblingIdSet.size > 0
-                    ? rest.filter((item) => !buriedSiblingIdSet.has(item.id))
-                    : rest
-                const shouldRequeue =
-                  !suspendedByLeech &&
-                  classifyCardQueue(updatedStudyCard, redoNow, studyDate) !==
-                    null
-                const nextQueue = shouldRequeue
-                  ? [...filteredRest, updatedStudyCard]
-                  : filteredRest
-                return promoteReadyCard(nextQueue, redoNow)
-              })
-              setCountsAnchor(redoNow)
-              typedAnswerRef.current = ''
-              typeansFocusedRef.current = false
-              setSubmittedTypedAnswer('')
-              setIsFlipped(false)
-              setPreviewIntervals(null)
-              setReviewedCount((prev) => prev + 1)
-              resetCardTimer()
-              triggerUndoFlash('Redid review')
-            }
-          },
         })
 
         setCountsAnchor(now)
@@ -1961,7 +1794,6 @@ export function StudyScreen({
       canGlobalUndo,
       isHistoryBusy,
       performUndo,
-      pushUndo,
       studyDate,
       userId,
       resetCardTimer,
@@ -1974,65 +1806,97 @@ export function StudyScreen({
     dispatchCommandRef.current = dispatchCommand
   }, [dispatchCommand])
 
-  // In-place Edit Note save handler (preserves study session + pushes global Undo)
+  // Centralized post-Undo / post-Redo refresh for StudyScreen
+  useEffect(() => {
+    return subscribeUndoHistoryEvent(({ direction, entry }) => {
+      triggerUndoFlash(
+        direction === 'undo'
+          ? `Undid ${entry.label}`
+          : `Redid ${entry.label}`,
+      )
+
+      const hasRatedRevlog = entry.changes.some(
+        (c) =>
+          c.table === 'revlog' &&
+          c.inserted.some((r) => Number(r.rating ?? 0) > 0),
+      )
+      if (hasRatedRevlog) {
+        setReviewedCount((prev) =>
+          direction === 'undo' ? Math.max(0, prev - 1) : prev + 1,
+        )
+      }
+
+      // Fast path: pure flag-only update keeps flip state & timer intact
+      const isFlagOnlyChange =
+        entry.changes.length === 1 &&
+        entry.changes[0].table === 'cards' &&
+        entry.changes[0].inserted.length === 0 &&
+        entry.changes[0].deleted.length === 0 &&
+        entry.changes[0].updated.length > 0 &&
+        entry.changes[0].updated.every(
+          ({ before, after }) =>
+            before.due === after.due &&
+            before.suspended === after.suspended &&
+            before.buried_until === after.buried_until &&
+            before.buried_until_date === after.buried_until_date &&
+            before.deck_id === after.deck_id &&
+            JSON.stringify(before.fsrs_state) ===
+              JSON.stringify(after.fsrs_state),
+        )
+
+      if (isFlagOnlyChange) {
+        const flagByCardId = new Map<string, CardFlag>()
+        for (const upd of entry.changes[0].updated) {
+          const target = direction === 'undo' ? upd.before : upd.after
+          const id = String(target.id ?? '')
+          if (id && typeof target.flag === 'number') {
+            flagByCardId.set(id, target.flag as CardFlag)
+          }
+        }
+        setQueue((prev) =>
+          prev.map((c) => {
+            const nextFlag = flagByCardId.get(c.id)
+            return nextFlag !== undefined ? { ...c, flag: nextFlag } : c
+          }),
+        )
+        return
+      }
+
+      // General refresh: silently reload due queue + deck options, prioritizing
+      // the undone card at the front of the queue so Undo immediately restores it.
+      if (direction === 'undo' && entry.meta?.cardId) {
+        pendingRestoreCardIdRef.current = entry.meta.cardId
+      }
+      setResolvedMedia(null)
+      setResolvedImages(null)
+      setNoteEditRev((rev) => rev + 1)
+      setSessionReloadTick((t) => t + 1)
+      void onRefreshDecks()
+    })
+  }, [triggerUndoFlash, onRefreshDecks])
+
+  // In-place Edit Note save handler (preserves study session; Undo is recorded by withUndo)
   const handleEditNoteSaved = useCallback(
     (payload: EditNoteSavedPayload) => {
       setShowEditNoteModal(false)
 
-      const applyNoteUpdate = (
-        fields: Record<string, string>,
-        tags: string[],
-      ) => {
-        setQueue((prev) =>
-          prev.map((card) =>
-            card.note_id === payload.noteId
-              ? {
-                  ...card,
-                  note: {
-                    ...card.note,
-                    fields,
-                    tags,
-                  },
-                }
-              : card,
-          ),
-        )
-        setResolvedMedia(null)
-        setResolvedImages(null)
-        setNoteEditRev((rev) => rev + 1)
-      }
-
-      applyNoteUpdate(payload.nextFields, payload.nextTags)
-
-      pushUndo({
-        label: 'Edit Note',
-        deckId: deckRef.current.id,
-        cardId: currentCard?.id,
-        undo: async () => {
-          await restoreNoteEditSnapshot(userId, {
-            noteId: payload.noteId,
-            previousFields: payload.previousFields,
-            previousTags: payload.previousTags,
-            addedCardIds: payload.addedCardIds,
-          })
-          if (isMountedRef.current) {
-            applyNoteUpdate(payload.previousFields, payload.previousTags)
-            triggerUndoFlash('Undid note edit')
-          }
-        },
-        redo: async () => {
-          await redoNoteEditSnapshot(userId, {
-            noteId: payload.noteId,
-            nextFields: payload.nextFields,
-            nextTags: payload.nextTags,
-            addedCardRows: payload.addedCardRows,
-          })
-          if (isMountedRef.current) {
-            applyNoteUpdate(payload.nextFields, payload.nextTags)
-            triggerUndoFlash('Redid note edit')
-          }
-        },
-      })
+      setQueue((prev) =>
+        prev.map((card) =>
+          card.note_id === payload.noteId
+            ? {
+                ...card,
+                note: {
+                  ...card.note,
+                  fields: payload.nextFields,
+                  tags: payload.nextTags,
+                },
+              }
+            : card,
+        ),
+      )
+      setResolvedMedia(null)
+      setResolvedImages(null)
+      setNoteEditRev((rev) => rev + 1)
 
       if (payload.emptyCardCount > 0) {
         onNotify(
@@ -2050,10 +1914,10 @@ export function StudyScreen({
         onNotify('Note updated', 'success', { canUndo: true })
       }
     },
-    [userId, currentCard?.id, pushUndo, triggerUndoFlash, onNotify],
+    [onNotify],
   )
 
-  // Toggle or set card flag (0-7) with Global Undo
+  // Toggle or set card flag (0-7) via withUndo
   const handleSetCardFlag = useCallback(
     async (requestedFlag: CardFlag, toggleIfSame = false) => {
       if (!currentCard || busy) return
@@ -2069,35 +1933,9 @@ export function StudyScreen({
       )
 
       try {
-        await bulkSetCardsFlag(userId, [targetCard.id], nextFlag)
-        pushUndo({
-          label: 'Set Flag',
+        await bulkSetCardsFlag(userId, [targetCard.id], nextFlag, undefined, {
           deckId: targetCard.deck_id,
           cardId: targetCard.id,
-          undo: async () => {
-            await restoreCardsFlagSnapshots(userId, [
-              { id: targetCard.id, flag: previousFlag },
-            ])
-            if (isMountedRef.current) {
-              setQueue((prev) =>
-                prev.map((c) =>
-                  c.id === targetCard.id ? { ...c, flag: previousFlag } : c,
-                ),
-              )
-              triggerUndoFlash('Undid flag')
-            }
-          },
-          redo: async () => {
-            await bulkSetCardsFlag(userId, [targetCard.id], nextFlag)
-            if (isMountedRef.current) {
-              setQueue((prev) =>
-                prev.map((c) =>
-                  c.id === targetCard.id ? { ...c, flag: nextFlag } : c,
-                ),
-              )
-              triggerUndoFlash('Redid flag')
-            }
-          },
         })
         onNotify(
           nextFlag === 0
@@ -2115,21 +1953,22 @@ export function StudyScreen({
         setError(formatFriendlyError(err, 'Unable to update card flag.'))
       }
     },
-    [currentCard, busy, userId, pushUndo, triggerUndoFlash, onNotify],
+    [currentCard, busy, userId, onNotify],
   )
 
-  // Reschedule active card via Set Due Date modal with Global Undo
+  // Reschedule active card via Set Due Date modal (withUndo)
   const handleConfirmSetDueDate = useCallback(
     async (options: SetDueDateSubmitOptions) => {
       if (!currentCard) return
       const targetCard = currentCard
       const now = new Date()
 
-      const { results, snapshots } = await setCardsDueDate(
+      const { results } = await setCardsDueDate(
         userId,
         [targetCard],
         options,
         now,
+        { deckId: targetCard.deck_id, cardId: targetCard.id },
       )
       const updated = results[0]
       if (!updated) return
@@ -2160,70 +1999,6 @@ export function StudyScreen({
       }
       setCountsAnchor(now)
 
-      const afterScheduleSnapshots = [
-        {
-          id: updated.id,
-          fsrs_state: updated.fsrs_state,
-          due: updated.due,
-        },
-      ]
-
-      pushUndo({
-        label: 'Set Due Date',
-        deckId: targetCard.deck_id,
-        cardId: targetCard.id,
-        undo: async () => {
-          await restoreCardsScheduleSnapshots(userId, snapshots)
-          if (isMountedRef.current) {
-            setQueue((prev) => [
-              targetCard,
-              ...prev.filter((c) => c.id !== targetCard.id),
-            ])
-            setCountsAnchor(new Date())
-            typedAnswerRef.current = ''
-            typeansFocusedRef.current = false
-            setSubmittedTypedAnswer('')
-            setIsFlipped(false)
-            setPreviewIntervals(null)
-            resetCardTimer()
-            triggerUndoFlash('Undid due date')
-          }
-        },
-        redo: async () => {
-          await restoreCardsScheduleSnapshots(userId, afterScheduleSnapshots)
-          if (isMountedRef.current) {
-            const redoNow = new Date()
-            if (
-              Date.parse(updated.due) >=
-              getNextStudyDayRollover(redoNow).getTime()
-            ) {
-              setQueue((prev) =>
-                promoteReadyCard(
-                  prev.filter((c) => c.id !== targetCard.id),
-                  redoNow,
-                ),
-              )
-              typedAnswerRef.current = ''
-              typeansFocusedRef.current = false
-              setSubmittedTypedAnswer('')
-              setIsFlipped(false)
-              setPreviewIntervals(null)
-              resetCardTimer()
-            } else {
-              setQueue((prev) =>
-                prev.map((c) =>
-                  c.id === targetCard.id
-                    ? { ...c, due: updated.due, fsrs_state: updated.fsrs_state }
-                    : c,
-                ),
-              )
-            }
-            setCountsAnchor(redoNow)
-            triggerUndoFlash('Redid due date')
-          }
-        },
-      })
-
       onNotify(
         updated.days === 0
           ? 'Due date set to today'
@@ -2232,17 +2007,20 @@ export function StudyScreen({
         { canUndo: true },
       )
     },
-    [currentCard, userId, pushUndo, resetCardTimer, triggerUndoFlash, onNotify],
+    [currentCard, userId, resetCardTimer, onNotify],
   )
 
-  // Reset active card back to New via ResetCardModal with Global Undo & Redo
+  // Reset active card back to New via ResetCardModal (withUndo)
   const handleConfirmReset = useCallback(
     async (options: ResetCardSubmitOptions) => {
       if (!currentCard) return
       const targetCard = currentCard
       const now = new Date()
 
-      const res = await resetCards(userId, [targetCard], options, now)
+      const res = await resetCards(userId, [targetCard], options, now, {
+        deckId: targetCard.deck_id,
+        cardId: targetCard.id,
+      })
       if (res.resetCount === 0) return
 
       setQueue((prev) =>
@@ -2260,74 +2038,9 @@ export function StudyScreen({
       resetCardTimer()
       void onRefreshDecks()
 
-      pushUndo({
-        label: 'Reset',
-        deckId: targetCard.deck_id,
-        cardId: targetCard.id,
-        meta: {
-          deckId: targetCard.deck_id,
-          cardId: targetCard.id,
-        },
-        undo: async () => {
-          await undoCardsReset(
-            userId,
-            res.beforeSnapshots,
-            res.manualResetRevlogs,
-          )
-          if (isMountedRef.current) {
-            setQueue((prev) => [
-              targetCard,
-              ...prev.filter((c) => c.id !== targetCard.id),
-            ])
-            setCountsAnchor(new Date())
-            typedAnswerRef.current = ''
-            typeansFocusedRef.current = false
-            setSubmittedTypedAnswer('')
-            setIsFlipped(false)
-            setPreviewIntervals(null)
-            resetCardTimer()
-            triggerUndoFlash('Undid reset')
-            void onRefreshDecks()
-          }
-        },
-        redo: async () => {
-          await redoCardsReset(
-            userId,
-            res.afterSnapshots,
-            res.manualResetRevlogs,
-          )
-          if (isMountedRef.current) {
-            const redoNow = new Date()
-            setQueue((prev) =>
-              promoteReadyCard(
-                prev.filter((c) => c.id !== targetCard.id),
-                redoNow,
-              ),
-            )
-            setCountsAnchor(redoNow)
-            typedAnswerRef.current = ''
-            typeansFocusedRef.current = false
-            setSubmittedTypedAnswer('')
-            setIsFlipped(false)
-            setPreviewIntervals(null)
-            resetCardTimer()
-            triggerUndoFlash('Redid reset')
-            void onRefreshDecks()
-          }
-        },
-      })
-
       onNotify('Card reset to New', 'info', { canUndo: true })
     },
-    [
-      currentCard,
-      userId,
-      pushUndo,
-      resetCardTimer,
-      triggerUndoFlash,
-      onRefreshDecks,
-      onNotify,
-    ],
+    [currentCard, userId, resetCardTimer, onRefreshDecks, onNotify],
   )
 
   // Open Delete Note confirmation modal with exact card count for this note
@@ -2344,7 +2057,7 @@ export function StudyScreen({
     }
   }, [currentCard, busy, userId])
 
-  // Confirm Delete Note: snapshot notes + cards + revlog BEFORE deleting, push global Undo
+  // Confirm Delete Note via withUndo
   const handleConfirmDeleteNote = useCallback(async () => {
     if (!deleteConfirmTarget || deletingNote) return
     const targetCard = deleteConfirmTarget.card
@@ -2352,20 +2065,21 @@ export function StudyScreen({
     setError(null)
 
     try {
-      const snapshot = await snapshotNotesForDeletion(userId, [
-        targetCard.note_id,
-      ])
-      await deleteNotes(userId, [targetCard.note_id])
+      await withUndo(
+        'Delete note',
+        userId,
+        async (tx) => {
+          await deleteNotes(userId, [targetCard.note_id], tx)
+        },
+        {
+          meta: {
+            deckId: targetCard.deck_id,
+            cardId: targetCard.id,
+          },
+        },
+      )
 
       const now = new Date()
-      const removedFromQueue = queueRef.current.filter(
-        (c) => c.note_id === targetCard.note_id,
-      )
-      const orderedRestored = [
-        targetCard,
-        ...removedFromQueue.filter((c) => c.id !== targetCard.id),
-      ]
-
       setQueue((prev) =>
         promoteReadyCard(
           prev.filter((c) => c.note_id !== targetCard.note_id),
@@ -2381,67 +2095,13 @@ export function StudyScreen({
       setPreviewIntervals(null)
       resetCardTimer()
 
-      pushUndo({
-        label: 'Delete Note',
-        deckId: targetCard.deck_id,
-        cardId: targetCard.id,
-        undo: async () => {
-          await restoreDeletedNotesSnapshot(userId, snapshot)
-          if (isMountedRef.current) {
-            setQueue((prev) => {
-              const existingIds = new Set(prev.map((c) => c.id))
-              const toRestore = orderedRestored.filter(
-                (c) => !existingIds.has(c.id),
-              )
-              return [...toRestore, ...prev]
-            })
-            setCountsAnchor(new Date())
-            typedAnswerRef.current = ''
-            typeansFocusedRef.current = false
-            setSubmittedTypedAnswer('')
-            setIsFlipped(false)
-            setPreviewIntervals(null)
-            resetCardTimer()
-            triggerUndoFlash('Restored note')
-          }
-        },
-        redo: async () => {
-          await deleteNotes(userId, [targetCard.note_id])
-          if (isMountedRef.current) {
-            const redoNow = new Date()
-            setQueue((prev) =>
-              promoteReadyCard(
-                prev.filter((c) => c.note_id !== targetCard.note_id),
-                redoNow,
-              ),
-            )
-            setCountsAnchor(redoNow)
-            typedAnswerRef.current = ''
-            typeansFocusedRef.current = false
-            setSubmittedTypedAnswer('')
-            setIsFlipped(false)
-            setPreviewIntervals(null)
-            resetCardTimer()
-            triggerUndoFlash('Redid delete')
-          }
-        },
-      })
-
       onNotify('Note deleted', 'info', { canUndo: true })
     } catch (err: unknown) {
       setError(formatFriendlyError(err, 'Unable to delete this note.'))
     } finally {
       setDeletingNote(false)
     }
-  }, [
-    deleteConfirmTarget,
-    deletingNote,
-    userId,
-    pushUndo,
-    resetCardTimer,
-    triggerUndoFlash,
-    onNotify,
-  ])
+  }, [deleteConfirmTarget, deletingNote, userId, resetCardTimer, onNotify])
 
   // Auto Advance engine (cleanly cancels on manual actions, pause, flip, card change, modal open, or unmount)
   useEffect(() => {
@@ -3772,6 +3432,7 @@ export function StudyScreen({
           note={currentCard.note}
           noteType={currentCard.noteType}
           allDecks={allDecks}
+          undoMeta={{ deckId: currentCard.deck_id, cardId: currentCard.id }}
           onSaved={handleEditNoteSaved}
           onClose={() => setShowEditNoteModal(false)}
           onNotify={onNotify}

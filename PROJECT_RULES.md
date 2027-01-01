@@ -17,6 +17,7 @@
 - `note_types` define custom field names (`fields` JSON array), `front_template`, `back_template`, and `css`.
 - `notes.fields` stores a JSON object mapping field names to raw HTML strings.
 - `revlog` is append-only except when Undo (`rollback()`) deletes the single undone log row.
+- **Generic Row-Diff Undo Rule:** All mutations to collection tables (`note_types`, `deck_presets`, `decks`, `notes`, `cards`, `revlog`) MUST go through `withUndo` so Undo/Redo remains automatic and scalable. Do NOT wrap app/UI preferences, media/font uploads, backups, exports, or auth/account actions in `withUndo`.
 
 ## Exact Database Schema (`public`)
 - `decks`: `id`, `user_id`, `name`, `created_at`

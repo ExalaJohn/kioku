@@ -8,7 +8,6 @@ import {
   type FormEvent,
 } from 'react'
 import { renderAnkiCardSides } from '../lib/ankiTemplates'
-import { useUndo } from '../contexts/UndoContext'
 import { buildCardSrcDoc } from '../lib/cardRenderer'
 import {
   countCardsForCardType,
@@ -17,10 +16,9 @@ import {
   fetchSampleNoteForNoteType,
   generateMissingCardsForNoteType,
   moveCardTypeCardsToDeck,
-  reinsertNoteTypeRow,
   reorderCardTypes,
-  undoCloneNoteTypeSafely,
   updateNoteType,
+  withUndo,
 } from '../lib/db'
 import {
   formatHierarchicalDeckOptionLabel,
@@ -145,7 +143,6 @@ export function NoteTypesPage({
   onRefreshFonts,
   onNotify,
 }: NoteTypesPageProps) {
-  const { pushUndo, clearUndo } = useUndo()
   const [selectedId, setSelectedId] = useState<string | null>(null)
   const [draftOverride, setDraftOverride] = useState<DraftNoteType | null>(null)
   const [editorTab, setEditorTab] = useState<EditorTab>('templates')
@@ -451,25 +448,17 @@ export function NoteTypesPage({
           ? buildNoteTypeFromPreset(addChoice.preset, trimmed)
           : cloneNoteTypePayload(addChoice.source, trimmed)
 
-      const created = await createNoteType(userId, {
-        name: payload.name,
-        kind: payload.kind,
-        fields: payload.fields,
-        templates: payload.templates,
-        css: payload.css,
-      })
-
-      if (addChoice.mode === 'clone') {
-        pushUndo({
-          label: 'Clone Note Type',
-          undo: async () => {
-            await undoCloneNoteTypeSafely(userId, created.id)
-          },
-          redo: async () => {
-            await reinsertNoteTypeRow(userId, created)
-          },
-        })
-      }
+      const created = await createNoteType(
+        userId,
+        {
+          name: payload.name,
+          kind: payload.kind,
+          fields: payload.fields,
+          templates: payload.templates,
+          css: payload.css,
+        },
+        addChoice.mode === 'clone' ? 'Clone note type' : 'Create note type',
+      )
 
       await onRefreshNoteTypes()
       setShowAddModal(false)
@@ -481,7 +470,7 @@ export function NoteTypesPage({
           ? `Cloned "${addChoice.source.name}" as "${created.name}"`
           : `Created "${created.name}"`,
         'success',
-        addChoice.mode === 'clone' ? { canUndo: true } : undefined,
+        { canUndo: true },
       )
     } catch (err: unknown) {
       setAddModalError(formatFriendlyError(err, 'Unable to create Note Type.'))
@@ -552,11 +541,12 @@ export function NoteTypesPage({
     setError(null)
     setReordering(true)
     try {
-      await reorderCardTypes(activeNoteType.id, oldToNew)
-      clearUndo()
+      await reorderCardTypes(userId, activeNoteType.id, oldToNew)
       await onRefreshNoteTypes()
       setActiveTemplateIndex(toIdx)
-      onNotify('Reordered card types and updated cards', 'info')
+      onNotify('Reordered card types and updated cards', 'info', {
+        canUndo: true,
+      })
     } catch (err: unknown) {
       setError(formatFriendlyError(err, 'Unable to reorder card types.'))
     } finally {
@@ -603,16 +593,17 @@ export function NoteTypesPage({
     setDeletingCardType(true)
     try {
       const res = await deleteCardTypeAndReindex(
+        userId,
         activeNoteType.id,
         pendingDeleteCardType.ord,
       )
-      clearUndo()
       await Promise.all([onRefreshNoteTypes(), onRefreshDecks()])
       setPendingDeleteCardType(null)
       setActiveTemplateIndex((prev) => Math.max(0, prev - 1))
       onNotify(
         `Deleted "${pendingDeleteCardType.name}" (${res.deleted_cards} ${res.deleted_cards === 1 ? 'card' : 'cards'} removed)`,
         'info',
+        { canUndo: true },
       )
     } catch (err: unknown) {
       setError(formatFriendlyError(err, 'Unable to delete Card Type.'))
@@ -643,15 +634,14 @@ export function NoteTypesPage({
         activeTemplate.ord,
         targetDeckId,
       )
-      if (movedCount > 0) {
-        clearUndo()
-      }
       await onRefreshDecks()
       if (movedCount === 0) {
         onNotify(`No existing "${activeTemplate.name}" cards to move`, 'info')
       } else {
         onNotify(
           `Moved ${movedCount} existing "${activeTemplate.name}" ${movedCount === 1 ? 'card' : 'cards'} to "${targetDeckName}"`,
+          'success',
+          { canUndo: true },
         )
       }
     } catch (err: unknown) {
@@ -750,79 +740,46 @@ export function NoteTypesPage({
       return
     }
 
-    const previousNoteTypeSnapshot = {
-      id: activeNoteType.id,
-      name: activeNoteType.name,
-      kind: activeNoteType.kind,
-      fields: [...activeNoteType.fields],
-      templates: activeNoteType.templates.map((t) => ({ ...t })),
-      css: activeNoteType.css,
-    }
-
-    const templateCountChanged =
-      cleanedTemplates.length !== activeNoteType.templates.length
     const hadNewTemplatesOrQfmtChange =
       cleanedTemplates.length > activeNoteType.templates.length ||
       cleanedTemplates.some((tpl, idx) => {
         const prev = activeNoteType.templates[idx]
         return !prev || prev.qfmt !== tpl.qfmt
       })
-    const fieldsChanged =
-      cleanedFields.length !== activeNoteType.fields.length ||
-      cleanedFields.some((f, idx) => f !== activeNoteType.fields[idx])
 
     setSaving(true)
     try {
-      const saved = await updateNoteType(userId, currentDraft.id, {
-        name: trimmedName,
-        kind: currentDraft.kind,
-        fields: cleanedFields,
-        templates: cleanedTemplates,
-        css: currentDraft.css,
-      })
+      const { generatedCount } = await withUndo(
+        'Edit note type',
+        userId,
+        async (tx) => {
+          const saved = await updateNoteType(
+            userId,
+            currentDraft.id,
+            {
+              name: trimmedName,
+              kind: currentDraft.kind,
+              fields: cleanedFields,
+              templates: cleanedTemplates,
+              css: currentDraft.css,
+            },
+            tx,
+          )
 
-      let generatedCount = 0
-      if (hadNewTemplatesOrQfmtChange && decks.length > 0) {
-        const gen = await generateMissingCardsForNoteType(userId, saved, decks)
-        generatedCount = gen.createdCount
-      }
+          let created = 0
+          if (hadNewTemplatesOrQfmtChange && decks.length > 0) {
+            const gen = await generateMissingCardsForNoteType(
+              userId,
+              saved,
+              decks,
+              tx,
+            )
+            created = gen.createdCount
+          }
 
-      const isStructuralEdit =
-        templateCountChanged || fieldsChanged || generatedCount > 0
-
-      if (isStructuralEdit) {
-        clearUndo()
-      } else {
-        const afterNoteTypeSnapshot = {
-          id: saved.id,
-          name: saved.name,
-          kind: saved.kind,
-          fields: [...saved.fields],
-          templates: saved.templates.map((t) => ({ ...t })),
-          css: saved.css,
-        }
-        pushUndo({
-          label: 'Edit Template',
-          undo: async () => {
-            await updateNoteType(userId, previousNoteTypeSnapshot.id, {
-              name: previousNoteTypeSnapshot.name,
-              kind: previousNoteTypeSnapshot.kind,
-              fields: previousNoteTypeSnapshot.fields,
-              templates: previousNoteTypeSnapshot.templates,
-              css: previousNoteTypeSnapshot.css,
-            })
-          },
-          redo: async () => {
-            await updateNoteType(userId, afterNoteTypeSnapshot.id, {
-              name: afterNoteTypeSnapshot.name,
-              kind: afterNoteTypeSnapshot.kind,
-              fields: afterNoteTypeSnapshot.fields,
-              templates: afterNoteTypeSnapshot.templates,
-              css: afterNoteTypeSnapshot.css,
-            })
-          },
-        })
-      }
+          return { generatedCount: created }
+        },
+      )
 
       await Promise.all([
         onRefreshNoteTypes(),
@@ -833,13 +790,11 @@ export function NoteTypesPage({
       if (generatedCount > 0) {
         onNotify(
           `Saved "${trimmedName}" · Generated ${generatedCount} new ${generatedCount === 1 ? 'card' : 'cards'}`,
+          'success',
+          { canUndo: true },
         )
       } else {
-        onNotify(
-          `Saved "${trimmedName}"`,
-          'success',
-          isStructuralEdit ? undefined : { canUndo: true },
-        )
+        onNotify(`Saved "${trimmedName}"`, 'success', { canUndo: true })
       }
     } catch (err: unknown) {
       setError(formatFriendlyError(err, 'Unable to save Note Type.'))
@@ -875,13 +830,12 @@ export function NoteTypesPage({
     try {
       const deletedName = currentDraft.name
       await deleteNoteType(userId, currentDraft.id)
-      clearUndo()
       await Promise.all([onRefreshNoteTypes(), onRefreshDecks()])
       setSelectedId(null)
       setDraftOverride(null)
       setConfirmDelete(false)
       setDeleteImpact(null)
-      onNotify(`Deleted "${deletedName}"`, 'info')
+      onNotify(`Deleted "${deletedName}"`, 'info', { canUndo: true })
     } catch (err: unknown) {
       setError(formatFriendlyError(err, 'Unable to delete Note Type.'))
       setConfirmDelete(false)

@@ -19,12 +19,9 @@ import { FieldEditor } from './FieldEditor'
 
 export interface EditNoteSavedPayload {
   noteId: string
-  previousFields: Record<string, string>
-  previousTags: string[]
   nextFields: Record<string, string>
   nextTags: string[]
   addedCardIds: string[]
-  addedCardRows: Record<string, unknown>[]
   addedCount: number
   emptyCardCount: number
   overriddenDeckNames: string[]
@@ -35,6 +32,7 @@ interface EditNoteModalProps {
   note: Note
   noteType: NoteType
   allDecks: DeckWithCounts[]
+  undoMeta?: { deckId?: string; cardId?: string }
   onSaved: (payload: EditNoteSavedPayload) => void
   onClose: () => void
   onNotify: (
@@ -79,6 +77,7 @@ export function EditNoteModal({
   note,
   noteType,
   allDecks,
+  undoMeta,
   onSaved,
   onClose,
   onNotify,
@@ -257,30 +256,29 @@ export function EditNoteModal({
     }
 
     const nextTags = parseTagsInput(tagsText)
-    const previousFields = { ...note.fields }
-    const previousTags = [...note.tags]
 
     setSaving(true)
     try {
       await runAutoIngest(Object.values(fieldsPayload))
 
-      const res = await updateNoteAndSyncCards({
-        userId,
-        noteId: note.id,
-        noteType,
-        fields: fieldsPayload,
-        tags: nextTags,
-        allDecks,
-      })
+      const res = await updateNoteAndSyncCards(
+        {
+          userId,
+          noteId: note.id,
+          noteType,
+          fields: fieldsPayload,
+          tags: nextTags,
+          allDecks,
+        },
+        undefined,
+        undoMeta,
+      )
 
       onSaved({
         noteId: note.id,
-        previousFields,
-        previousTags,
         nextFields: fieldsPayload,
         nextTags,
         addedCardIds: res.addedCardIds,
-        addedCardRows: res.addedCardRows,
         addedCount: res.addedCount,
         emptyCardCount: res.emptyCardCount,
         overriddenDeckNames: res.overriddenDeckNames,

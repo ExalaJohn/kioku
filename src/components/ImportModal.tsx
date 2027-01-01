@@ -7,7 +7,6 @@ import {
   useState,
   type ChangeEvent,
 } from 'react'
-import { useUndo } from '../contexts/UndoContext'
 import {
   parseAnkiText,
   prepareImportedFieldValue,
@@ -33,7 +32,11 @@ interface ImportModalProps {
   noteTypes: NoteType[]
   onClose: () => void
   onImported: () => Promise<void>
-  onNotify: (text: string, tone?: 'success' | 'info') => void
+  onNotify: (
+    text: string,
+    tone?: 'success' | 'info',
+    options?: { canUndo?: boolean },
+  ) => void
 }
 
 type ImportSource = 'file' | 'paste'
@@ -212,7 +215,6 @@ export function ImportModal({
   onImported,
   onNotify,
 }: ImportModalProps) {
-  const { clearUndo } = useUndo()
   const fileInputRef = useRef<HTMLInputElement>(null)
   const textareaRef = useRef<HTMLTextAreaElement>(null)
 
@@ -647,8 +649,12 @@ export function ImportModal({
         allDecks: decks,
       })
 
-      clearUndo()
-      onNotify(formatImportToast(summary))
+      const didMutate = summary.added > 0 || summary.updated > 0
+      onNotify(
+        formatImportToast(summary),
+        didMutate ? 'success' : 'info',
+        didMutate ? { canUndo: true } : undefined,
+      )
       onClose()
       void onImported()
     } catch (err: unknown) {

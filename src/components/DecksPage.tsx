@@ -9,18 +9,8 @@ import {
 import { useUndo } from '../contexts/UndoContext'
 import {
   createDeck,
-  DELETE_DECK_UNDO_CARD_CAP,
-  fetchBuriedCardsInDecks,
-  fetchUserDeckRows,
-  redoDeckSubtreeRenameSnapshot,
-  reinsertDeckRows,
   renameDeckSubtree,
-  restoreCardsBuriedSnapshots,
-  restoreDeckSubtreeNamesSnapshot,
-  restoreDeletedDeckSubtreeSnapshot,
-  snapshotDeckSubtreeForDeletion,
   unburyDeckSubtree,
-  undoCreateDecksSafely,
 } from '../lib/db'
 import {
   fetchDeckPresets,
@@ -183,7 +173,7 @@ export function DecksPage({
   onOpenBackups,
   onNotify,
 }: DecksPageProps) {
-  const { pushUndo, clearUndo } = useUndo()
+  const { undoVersion } = useUndo()
   const [showNewDeckForm, setShowNewDeckForm] = useState(false)
   const [showImportModal, setShowImportModal] = useState(false)
   const [showExportModal, setShowExportModal] = useState(false)
@@ -367,17 +357,6 @@ export function DecksPage({
     setCreating(true)
     try {
       const result = await createDeck(userId, trimmed)
-      const createdDeckIds = [result.deck.id, ...result.createdAncestorIds]
-      pushUndo({
-        label: 'Create Deck',
-        deckId: result.deck.id,
-        undo: async () => {
-          await undoCreateDecksSafely(userId, createdDeckIds)
-        },
-        redo: async () => {
-          await reinsertDeckRows(userId, result.createdDeckRows)
-        },
-      })
       setNewDeckName('')
       setShowNewDeckForm(false)
       await onRefreshDecks()
@@ -394,47 +373,9 @@ export function DecksPage({
   async function renameSubtreeWithUndo(
     targetNode: DeckTreeNode,
     nextFullName: string,
-    undoLabel: 'Rename Deck' | 'Move Deck',
+    undoLabel: 'Rename deck' | 'Move deck',
   ) {
-    const previousDeckIdSet = new Set(decks.map((d) => d.id))
-    const subtreeIdSet = new Set(getSubtreeDeckIds(targetNode.deck, decks))
-    const subtreeSnapshots = decks
-      .filter((d) => subtreeIdSet.has(d.id))
-      .map((d) => ({ id: d.id, name: d.name }))
-
-    const res = await renameDeckSubtree(targetNode.id, nextFullName)
-    if (res.renamed_count > 0) {
-      const afterRows = await fetchUserDeckRows(userId)
-      const autoCreatedParentRows = afterRows.filter(
-        (row) => !previousDeckIdSet.has(String(row.id)),
-      )
-      const autoCreatedParentIds = autoCreatedParentRows.map((row) =>
-        String(row.id),
-      )
-      const afterSubtreeSnapshots = afterRows
-        .filter((row) => subtreeIdSet.has(String(row.id)))
-        .map((row) => ({ id: String(row.id), name: String(row.name) }))
-
-      pushUndo({
-        label: undoLabel,
-        deckId: targetNode.id,
-        undo: async () => {
-          await restoreDeckSubtreeNamesSnapshot(
-            userId,
-            subtreeSnapshots,
-            autoCreatedParentIds,
-          )
-        },
-        redo: async () => {
-          await redoDeckSubtreeRenameSnapshot(
-            userId,
-            afterSubtreeSnapshots,
-            autoCreatedParentRows,
-          )
-        },
-      })
-    }
-    return res
+    return renameDeckSubtree(userId, targetNode.id, nextFullName, undoLabel)
   }
 
   async function handleSubmitRename(event: FormEvent<HTMLFormElement>) {
@@ -453,7 +394,7 @@ export function DecksPage({
       const res = await renameSubtreeWithUndo(
         renamingNode,
         trimmed,
-        'Rename Deck',
+        'Rename deck',
       )
       setRenamingNode(null)
       await onRefreshDecks()
@@ -493,7 +434,7 @@ export function DecksPage({
       const res = await renameSubtreeWithUndo(
         movingNode,
         nextFullName,
-        'Move Deck',
+        'Move deck',
       )
       setMovingNode(null)
       await onRefreshDecks()
@@ -518,30 +459,14 @@ export function DecksPage({
     setUnburyingDeckId(node.id)
     try {
       const subtreeIds = getSubtreeDeckIds(node.deck, decks)
-      const buriedSnapshots = await fetchBuriedCardsInDecks(userId, subtreeIds)
-      const count = await unburyDeckSubtree(userId, subtreeIds)
-      if (buriedSnapshots.length > 0) {
-        const afterUnburiedSnapshots = buriedSnapshots.map((snap) => ({
-          id: snap.id,
-          buried_until: null,
-          buried_until_date: null,
-        }))
-        pushUndo({
-          label: 'Unbury All',
-          deckId: node.id,
-          undo: async () => {
-            await restoreCardsBuriedSnapshots(userId, buriedSnapshots)
-          },
-          redo: async () => {
-            await restoreCardsBuriedSnapshots(userId, afterUnburiedSnapshots)
-          },
-        })
-      }
+      const count = await unburyDeckSubtree(userId, subtreeIds, {
+        deckId: node.id,
+      })
       await onRefreshDecks()
       onNotify(
         `Unburied ${count} ${count === 1 ? 'card' : 'cards'} in "${node.leafName}"`,
         'info',
-        buriedSnapshots.length > 0 ? { canUndo: true } : undefined,
+        count > 0 ? { canUndo: true } : undefined,
       )
     } catch (err: unknown) {
       setError(formatFriendlyError(err, 'Unable to unbury cards.'))
@@ -557,26 +482,7 @@ export function DecksPage({
     try {
       const subtreeIds = getSubtreeDeckIds(deletingNode.deck, decks)
       const deletedName = deletingNode.fullName
-      const snapResult = await snapshotDeckSubtreeForDeletion(
-        userId,
-        subtreeIds,
-        DELETE_DECK_UNDO_CARD_CAP,
-      )
       await deleteDeckSubtree(userId, subtreeIds)
-      if (snapResult.exceedsCap) {
-        clearUndo()
-      } else {
-        pushUndo({
-          label: 'Delete Deck',
-          deckId: deletingNode.id,
-          undo: async () => {
-            await restoreDeletedDeckSubtreeSnapshot(userId, snapResult.snapshot)
-          },
-          redo: async () => {
-            await deleteDeckSubtree(userId, subtreeIds)
-          },
-        })
-      }
       setDeletingNode(null)
       await onRefreshDecks()
       onNotify(
@@ -584,7 +490,7 @@ export function DecksPage({
           ? `Deleted "${deletedName}" and ${subtreeIds.length - 1} subdecks`
           : `Deleted "${deletedName}"`,
         'info',
-        snapResult.exceedsCap ? undefined : { canUndo: true },
+        { canUndo: true },
       )
     } catch (err: unknown) {
       setError(formatFriendlyError(err, 'Unable to delete deck.'))
@@ -665,7 +571,7 @@ export function DecksPage({
       const res = await renameSubtreeWithUndo(
         dragged,
         nextFullName,
-        'Move Deck',
+        'Move deck',
       )
       if (collapsedIds.has(targetNode.id)) {
         toggleCollapse(targetNode.id)
@@ -699,7 +605,7 @@ export function DecksPage({
       const res = await renameSubtreeWithUndo(
         dragged,
         dragged.leafName,
-        'Move Deck',
+        'Move deck',
       )
       await onRefreshDecks()
       onNotify(
@@ -782,7 +688,7 @@ export function DecksPage({
     return () => {
       cancelled = true
     }
-  }, [userId, decks, loading, hierarchicalOptions, suggestionRefreshTick])
+  }, [userId, decks, loading, hierarchicalOptions, suggestionRefreshTick, undoVersion])
 
   async function handleSnoozeOptimizeSuggestions() {
     if (snoozingSuggestion || optimizeSuggestions.length === 0) return

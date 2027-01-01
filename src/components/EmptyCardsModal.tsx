@@ -1,5 +1,4 @@
 import { useEffect, useState } from 'react'
-import { useUndo } from '../contexts/UndoContext'
 import {
   deleteEmptyCards,
   scanEmptyCards,
@@ -14,7 +13,11 @@ interface EmptyCardsModalProps {
   noteTypes: NoteType[]
   onClose: () => void
   onChanged: () => Promise<void>
-  onNotify: (text: string, tone?: 'success' | 'info') => void
+  onNotify: (
+    text: string,
+    tone?: 'success' | 'info',
+    options?: { canUndo?: boolean },
+  ) => void
 }
 
 export function EmptyCardsModal({
@@ -25,7 +28,6 @@ export function EmptyCardsModal({
   onChanged,
   onNotify,
 }: EmptyCardsModalProps) {
-  const { clearUndo } = useUndo()
   const [scanning, setScanning] = useState(true)
   const [deleting, setDeleting] = useState(false)
   const [entries, setEntries] = useState<EmptyCardEntry[]>([])
@@ -80,7 +82,6 @@ export function EmptyCardsModal({
     setDeleting(true)
     try {
       const result = await deleteEmptyCards(userId, entries, deleteOrphanedNotes)
-      clearUndo()
       await onChanged()
       const parts = [
         `Deleted ${result.deletedCards} empty ${result.deletedCards === 1 ? 'card' : 'cards'}`,
@@ -90,7 +91,7 @@ export function EmptyCardsModal({
           `${result.deletedNotes} empty ${result.deletedNotes === 1 ? 'note' : 'notes'}`,
         )
       }
-      onNotify(parts.join(' and '), 'info')
+      onNotify(parts.join(' and '), 'info', { canUndo: true })
       onClose()
     } catch (err: unknown) {
       setError(formatFriendlyError(err, 'Unable to delete empty cards.'))
