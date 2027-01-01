@@ -5,6 +5,7 @@ import {
   useEffect,
   useMemo,
   useRef,
+  useState,
   useSyncExternalStore,
   type ReactNode,
 } from 'react'
@@ -23,11 +24,37 @@ import {
 export type { UndoEntry, UndoHistoryEvent }
 
 /**
- * Optional local Undo interceptor (used by StudyScreen so Unflip runs before
- * popping the global Undo stack on Ctrl+Z / Cmd+Z). Return `true` if handled
- * locally, or `false` to fall through to the global stack.
+ * Local UI-only Undo/Redo bridge (used by StudyScreen for symmetric flip
+ * Undo/Redo without writing flips to Supabase or the row-diff DB stack).
  */
-export type LocalUndoHandler = () => boolean | Promise<boolean>
+export interface LocalUndoRedoBridge {
+  canUndo: boolean
+  undoLabel: string | null
+  canRedo: boolean
+  redoLabel: string | null
+  /** Optional guard returning true when keyboard Undo/Redo should be suppressed. */
+  isBlocked?: () => boolean
+  /** Runs when Undo is triggered while `canUndo` is true (e.g., unflip answer -> question). */
+  onLocalUndo: () => void | Promise<void>
+  /** Runs when Redo is triggered while `canRedo` is true (e.g., reflip question -> answer). */
+  onLocalRedo: () => void | Promise<void>
+  /** Runs right before falling through to a DB Undo (e.g., clears `redoFlipCardId`). */
+  onBeforeGlobalUndo?: () => void
+}
+
+interface LocalBridgeMeta {
+  canUndo: boolean
+  undoLabel: string | null
+  canRedo: boolean
+  redoLabel: string | null
+}
+
+const EMPTY_LOCAL_BRIDGE_META: LocalBridgeMeta = {
+  canUndo: false,
+  undoLabel: null,
+  canRedo: false,
+  redoLabel: null,
+}
 
 export interface UndoRedoActions {
   performUndo: () => Promise<UndoEntry | null>
@@ -38,16 +65,21 @@ interface UndoContextValue {
   performUndo: () => Promise<UndoEntry | null>
   performRedo: () => Promise<UndoEntry | null>
   clearUndo: () => void
+  /** Effective Undo availability (includes StudyScreen local flip state + DB Undo stack). */
   canUndo: boolean
   topUndoLabel: string | null
+  /** Effective Redo availability (includes StudyScreen local flip state + DB Redo stack). */
   canRedo: boolean
   topRedoLabel: string | null
+  /** Raw DB-only Undo/Redo availability (useful on Study completion screens). */
+  canDbUndo: boolean
+  canDbRedo: boolean
   isUndoing: boolean
   isRedoing: boolean
   isBusy: boolean
   undoVersion: number
   lastHistoryEvent: UndoHistoryEvent | null
-  registerLocalUndoHandler: (handler: LocalUndoHandler | null) => void
+  registerLocalHistoryBridge: (bridge: LocalUndoRedoBridge | null) => void
 }
 
 const UndoContext = createContext<UndoContextValue | null>(null)
@@ -85,7 +117,11 @@ export function UndoProvider({
     getUndoHistorySnapshot,
   )
 
-  const localUndoHandlerRef = useRef<LocalUndoHandler | null>(null)
+  const localBridgeRef = useRef<LocalUndoRedoBridge | null>(null)
+  const [localMeta, setLocalMeta] = useState<LocalBridgeMeta>(
+    EMPTY_LOCAL_BRIDGE_META,
+  )
+
   const onUndoSuccessRef = useRef(onUndoSuccess)
   const onRedoSuccessRef = useRef(onRedoSuccess)
   const onUndoErrorRef = useRef(onUndoError)
@@ -107,16 +143,50 @@ export function UndoProvider({
     onRedoErrorRef.current = onRedoError
   }, [onRedoError])
 
-  const performUndo = useCallback(() => performGlobalUndo(), [])
-  const performRedo = useCallback(() => performGlobalRedo(), [])
-  const clearUndo = useCallback(() => clearUndoHistory(), [])
+  const registerLocalHistoryBridge = useCallback(
+    (bridge: LocalUndoRedoBridge | null) => {
+      localBridgeRef.current = bridge
+      const next: LocalBridgeMeta = bridge
+        ? {
+            canUndo: bridge.canUndo,
+            undoLabel: bridge.undoLabel,
+            canRedo: bridge.canRedo,
+            redoLabel: bridge.redoLabel,
+          }
+        : EMPTY_LOCAL_BRIDGE_META
 
-  const registerLocalUndoHandler = useCallback(
-    (handler: LocalUndoHandler | null) => {
-      localUndoHandlerRef.current = handler
+      setLocalMeta((prev) =>
+        prev.canUndo === next.canUndo &&
+        prev.undoLabel === next.undoLabel &&
+        prev.canRedo === next.canRedo &&
+        prev.redoLabel === next.redoLabel
+          ? prev
+          : next,
+      )
     },
     [],
   )
+
+  const performUndo = useCallback(async (): Promise<UndoEntry | null> => {
+    const bridge = localBridgeRef.current
+    if (bridge?.canUndo) {
+      await bridge.onLocalUndo()
+      return null
+    }
+    bridge?.onBeforeGlobalUndo?.()
+    return performGlobalUndo()
+  }, [])
+
+  const performRedo = useCallback(async (): Promise<UndoEntry | null> => {
+    const bridge = localBridgeRef.current
+    if (bridge?.canRedo) {
+      await bridge.onLocalRedo()
+      return null
+    }
+    return performGlobalRedo()
+  }, [])
+
+  const clearUndo = useCallback(() => clearUndoHistory(), [])
 
   useEffect(() => {
     const actions: UndoRedoActions = { performUndo, performRedo }
@@ -171,28 +241,22 @@ export function UndoProvider({
         return
       }
 
+      const bridge = localBridgeRef.current
+      if (bridge?.isBlocked?.()) {
+        return
+      }
+
       const current = getUndoHistorySnapshot()
+      if (current.isBusy) return
 
       if (isRedoShortcut) {
-        if (!current.canRedo || current.isBusy) return
+        if (!bridge?.canRedo && !current.canRedo) return
         event.preventDefault()
         void performRedo()
         return
       }
 
-      const localHandler = localUndoHandlerRef.current
-      if (localHandler) {
-        event.preventDefault()
-        void Promise.resolve(localHandler()).then((handledLocally) => {
-          const latest = getUndoHistorySnapshot()
-          if (!handledLocally && latest.canUndo && !latest.isBusy) {
-            void performUndo()
-          }
-        })
-        return
-      }
-
-      if (!current.canUndo || current.isBusy) return
+      if (!bridge?.canUndo && !current.canUndo) return
       event.preventDefault()
       void performUndo()
     }
@@ -203,36 +267,49 @@ export function UndoProvider({
     }
   }, [performUndo, performRedo])
 
+  const canUndo = localMeta.canUndo || snapshot.canUndo
+  const topUndoLabel = localMeta.canUndo
+    ? (localMeta.undoLabel ?? 'show answer')
+    : snapshot.topUndoLabel
+  const canRedo = localMeta.canRedo || snapshot.canRedo
+  const topRedoLabel = localMeta.canRedo
+    ? (localMeta.redoLabel ?? 'show answer')
+    : snapshot.topRedoLabel
+
   const value = useMemo<UndoContextValue>(
     () => ({
       performUndo,
       performRedo,
       clearUndo,
-      canUndo: snapshot.canUndo,
-      topUndoLabel: snapshot.topUndoLabel,
-      canRedo: snapshot.canRedo,
-      topRedoLabel: snapshot.topRedoLabel,
+      canUndo,
+      topUndoLabel,
+      canRedo,
+      topRedoLabel,
+      canDbUndo: snapshot.canUndo,
+      canDbRedo: snapshot.canRedo,
       isUndoing: snapshot.isUndoing,
       isRedoing: snapshot.isRedoing,
       isBusy: snapshot.isBusy,
       undoVersion: snapshot.undoVersion,
       lastHistoryEvent: snapshot.lastHistoryEvent,
-      registerLocalUndoHandler,
+      registerLocalHistoryBridge,
     }),
     [
       performUndo,
       performRedo,
       clearUndo,
+      canUndo,
+      topUndoLabel,
+      canRedo,
+      topRedoLabel,
       snapshot.canUndo,
-      snapshot.topUndoLabel,
       snapshot.canRedo,
-      snapshot.topRedoLabel,
       snapshot.isUndoing,
       snapshot.isRedoing,
       snapshot.isBusy,
       snapshot.undoVersion,
       snapshot.lastHistoryEvent,
-      registerLocalUndoHandler,
+      registerLocalHistoryBridge,
     ],
   )
 

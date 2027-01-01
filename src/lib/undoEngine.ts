@@ -87,6 +87,11 @@ export interface UndoHistoryEvent {
   version: number
   direction: 'undo' | 'redo'
   entry: UndoEntry
+  /**
+   * Card ID to focus on StudyScreen when a DB Undo reverts a review (deletes an
+   * inserted `revlog` row) or restores a specific card.
+   */
+  focusCardId: string | null
 }
 
 export interface UndoHistorySnapshot {
@@ -1107,6 +1112,32 @@ export async function withUndo<T>(
   return result
 }
 
+/**
+ * Extracts the card ID that StudyScreen should pin to the front of the queue
+ * after a DB Undo. Prioritizes the `card_id` of any reverted `revlog` row
+ * (preferring rated reviews with `rating > 0`), then falls back to `entry.meta?.cardId`.
+ */
+export function extractFocusCardIdForUndo(entry: UndoEntry): string | null {
+  const revlogChange = entry.changes.find(
+    (c) => c.table === 'revlog' && c.inserted.length > 0,
+  )
+  if (revlogChange) {
+    const ratedRow = revlogChange.inserted.find(
+      (r) => Number(r.rating ?? 0) > 0 && typeof r.card_id === 'string' && r.card_id,
+    )
+    if (ratedRow && typeof ratedRow.card_id === 'string') {
+      return ratedRow.card_id
+    }
+    const firstWithCard = revlogChange.inserted.find(
+      (r) => typeof r.card_id === 'string' && r.card_id,
+    )
+    if (firstWithCard && typeof firstWithCard.card_id === 'string') {
+      return firstWithCard.card_id
+    }
+  }
+  return entry.meta?.cardId ?? null
+}
+
 export async function performGlobalUndo(
   adapter: UndoDbAdapter = activeAdapter,
 ): Promise<UndoEntry | null> {
@@ -1125,6 +1156,7 @@ export async function performGlobalUndo(
       version: undoVersion,
       direction: 'undo',
       entry: top,
+      focusCardId: extractFocusCardIdForUndo(top),
     }
     lastHistoryEvent = event
     isUndoing = false
@@ -1159,6 +1191,7 @@ export async function performGlobalRedo(
       version: undoVersion,
       direction: 'redo',
       entry: top,
+      focusCardId: null,
     }
     lastHistoryEvent = event
     isRedoing = false

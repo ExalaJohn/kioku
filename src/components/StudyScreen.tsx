@@ -342,12 +342,14 @@ export function StudyScreen({
   const {
     performUndo,
     performRedo,
-    canUndo: canGlobalUndo,
+    canUndo,
     topUndoLabel,
     canRedo,
     topRedoLabel,
+    canDbUndo,
+    canDbRedo,
     isBusy: isHistoryBusy,
-    registerLocalUndoHandler,
+    registerLocalHistoryBridge,
   } = useUndo()
 
   const pendingRestoreCardIdRef = useRef<string | null>(null)
@@ -372,6 +374,7 @@ export function StudyScreen({
   const [error, setError] = useState<string | null>(null)
 
   const [isFlipped, setIsFlipped] = useState(false)
+  const [redoFlipCardId, setRedoFlipCardId] = useState<string | null>(null)
   const [submittedTypedAnswer, setSubmittedTypedAnswer] = useState('')
   const [previewIntervals, setPreviewIntervals] =
     useState<PreviewIntervals | null>(null)
@@ -477,13 +480,17 @@ export function StudyScreen({
 
   const currentCard = queue[0] ?? null
   const currentCardRef = useRef(currentCard)
-  const canUndoAction = isFlipped || canGlobalUndo
+  const busyRef = useRef(busy)
   const currentDragScope = `${currentCard?.id ?? ''}:${isFlipped ? 'back' : 'front'}`
   const currentDragScopeRef = useRef(currentDragScope)
 
   useEffect(() => {
     currentCardRef.current = currentCard
   }, [currentCard])
+
+  useEffect(() => {
+    busyRef.current = busy
+  }, [busy])
 
   useEffect(() => {
     deckRef.current = deck
@@ -563,27 +570,6 @@ export function StudyScreen({
     }, 900)
   }, [])
 
-  // Register local Unflip handler so Ctrl+Z unflips Back -> Front before popping global Undo
-  useEffect(() => {
-    registerLocalUndoHandler(() => {
-      if (typeansFocusedRef.current || anyModalOpenRef.current) {
-        return true
-      }
-      if (isFlippedRef.current) {
-        frozenAnswerElapsedMsRef.current = null
-        setIsFlipped(false)
-        setPreviewIntervals(null)
-        triggerUndoFlash('Returned to question')
-        onNotify('Returned to question', 'info')
-        return true
-      }
-      return false
-    })
-    return () => {
-      registerLocalUndoHandler(null)
-    }
-  }, [registerLocalUndoHandler, triggerUndoFlash, onNotify])
-
   const currentCardOptions = useMemo<ResolvedDeckOptions>(() => {
     if (currentCard) {
       const cardOpts = optionsByDeckId.get(currentCard.deck_id)
@@ -600,6 +586,93 @@ export function StudyScreen({
     }
     return schedulersByDeckId.get(deck.id) ?? defaultScheduler
   }, [currentCard, schedulersByDeckId, deck.id, defaultScheduler])
+
+  const flipCurrentCardToAnswer = useCallback(
+    (options?: { isRedo?: boolean }) => {
+      if (!currentCard || isFlipped || !currentCardScheduler) return
+      const now = new Date()
+
+      if (currentCardOptions.stop_timer_on_answer) {
+        frozenAnswerElapsedMsRef.current = Math.max(
+          0,
+          Date.now() - questionStartedAtMsRef.current,
+        )
+      }
+
+      const intervals: PreviewIntervals = {
+        [Rating.Again]: '',
+        [Rating.Hard]: '',
+        [Rating.Good]: '',
+        [Rating.Easy]: '',
+      }
+      for (const item of previewCardWithOptions(
+        currentCardScheduler,
+        currentCard.fsrs_state,
+        now,
+        currentCardOptions,
+        reviewLoadByDateRef.current,
+      )) {
+        intervals[item.grade] = formatInterval(now, item.card.dueAt)
+      }
+      typeansFocusedRef.current = false
+      setSubmittedTypedAnswer(typedAnswerRef.current)
+      setPreviewIntervals(intervals)
+      setRedoFlipCardId(null)
+      setIsFlipped(true)
+      if (options?.isRedo) {
+        triggerUndoFlash('Redid show answer')
+      }
+    },
+    [
+      currentCard,
+      isFlipped,
+      currentCardScheduler,
+      currentCardOptions,
+      triggerUndoFlash,
+    ],
+  )
+
+  const unflipCurrentCardToQuestion = useCallback(() => {
+    if (!currentCard || !isFlipped) return
+    frozenAnswerElapsedMsRef.current = null
+    setIsFlipped(false)
+    setPreviewIntervals(null)
+    setRedoFlipCardId(currentCard.id)
+    triggerUndoFlash('Undid show answer')
+  }, [currentCard, isFlipped, triggerUndoFlash])
+
+  const canLocalUndoFlip = Boolean(currentCard && isFlipped)
+  const canLocalRedoFlip = Boolean(
+    currentCard && !isFlipped && redoFlipCardId === currentCard.id,
+  )
+
+  // Register symmetric local flip Undo/Redo bridge with global UndoContext
+  useEffect(() => {
+    registerLocalHistoryBridge({
+      canUndo: canLocalUndoFlip,
+      undoLabel: canLocalUndoFlip ? 'show answer' : null,
+      canRedo: canLocalRedoFlip,
+      redoLabel: canLocalRedoFlip ? 'show answer' : null,
+      isBlocked: () =>
+        typeansFocusedRef.current || anyModalOpenRef.current || busyRef.current,
+      onLocalUndo: unflipCurrentCardToQuestion,
+      onLocalRedo: () => flipCurrentCardToAnswer({ isRedo: true }),
+      onBeforeGlobalUndo: () => setRedoFlipCardId(null),
+    })
+  }, [
+    registerLocalHistoryBridge,
+    canLocalUndoFlip,
+    canLocalRedoFlip,
+    unflipCurrentCardToQuestion,
+    flipCurrentCardToAnswer,
+  ])
+
+  // Clear local bridge on unmount (navigating away from StudyScreen)
+  useEffect(() => {
+    return () => {
+      registerLocalHistoryBridge(null)
+    }
+  }, [registerLocalHistoryBridge])
 
   const autoAdvanceConfigured =
     currentCardOptions.auto_advance.questionSeconds > 0 ||
@@ -689,6 +762,11 @@ export function StudyScreen({
             const [restored] = copy.splice(restoreIdx, 1)
             copy.unshift(restored)
             orderedQueue = copy
+          } else if (restoreIdx === -1) {
+            const eligible = dueCards.find((c) => c.id === restoreCardId)
+            if (eligible) {
+              orderedQueue = [eligible, ...orderedQueue]
+            }
           }
         }
 
@@ -702,6 +780,7 @@ export function StudyScreen({
         typedAnswerRef.current = ''
         typeansFocusedRef.current = false
         setSubmittedTypedAnswer('')
+        setRedoFlipCardId(null)
         setIsFlipped(false)
         setPreviewIntervals(null)
         questionStartedAtMsRef.current = Date.now()
@@ -1491,57 +1570,19 @@ export function StudyScreen({
       setError(null)
 
       if (command === 'flip') {
-        if (!currentCard || isFlipped) return
-        const now = new Date()
-
-        if (currentCardOptions.stop_timer_on_answer) {
-          frozenAnswerElapsedMsRef.current = Math.max(
-            0,
-            Date.now() - questionStartedAtMsRef.current,
-          )
-        }
-
-        const intervals: PreviewIntervals = {
-          [Rating.Again]: '',
-          [Rating.Hard]: '',
-          [Rating.Good]: '',
-          [Rating.Easy]: '',
-        }
-        for (const item of previewCardWithOptions(
-          currentCardScheduler,
-          currentCard.fsrs_state,
-          now,
-          currentCardOptions,
-          reviewLoadByDateRef.current,
-        )) {
-          intervals[item.grade] = formatInterval(now, item.card.dueAt)
-        }
-        typeansFocusedRef.current = false
-        setSubmittedTypedAnswer(typedAnswerRef.current)
-        setPreviewIntervals(intervals)
-        setIsFlipped(true)
+        flipCurrentCardToAnswer()
         return
       }
 
       if (command === 'undo') {
-        // Step 1: If Answer is showing, unflip back to Question locally without touching DB.
-        if (isFlipped) {
-          frozenAnswerElapsedMsRef.current = null
-          setIsFlipped(false)
-          setPreviewIntervals(null)
-          triggerUndoFlash('Returned to question')
-          onNotify('Returned to question', 'info')
-          return
-        }
-
-        // Step 2: On Question side (or completion screen), pop the global Undo stack.
-        if (!canGlobalUndo || isHistoryBusy) return
+        if (!canUndo || isHistoryBusy) return
         void performUndo()
         return
       }
 
       if (command === 'bury') {
         if (!currentCard) return
+        setRedoFlipCardId(null)
         setBusy(true)
         try {
           const now = new Date()
@@ -1577,6 +1618,7 @@ export function StudyScreen({
 
       if (command === 'suspend') {
         if (!currentCard) return
+        setRedoFlipCardId(null)
         setBusy(true)
         try {
           const now = new Date()
@@ -1611,6 +1653,7 @@ export function StudyScreen({
 
       // Rating commands: Again / Hard / Good / Easy
       if (!currentCard || !isFlipped) return
+      setRedoFlipCardId(null)
 
       let grade: Grade
       switch (command) {
@@ -1791,13 +1834,13 @@ export function StudyScreen({
       currentCard,
       currentCardOptions,
       isFlipped,
-      canGlobalUndo,
+      canUndo,
       isHistoryBusy,
+      flipCurrentCardToAnswer,
       performUndo,
       studyDate,
       userId,
       resetCardTimer,
-      triggerUndoFlash,
       onNotify,
     ],
   )
@@ -1808,7 +1851,8 @@ export function StudyScreen({
 
   // Centralized post-Undo / post-Redo refresh for StudyScreen
   useEffect(() => {
-    return subscribeUndoHistoryEvent(({ direction, entry }) => {
+    return subscribeUndoHistoryEvent(({ direction, entry, focusCardId }) => {
+      setRedoFlipCardId(null)
       triggerUndoFlash(
         direction === 'undo'
           ? `Undid ${entry.label}`
@@ -1862,10 +1906,10 @@ export function StudyScreen({
         return
       }
 
-      // General refresh: silently reload due queue + deck options, prioritizing
-      // the undone card at the front of the queue so Undo immediately restores it.
-      if (direction === 'undo' && entry.meta?.cardId) {
-        pendingRestoreCardIdRef.current = entry.meta.cardId
+      // General refresh: silently reload due queue + deck options, pinning
+      // `focusCardId` (e.g. reverted review card) directly to the front of the queue.
+      if (direction === 'undo' && focusCardId) {
+        pendingRestoreCardIdRef.current = focusCardId
       }
       setResolvedMedia(null)
       setResolvedImages(null)
@@ -1879,6 +1923,7 @@ export function StudyScreen({
   const handleEditNoteSaved = useCallback(
     (payload: EditNoteSavedPayload) => {
       setShowEditNoteModal(false)
+      setRedoFlipCardId(null)
 
       setQueue((prev) =>
         prev.map((card) =>
@@ -1927,6 +1972,7 @@ export function StudyScreen({
         toggleIfSame && previousFlag === requestedFlag ? 0 : requestedFlag
       if (nextFlag === previousFlag) return
 
+      setRedoFlipCardId(null)
       setError(null)
       setQueue((prev) =>
         prev.map((c) => (c.id === targetCard.id ? { ...c, flag: nextFlag } : c)),
@@ -1960,6 +2006,7 @@ export function StudyScreen({
   const handleConfirmSetDueDate = useCallback(
     async (options: SetDueDateSubmitOptions) => {
       if (!currentCard) return
+      setRedoFlipCardId(null)
       const targetCard = currentCard
       const now = new Date()
 
@@ -2014,6 +2061,7 @@ export function StudyScreen({
   const handleConfirmReset = useCallback(
     async (options: ResetCardSubmitOptions) => {
       if (!currentCard) return
+      setRedoFlipCardId(null)
       const targetCard = currentCard
       const now = new Date()
 
@@ -2088,6 +2136,7 @@ export function StudyScreen({
       )
       setCountsAnchor(now)
       setDeleteConfirmTarget(null)
+      setRedoFlipCardId(null)
       typedAnswerRef.current = ''
       typeansFocusedRef.current = false
       setSubmittedTypedAnswer('')
@@ -2703,11 +2752,9 @@ export function StudyScreen({
         )
       : 0
 
-  const undoTooltip = isFlipped
-    ? 'Unflip (Z)'
-    : canGlobalUndo
-      ? `Undo ${topUndoLabel ?? 'Action'} (Ctrl+Z)`
-      : 'Nothing to undo'
+  const undoTooltip = canUndo
+    ? `Undo ${topUndoLabel ?? 'Action'} (Ctrl+Z)`
+    : 'Nothing to undo'
 
   const redoTooltip = canRedo
     ? `Redo ${topRedoLabel ?? 'Action'} (Ctrl+Y)`
@@ -2807,8 +2854,8 @@ export function StudyScreen({
             {/* 1. Undo (↶) */}
             <button
               type="button"
-              disabled={!canUndoAction || busy || isHistoryBusy}
-              onClick={() => void dispatchCommand('undo')}
+              disabled={!canUndo || busy || isHistoryBusy}
+              onClick={() => void performUndo()}
               aria-label={undoTooltip}
               title={undoTooltip}
               className="inline-flex min-h-[44px] min-w-[40px] items-center justify-center rounded-md border border-transparent text-text-muted transition-colors hover:border-border hover:bg-surface-subtle hover:text-text disabled:cursor-not-allowed disabled:opacity-35 sm:min-w-[44px]"
@@ -3138,17 +3185,17 @@ export function StudyScreen({
                 : `No cards are due right now in ${deck.name}.`}
             </p>
             <div className="mt-6 flex flex-wrap items-center justify-center gap-2">
-              {canGlobalUndo && (
+              {canDbUndo && (
                 <button
                   type="button"
                   disabled={busy || isHistoryBusy}
-                  onClick={() => void dispatchCommand('undo')}
+                  onClick={() => void performUndo()}
                   className="min-h-[44px] rounded-md border border-border bg-surface px-4 text-sm font-medium text-text transition-colors hover:bg-surface-subtle disabled:opacity-50"
                 >
                   Undo {topUndoLabel ?? 'Last Action'}
                 </button>
               )}
-              {canRedo && (
+              {canDbRedo && (
                 <button
                   type="button"
                   disabled={busy || isHistoryBusy}
